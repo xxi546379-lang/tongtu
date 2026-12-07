@@ -54,6 +54,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool showLog;
     private bool sessionOwned;
     private string updateText = "上次检查：尚未检查";
+    private string updateFeedInput = string.Empty;
 
     // 日志记录选项（设置页可改，改完立即写回配置文件并生效，不需要重启）
     private int logKeepDays = 7;
@@ -110,6 +111,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         get => updateText;
         private set => SetField(ref updateText, value);
+    }
+
+    /// <summary>设置里可编辑的更新源地址，保存后立即生效并落盘。</summary>
+    public string UpdateFeedInput
+    {
+        get => updateFeedInput;
+        set => SetField(ref updateFeedInput, value);
     }
 
     public string AverageLatencyValue { get => averageLatencyValue; private set => SetField(ref averageLatencyValue, value); }
@@ -604,6 +612,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         autoInspection = runtime.Options.EnableInspection;
         connectEnabled = runtime.Options.EnableConnectProxy;
+        updateFeedInput = runtime.Options.UpdateFeedUrl ?? string.Empty;
 
         // 装完开一次就自动挂上开机自启，重启后不必再手动点
         try
@@ -689,6 +698,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             await runtime.StartProxyAsync();
             ApplyStartupCertMessage(runtime.LastCertMessage);
+            _ = SilentUpdateCheckAsync();
 
             // 启动即选线：先跑一轮探测，把每个域名延迟最低的 IP 写进解析缓存，再接管 hosts。
             // 顺序反过来，第一批请求会打到旧缓存里的次优节点，体感就是"刚点启动那几秒特别慢"。
@@ -757,6 +767,62 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             busy = false;
             AppSession.Stage("运行中");
             RefreshRuntimeState();
+        }
+    }
+
+    /// <summary>
+    /// 保存更新源：写回配置并立即生效，不用重启。空值表示清空（关闭自动更新）。
+    /// </summary>
+    public Task SaveUpdateFeedAsync()
+    {
+        var value = (UpdateFeedInput ?? string.Empty).Trim();
+        runtime.Options.UpdateFeedUrl = value.Length == 0 ? null : value;
+
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            UpdateText = "更新源保存失败：配置文件不可写";
+            return Task.CompletedTask;
+        }
+
+        UpdateText = value.Length == 0 ? "已清空更新源" : "更新源已保存，点「检查更新」验证";
+        runtime.Log.Info($"更新源已更新：{(value.Length == 0 ? "（空）" : value)}");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 启动后静默检查一次：只提示有没有新版本，不下载、不安装，
+    /// 避免像竞品那样一启动就偷偷替换程序。
+    /// </summary>
+    private async Task SilentUpdateCheckAsync()
+    {
+        if (string.IsNullOrWhiteSpace(runtime.Options.UpdateFeedUrl))
+        {
+            return;
+        }
+
+        try
+        {
+            using var service = new UpdateService(Path.Combine(new DataPaths().Root, "update"));
+            var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl);
+            if (check.Error is not null)
+            {
+                runtime.Log.Warn($"启动检查更新失败：{check.Error}");
+                return;
+            }
+
+            if (check.HasUpdate)
+            {
+                UpdateText = $"发现新版本 v{check.LatestVersion}，点「检查更新」安装";
+                runtime.Log.Info($"启动检查更新：发现 v{check.LatestVersion}");
+            }
+            else
+            {
+                UpdateText = $"已是最新 v{check.CurrentVersion}";
+            }
+        }
+        catch (Exception ex)
+        {
+            runtime.Log.Warn($"启动检查更新异常：{ex.Message}");
         }
     }
 

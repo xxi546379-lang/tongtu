@@ -533,7 +533,7 @@
         <!-- ================= 设置 ================= -->
         <ScrollViewer x:Name="SettingsScroll" IsVisible="{Binding IsSettingsPage}" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,16,*" RowDefinitions="Auto,16,Auto,16,Auto">
+          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,16,*" RowDefinitions="Auto,16,Auto,16,Auto,16,Auto">
 
             <Border Grid.Row="0" Grid.Column="0" Classes="card">
               <StackPanel Spacing="14">
@@ -667,6 +667,27 @@
                   <TextBlock Grid.Column="3" Text="诊断包含摘要与当天三类日志，可直接拖进聊天窗口"
                              Classes="micro" VerticalAlignment="Center" Margin="12,0,0,0" />
                 </Grid>
+              </StackPanel>
+            </Border>
+
+            <!-- 更新：更新源必须能在界面里配置，否则「检查更新」永远是没有源可查的死按钮 -->
+            <Border Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="3" Classes="card">
+              <StackPanel Spacing="12">
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="更新" Classes="h2" />
+                    <TextBlock Text="填清单地址，或直接填 GitHub 仓库地址（自动转成 Releases 最新版 update.json）"
+                               Classes="micro" TextWrapping="Wrap" />
+                  </StackPanel>
+                  <Button Grid.Column="1" Content="检查并安装" Classes="ghost" Click="OnCheckUpdateClick" />
+                </Grid>
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBox Grid.Column="0" Text="{Binding UpdateFeedInput, Mode=TwoWay}" MinHeight="32"
+                           Watermark="https://github.com/owner/repo 或 https://example.com/update.json" />
+                  <Button Grid.Column="1" Content="保存更新源" Classes="ghost" Margin="8,0,0,0"
+                          Click="OnSaveUpdateFeedClick" />
+                </Grid>
+                <TextBlock Text="{Binding UpdateText}" Classes="micro" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
           </Grid>

@@ -5,6 +5,7 @@ using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Update;
 using Tongtu.Core.Bundle;
+using Tongtu.Core.DomainResolve;
 
 Console.OutputEncoding = Encoding.UTF8;
 
@@ -22,7 +23,14 @@ var options = ConfigLoader.Load(GetValue(args, "--config"));
 // 不能因为取值为空就落到末尾的帮助输出，否则检查失败会被误报成退出码 1。
 if (args.Contains("--check-update"))
 {
-    var feedUrl = GetValue(args, "--check-update") ?? string.Empty;
+    var feedArg = GetValue(args, "--check-update");
+    if (feedArg is not null && feedArg.StartsWith("--", StringComparison.Ordinal))
+    {
+        // --check-update 后面直接跟了另一个开关（如 --download-update），按「用配置里的源」处理
+        feedArg = null;
+    }
+
+    var feedUrl = feedArg ?? options.UpdateFeedUrl ?? string.Empty;
     var workDir = Path.Combine(Path.GetTempPath(), "tongtu-update-check");
     using var updateService = new UpdateService(workDir);
     var check = await updateService.CheckAsync(feedUrl);
@@ -38,7 +46,60 @@ if (args.Contains("--check-update"))
         Console.WriteLine($"  包 {package.Name}  {Math.Round(package.Size / 1024d / 1024d, 1)} MB");
     }
 
+    // 顺手把第一个包下载下来校验 SHA256，用来端到端验证更新链路，不触发安装。
+    if (args.Contains("--download-update"))
+    {
+        var package = check.Manifest?.Packages.FirstOrDefault();
+        if (package is null)
+        {
+            Console.WriteLine("清单里没有安装包");
+            return 2;
+        }
+
+        try
+        {
+            var path = await updateService.DownloadAsync(package);
+            Console.WriteLine($"下载并校验通过：{path}（{new FileInfo(path).Length} 字节）");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"下载或校验失败：{ex.Message}");
+            return 2;
+        }
+    }
+
     return check.HasUpdate ? 0 : 1;
+}
+if (args.Contains("--resolve"))
+{
+    // 排障入口：同一域名分别走 DoH、传统 DNS、系统 DNS，
+    // 用来判断到底是本地污染、DoH 不通，还是系统解析器在捣乱。
+    var host = GetValue(args, "--resolve");
+    if (string.IsNullOrWhiteSpace(host))
+    {
+        Console.WriteLine("用法：--resolve <域名>");
+        return 2;
+    }
+
+    using var dohClient = new DohDnsClient(options.DohServers);
+    var dohIps = await dohClient.ResolveAsync(host, CancellationToken.None);
+    Console.WriteLine($"DoH（{string.Join(" / ", options.DohServers)}）：{(dohIps.Count == 0 ? "无结果" : string.Join(", ", dohIps))}");
+
+    var plainIps = await new PlainDnsClient(options.FallbackDns).ResolveAsync(host, CancellationToken.None);
+    Console.WriteLine($"传统 DNS（{string.Join(" / ", options.FallbackDns)}）：{(plainIps.Count == 0 ? "无结果" : string.Join(", ", plainIps))}");
+
+    try
+    {
+        var systemIps = System.Net.Dns.GetHostAddresses(host);
+        Console.WriteLine($"系统 DNS：{(systemIps.Length == 0 ? "无结果" : string.Join(", ", systemIps.Select(ip => ip.ToString())))}");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"系统 DNS：失败（{ex.Message}）");
+    }
+
+    return dohIps.Count > 0 ? 0 : 1;
 }
 if (TryGetInt(args, "--http-port") is { } httpPort)
 {

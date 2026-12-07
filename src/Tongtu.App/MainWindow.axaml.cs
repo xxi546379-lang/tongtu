@@ -564,6 +564,8 @@ public partial class MainWindow : Window
 
     private void OnCheckUpdateClick(object? sender, RoutedEventArgs e) => Run(viewModel.CheckUpdateAsync, "检查更新");
 
+    private void OnSaveUpdateFeedClick(object? sender, RoutedEventArgs e) => Run(viewModel.SaveUpdateFeedAsync, "保存更新源");
+
     private void OnInstallCaClick(object? sender, RoutedEventArgs e) => Run(viewModel.InstallCaAsync, "安装 CA");
 
     private void OnApplyHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ApplyHostsAsync, "写入 hosts");
