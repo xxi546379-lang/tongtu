@@ -21,9 +21,11 @@ public static class CertStoreCleaner
 {
     /// <summary>
     /// 本项目当前品牌名与历史旧品牌名。启动自净时按这些标记匹配信任区里的历史 CA，
-    /// 旧版本（FastGithub.*）装进系统信任区的根/中间证书同样属于本项目残留，必须一并清掉。
+    /// 旧版本（FastGithub.Next）装进系统信任区的根/中间证书同样属于本项目残留，必须一并清掉。
+    /// 注意只认本项目旧名 FastGithub.Next：上游 FastGithub 产品的根证书主体是 CN=FastGithub，
+    /// 属于另一套软件，不能在这里误删。
     /// </summary>
-    private static readonly string[] SubjectMarkers = ["Tongtu", "FastGithub"];
+    private static readonly string[] SubjectMarkers = ["Tongtu", "FastGithub.Next"];
 
     private static bool MatchesSubject(string subject)
     {

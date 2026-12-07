@@ -469,20 +469,27 @@ public sealed class CertService : IDisposable
                 return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
             }
 
-            // X509Store.Add 写用户根存储时，系统可能弹出“安全警告”模态框等用户确认。
-            // 常驻版 --headless、CLI、服务这类没有人在电脑前的场景会一直卡在对话框上（实测）。
-            // certutil 写同一套存储但不弹窗，所以优先用它，并在添加后回查确认真的写进去了。
-            if (InstallWithCertutil(CaCertPath) && WaitUntilTrusted(publicCert.Thumbprint))
+            // 写用户根存储由系统强制确认：certutil 同样会拉起“安全警告”对话框，
+            // 有人在电脑前时等用户点“是”（最长 20 秒）；常驻/无头场景超时即返回提示。
+            var outcome = InstallWithCertutil(CaCertPath, TimeSpan.FromSeconds(20));
+            if (outcome == CertutilOutcome.Succeeded && WaitUntilTrusted(publicCert.Thumbprint))
             {
                 log.Info("根 CA 已通过 certutil 安装到当前用户根证书存储");
                 return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
             }
 
-            // certutil 不可用时退回 CryptoAPI；交互式界面里最多弹一次确认框。
+            if (outcome == CertutilOutcome.AwaitingConfirmation)
+            {
+                // 已经弹过一次框，不再回退 CryptoAPI，否则会二次弹窗。
+                log.Warn("根 CA 安装等待系统弹窗确认，20 秒内未确认");
+                return "根 CA 等待确认：请在系统“安全警告”里点“是”，或稍后点“安装证书”重试";
+            }
+
+            // certutil 不可用（缺失或非零退出）时才回退 CryptoAPI，界面里最多弹一次确认框。
             using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
             store.Open(OpenFlags.ReadWrite);
             store.Add(publicCert);
-            log.Info("根 CA 已安装到当前用户根证书存储");
+            log.Info("根 CA 已通过 CryptoAPI 安装到当前用户根证书存储");
             return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
         }
 
@@ -537,7 +544,21 @@ public sealed class CertService : IDisposable
     /// 输出流必须并发读取，否则子进程把另一路管道写满后会和父进程互相等待（实测卡死）；
     /// 超时未退出直接结束进程，绝不留下挂起的 certutil 拖住启动流程。
     /// </summary>
-    private static bool InstallWithCertutil(string cerPath)
+    /// <summary>certutil 安装的三种结局：成功、不可用/失败、被系统确认框卡住。</summary>
+    private enum CertutilOutcome
+    {
+        Succeeded,
+        Failed,
+        AwaitingConfirmation,
+    }
+
+    /// <summary>
+    /// 用 certutil 把根证书写进当前用户根存储。写入根存储会触发系统确认框，
+    /// 因此要按交互场景给足等待时间：超时说明没人点“是”，按“等待确认”返回，
+    /// 由调用方提示用户，而不是悄悄回退再弹一次框。
+    /// 输出流必须并发读取，否则子进程写满管道后会和父进程互相等待（实测卡死）。
+    /// </summary>
+    private static CertutilOutcome InstallWithCertutil(string cerPath, TimeSpan timeout)
     {
         try
         {
@@ -553,23 +574,23 @@ public sealed class CertService : IDisposable
             using var process = Process.Start(startInfo);
             if (process is null)
             {
-                return false;
+                return CertutilOutcome.Failed;
             }
 
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(10000))
+            if (!process.WaitForExit((int)timeout.TotalMilliseconds))
             {
                 try { process.Kill(); } catch { /* 已退出也无妨 */ }
-                return false;
+                return CertutilOutcome.AwaitingConfirmation;
             }
 
             Task.WaitAll(stdout, stderr);
-            return process.ExitCode == 0;
+            return process.ExitCode == 0 ? CertutilOutcome.Succeeded : CertutilOutcome.Failed;
         }
         catch
         {
-            return false;
+            return CertutilOutcome.Failed;
         }
     }
 

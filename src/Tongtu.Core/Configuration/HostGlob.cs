@@ -36,7 +36,15 @@ public sealed class HostGlob : IComparable<HostGlob>
             return lengthOrder;
         }
 
-        return WildcardRank(pattern).CompareTo(WildcardRank(other.pattern));
+        var wildcardOrder = WildcardRank(pattern).CompareTo(WildcardRank(other.pattern));
+        if (wildcardOrder != 0)
+        {
+            return wildcardOrder;
+        }
+
+        // 段数与通配段数都相同时必须再比模式文本：否则 *.github.com、*.githubusercontent.com
+        // 这类同构规则会被 SortedDictionary 判为相等，互相覆盖，最后只剩一条能匹配。
+        return string.Compare(pattern, other.pattern, StringComparison.OrdinalIgnoreCase);
     }
 
     private static int WildcardRank(string pattern)
