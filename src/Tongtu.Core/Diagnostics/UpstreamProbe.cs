@@ -145,7 +145,7 @@ public sealed class UpstreamProbe : IUpstreamProbe
         var request = string.Concat(
             "GET / HTTP/1.1\r\n",
             "Host: ", host, "\r\n",
-            "User-Agent: Tongtu-Next-Probe/1.0\r\n",
+            "User-Agent: Tongtu-Probe/1.0\r\n",
             "Accept: */*\r\n",
             "Connection: close\r\n\r\n");
         await ssl.WriteAsync(Encoding.ASCII.GetBytes(request), cancellationToken).ConfigureAwait(false);

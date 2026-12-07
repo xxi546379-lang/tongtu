@@ -19,7 +19,24 @@ namespace Tongtu.Core.Certs;
 /// </summary>
 public static class CertStoreCleaner
 {
-    private const string SubjectMarker = "Tongtu";
+    /// <summary>
+    /// 本项目当前品牌名与历史旧品牌名。启动自净时按这些标记匹配信任区里的历史 CA，
+    /// 旧版本（FastGithub.*）装进系统信任区的根/中间证书同样属于本项目残留，必须一并清掉。
+    /// </summary>
+    private static readonly string[] SubjectMarkers = ["Tongtu", "FastGithub"];
+
+    private static bool MatchesSubject(string subject)
+    {
+        foreach (var marker in SubjectMarkers)
+        {
+            if (subject.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// 删除 CurrentUser\CA 中本项目历史证书，保留当前正在使用的那几张。
@@ -63,7 +80,7 @@ public static class CertStoreCleaner
             store.Open(OpenFlags.ReadOnly);
             foreach (var certificate in store.Certificates)
             {
-                if (certificate.Subject.Contains(SubjectMarker, StringComparison.OrdinalIgnoreCase)
+                if (MatchesSubject(certificate.Subject)
                     && !keep.Contains(certificate.Thumbprint)
                     && !machineOwned.Contains(certificate.Thumbprint))
                 {
@@ -152,7 +169,7 @@ public static class CertStoreCleaner
             var victims = new List<X509Certificate2>();
             foreach (var certificate in store.Certificates)
             {
-                if (certificate.Subject.Contains(SubjectMarker, StringComparison.OrdinalIgnoreCase)
+                if (MatchesSubject(certificate.Subject)
                     && !keep.Contains(certificate.Thumbprint)
                     && !machineOwned.Contains(certificate.Thumbprint))
                 {

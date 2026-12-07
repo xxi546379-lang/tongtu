@@ -7,9 +7,9 @@ namespace Tongtu.Core.Hosts;
 /// </summary>
 public sealed class HostsFileService
 {
-    private const string BeginMark = "# ==== Tongtu Next BEGIN ====";
-    private const string EndMark = "# ==== Tongtu Next END ====";
-    private const string ConflictPrefix = "#FG# ";
+    private const string BeginMark = "# ==== Tongtu BEGIN ====";
+    private const string EndMark = "# ==== Tongtu END ====";
+    private const string ConflictPrefix = "#TT# ";
     private const string IncompleteBlockMessage =
         "hosts 中的 Tongtu 标记块不完整（只有 BEGIN 没有 END）。为避免误删你自己的条目，操作已中止，请手工检查该文件后重试。";
     private const string EmptyWriteMessage =
