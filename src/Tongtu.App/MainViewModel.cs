@@ -84,6 +84,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string certText = "检测中";
     private string certHint = string.Empty;
     private bool certOk;
+    private string certDetail = "指纹读取中…";
+    private string certResult = string.Empty;
+    private bool certResultOk;
     private string uptimeText = "已运行 0 分钟";
     private string inspectionTimeText = "-";
     private DomainStatus? selectedDomain;
@@ -130,6 +133,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string CertHint { get => certHint; private set => SetField(ref certHint, value); }
 
     public bool CertOk { get => certOk; private set => SetField(ref certOk, value); }
+
+    /// <summary>面板上常驻显示的证书信息（指纹 + 到期），安装成功与否都能看到依据。</summary>
+    public string CertDetail { get => certDetail; private set => SetField(ref certDetail, value); }
+
+    /// <summary>最近一次点「安装证书」的结果，空串表示还没点过。</summary>
+    public string CertResult
+    {
+        get => certResult;
+        private set
+        {
+            if (SetField(ref certResult, value))
+            {
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasCertResult)));
+            }
+        }
+    }
+
+    public bool CertResultOk { get => certResultOk; private set => SetField(ref certResultOk, value); }
+
+    public bool HasCertResult => !string.IsNullOrEmpty(certResult);
 
     public string UptimeText { get => uptimeText; private set => SetField(ref uptimeText, value); }
 
@@ -665,6 +688,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             await runtime.StartProxyAsync();
+            ApplyStartupCertMessage(runtime.LastCertMessage);
 
             // 启动即选线：先跑一轮探测，把每个域名延迟最低的 IP 写进解析缓存，再接管 hosts。
             // 顺序反过来，第一批请求会打到旧缓存里的次优节点，体感就是"刚点启动那几秒特别慢"。
@@ -1054,17 +1078,89 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task InstallCaAsync()
     {
         StatusText = "正在安装 CA...";
+        CertResult = "正在安装，请在系统“安全警告”里点“是”…";
+        CertResultOk = false;
         try
         {
             var message = await Task.Run(runtime.InstallCa);
             StatusText = message;
+
+            // 装完立刻重算，不受 20 秒节流影响——否则点完按钮面板还是旧状态，
+            // 用户根本看不出到底装成功了没有。
+            certCheckedAt = DateTime.MinValue;
+            certCheckValue = runtime.Certs.IsCaInstalled();
+            RefreshCertState(force: true);
+            CertResultOk = certCheckValue;
+            CertResult = certCheckValue
+                ? $"安装成功：已受信任 · 指纹 {ShortThumb()} · 到期 {CaNotAfter():yyyy-MM-dd}"
+                : message;
+            runtime.Log.Info($"界面安装证书结果：{CertResult}");
         }
         catch (Exception ex)
         {
             // 装证书需要写当前用户证书库，权限被组策略/安全软件挡掉是常见情况。
             // 这里必须兜住：异常会冒到 async void 事件处理器，直接终止进程。
             StatusText = $"安装 CA 失败：{ex.Message}";
+            CertResult = $"安装失败：{ex.Message}";
+            CertResultOk = false;
             runtime.Log.Error($"安装 CA 失败：{ex}");
+        }
+    }
+
+    /// <summary>
+    /// 启动时自动装证书的结果也要落到界面上，否则用户点开只看到“有效”，
+    /// 不知道这次是不是刚装过、有没有失败。
+    /// </summary>
+    private void ApplyStartupCertMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        certCheckedAt = DateTime.MinValue;
+        RefreshCertState(force: true);
+
+        if (message.Contains("等待确认", StringComparison.Ordinal)
+            || message.Contains("失败", StringComparison.Ordinal))
+        {
+            CertResultOk = false;
+            CertResult = message;
+            return;
+        }
+
+        if (message.Contains("自动安装", StringComparison.Ordinal)
+            || message.Contains("清理", StringComparison.Ordinal))
+        {
+            CertResultOk = certCheckValue;
+            CertResult = certCheckValue
+                ? $"刚完成自动安装 · 指纹 {ShortThumb()} · 到期 {CaNotAfter():yyyy-MM-dd}"
+                : message;
+        }
+    }
+
+    private string ShortThumb()
+    {
+        try
+        {
+            var status = runtime.Certs.GetCaStatus();
+            return status.Thumbprint.Length >= 8 ? status.Thumbprint[..8] + "…" : status.Thumbprint;
+        }
+        catch (Exception)
+        {
+            return "读取失败";
+        }
+    }
+
+    private DateTime CaNotAfter()
+    {
+        try
+        {
+            return runtime.Certs.GetCaStatus().NotAfter;
+        }
+        catch (Exception)
+        {
+            return DateTime.MinValue;
         }
     }
 
@@ -1377,9 +1473,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         : $"GitHub 已连通，{total} 个域名全部可达";
     }
 
-    private void RefreshCertState()
+    private void RefreshCertState(bool force = false)
     {
-        if ((DateTime.Now - certCheckedAt).TotalSeconds < 20)
+        if (!force && (DateTime.Now - certCheckedAt).TotalSeconds < 20)
         {
             return;
         }
@@ -1387,16 +1483,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         certCheckedAt = DateTime.Now;
         try
         {
-            certCheckValue = runtime.Certs.IsCaInstalled();
+            var status = runtime.Certs.GetCaStatus();
+            certCheckValue = status.Trusted;
+            var thumb = status.Thumbprint;
+            CertDetail = $"指纹 {(thumb.Length >= 8 ? thumb[..8] + "…" : thumb)} · 到期 {status.NotAfter:yyyy-MM-dd}";
         }
         catch (Exception)
         {
             certCheckValue = false;
+            CertDetail = "证书信息读取失败";
         }
 
         CertOk = certCheckValue;
         CertText = certCheckValue ? "有效" : "未安装";
-        CertHint = certCheckValue ? "已装入受信任存储" : "点下方「安装证书」";
+        CertHint = certCheckValue ? "已装入受信任存储" : "点「安装证书」后在系统弹窗点“是”";
     }
 
     private bool SafeIsHostsApplied()

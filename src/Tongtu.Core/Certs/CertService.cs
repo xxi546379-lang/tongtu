@@ -594,6 +594,18 @@ public sealed class CertService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 给界面用的证书快照：是否已受信任、指纹、到期时间、证书文件位置。
+    /// 界面只展示，不参与信任判断，避免两处各自实现一套口径。
+    /// </summary>
+    public readonly record struct CaStatus(bool Trusted, string Thumbprint, DateTime NotAfter, string Path);
+
+    public CaStatus GetCaStatus()
+    {
+        var cert = GetCaCertificate();
+        return new CaStatus(IsCaInstalled(), cert.Thumbprint, cert.NotAfter, CaCertPath);
+    }
+
     public bool IsCaInstalled()
     {
         if (!OperatingSystem.IsWindows())

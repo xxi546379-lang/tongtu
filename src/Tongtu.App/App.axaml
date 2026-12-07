@@ -115,6 +115,18 @@
       <Setter Property="FontSize" Value="22" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
     </Style>
+    <Style Selector="TextBlock.value.ok">
+      <Setter Property="Foreground" Value="{DynamicResource Up}" />
+    </Style>
+    <Style Selector="TextBlock.value.warn">
+      <Setter Property="Foreground" Value="{DynamicResource Warn}" />
+    </Style>
+    <Style Selector="TextBlock.micro.ok">
+      <Setter Property="Foreground" Value="{DynamicResource Up}" />
+    </Style>
+    <Style Selector="TextBlock.micro.warn">
+      <Setter Property="Foreground" Value="{DynamicResource Warn}" />
+    </Style>
 
     <!-- 状态点 -->
     <Style Selector="TextBlock.dot">

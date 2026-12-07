@@ -29,6 +29,9 @@ public sealed class AppRuntime : IAsyncDisposable
 
     public TongtuOptions Options { get; }
 
+    /// <summary>启动时自动检查/安装根 CA 的结果，界面直接拿它做可见反馈。</summary>
+    public string? LastCertMessage { get; private set; }
+
     public DataPaths Paths { get; }
 
     public LogBus Log { get; }
@@ -149,10 +152,12 @@ public sealed class AppRuntime : IAsyncDisposable
         // 但 HTTP 与 hosts 接管仍然可用，原因留在日志里供排查。
         try
         {
-            Log.Info($"证书检查：{Certs.EnsureTrusted()}");
+            LastCertMessage = Certs.EnsureTrusted();
+            Log.Info($"证书检查：{LastCertMessage}");
         }
         catch (Exception ex)
         {
+            LastCertMessage = $"根 CA 自动信任失败：{ex.Message}";
             Log.Warn($"根 CA 自动信任失败（HTTPS 可能提示证书错误）：{ex.Message}");
         }
 

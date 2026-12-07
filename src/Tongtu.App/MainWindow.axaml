@@ -222,8 +222,9 @@
             <Border Grid.Column="6" Classes="tile">
               <StackPanel Spacing="4">
                 <TextBlock Text="根证书" Classes="label" />
-                <TextBlock Text="{Binding CertText}" Classes="value" />
+                <TextBlock Text="{Binding CertText}" Classes="value" Classes.ok="{Binding CertOk}" Classes.warn="{Binding !CertOk}" />
                 <TextBlock Text="{Binding CertHint}" Classes="micro" />
+                <TextBlock Text="{Binding CertDetail}" Classes="micro" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
           </Grid>
@@ -292,6 +293,9 @@
                       <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
                     </Grid>
                   </Button>
+                  <TextBlock Text="{Binding CertResult}" IsVisible="{Binding HasCertResult}"
+                             Classes="micro" Classes.ok="{Binding CertResultOk}" Classes.warn="{Binding !CertResultOk}"
+                             TextWrapping="Wrap" Margin="6,2,6,6" />
                   <Button Classes="action" Click="OnRestoreHostsClick" IsVisible="{Binding IsHostsApplied}">
                     <Grid ColumnDefinitions="*,Auto">
                       <TextBlock Grid.Column="0" Text="还原 hosts" FontSize="13" VerticalAlignment="Center" />
