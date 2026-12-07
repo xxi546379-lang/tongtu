@@ -1,0 +1,272 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.Tasks;
+using Tongtu.Core.Diagnostics;
+
+namespace Tongtu.Core.Certs;
+
+/// <summary>
+/// 清理当前用户“中间证书颁发机构”里本项目的历史残留。
+///
+/// 为什么需要：Windows Schannel 在 TLS 握手后会把自己签发/收到的中间证书
+/// 缓存进 CurrentUser\CA。每换一次数据目录、每重装一次，就多一套同名 CA。
+/// 攒到几十套之后，X509Chain.Build 会在大量同名证书里选错签发者，
+/// 直接抛“An unknown chain building error occurred”，表现为所有 HTTPS
+/// MITM 握手全挂——这正是用户侧“用着用着突然全部打不开”的根因。
+///
+/// 该存储可写，删除不需要 UI 确认（与 Root 存储不同），因此可以在启动时自净。
+/// </summary>
+public static class CertStoreCleaner
+{
+    private const string SubjectMarker = "Tongtu";
+
+    /// <summary>
+    /// 删除 CurrentUser\CA 中本项目历史证书，保留当前正在使用的那几张。
+    /// </summary>
+    /// <returns>实际删掉的张数；非 Windows 或失败返回 0。</returns>
+    public static int CleanIntermediateStore(LogBus? log, params string?[] keepThumbprints)
+        => CleanStore(StoreName.CertificateAuthority, "当前用户 CA 存储", "历史中间 CA 证书", log, keepThumbprints);
+
+    /// <summary>
+    /// 删除 CurrentUser\Root 中本项目历史根证书，只保留当前在用的那张。
+    ///
+    /// 为什么需要：早期版本每重建一次数据目录就会生成一套新根 CA 并装进信任区，
+    /// 旧的不清理，信任区里就会堆一串同名根证书。每一张都能签发任意域名的
+    /// HTTPS 证书，多留一张就是多一份攻击面；同时同名根证书过多也会让
+    /// X509Chain.Build 选错签发者，导致 MITM 握手失败。
+    ///
+    /// 注意：直接调 X509Store.Remove 会被 CryptoAPI 拒绝（"The operation is on
+    /// user root store and UI is not allowed"），用户根存储的写操作要求交互确认。
+    /// certutil 用同一套存储但不受此限制，所以删除交给它做。
+    ///
+    /// Root 存储作用于当前用户，不需要管理员权限。
+    /// </summary>
+    /// <returns>实际删掉的张数；非 Windows 或失败返回 0。</returns>
+    public static int CleanRootStore(LogBus? log, params string?[] keepThumbprints)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        var keep = ToSet(keepThumbprints);
+        // CurrentUser 的证书视图在部分系统上会合并同名的机器级证书，
+        // 那些证书属于系统存储，当前用户删除会被拒绝。先排除它们，
+        // 避免每次启动都尝试删除一张删不掉的证书，还虚报“已清理”。
+        var machineOwned = GetLocalMachineThumbprints(StoreName.Root);
+
+        var victims = new List<string>();
+        try
+        {
+            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadOnly);
+            foreach (var certificate in store.Certificates)
+            {
+                if (certificate.Subject.Contains(SubjectMarker, StringComparison.OrdinalIgnoreCase)
+                    && !keep.Contains(certificate.Thumbprint)
+                    && !machineOwned.Contains(certificate.Thumbprint))
+                {
+                    victims.Add(certificate.Thumbprint);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            log?.Warn($"枚举用户根证书失败（跳过清理）：{ex.Message}");
+            return 0;
+        }
+
+        var removed = 0;
+        foreach (var thumbprint in victims)
+        {
+            // certutil 删除不存在的证书也会返回 0（实测），必须以“删完回查”为准，
+            // 否则每次启动都会写一条并不存在的“已清理 N 张历史根证书”。
+            if (DeleteWithCertutil("Root", thumbprint) && !Contains(StoreName.Root, thumbprint))
+            {
+                removed++;
+            }
+        }
+
+        Report(log, removed, victims.Count, "历史根 CA 证书", "当前用户根证书存储");
+        return removed;
+    }
+
+    private static bool DeleteWithCertutil(string storeName, string thumbprint)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo("certutil")
+            {
+                Arguments = $"-user -delstore {storeName} {thumbprint}",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return false;
+            }
+
+            // 并发读取两路输出避免管道对锁；超时直接结束进程，防止挂起的子进程拖住清理流程。
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(5000))
+            {
+                try { process.Kill(); } catch { /* 已退出也无妨 */ }
+                return false;
+            }
+
+            Task.WaitAll(stdout, stderr);
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static int CleanStore(
+        StoreName storeName,
+        string storeLabel,
+        string victimLabel,
+        LogBus? log,
+        string?[] keepThumbprints)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        var keep = ToSet(keepThumbprints);
+        var machineOwned = GetLocalMachineThumbprints(storeName);
+
+        try
+        {
+            using var store = new X509Store(storeName, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+
+            var victims = new List<X509Certificate2>();
+            foreach (var certificate in store.Certificates)
+            {
+                if (certificate.Subject.Contains(SubjectMarker, StringComparison.OrdinalIgnoreCase)
+                    && !keep.Contains(certificate.Thumbprint)
+                    && !machineOwned.Contains(certificate.Thumbprint))
+                {
+                    victims.Add(certificate);
+                }
+            }
+
+            var removed = 0;
+            foreach (var victim in victims)
+            {
+                var thumbprint = victim.Thumbprint;
+                try
+                {
+                    store.Remove(victim);
+                }
+                catch (CryptographicException)
+                {
+                    // 用户 CA 存储在部分系统上也会拒绝写入，交给 certutil 再试一次
+                }
+                finally
+                {
+                    victim.Dispose();
+                }
+
+                var gone = !Contains(storeName, thumbprint);
+                if (!gone)
+                {
+                    gone = DeleteWithCertutil(storeName == StoreName.Root ? "Root" : "CA", thumbprint)
+                        && !Contains(storeName, thumbprint);
+                }
+
+                if (gone)
+                {
+                    removed++;
+                }
+            }
+
+            Report(log, removed, victims.Count, victimLabel, storeLabel);
+            return removed;
+        }
+        catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            log?.Warn($"清理{victimLabel}失败（不影响本次运行）：{ex.Message}");
+            return 0;
+        }
+    }
+
+    private static HashSet<string> ToSet(string?[] thumbprints)
+    {
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var thumbprint in thumbprints)
+        {
+            if (!string.IsNullOrWhiteSpace(thumbprint))
+            {
+                keep.Add(thumbprint);
+            }
+        }
+
+        return keep;
+    }
+
+    /// <summary>机器级存储里的同名证书不属于当前用户，当前用户也删不掉，先收集起来排除。</summary>
+    private static HashSet<string> GetLocalMachineThumbprints(StoreName storeName)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!OperatingSystem.IsWindows())
+        {
+            return result;
+        }
+
+        try
+        {
+            using var store = new X509Store(storeName, StoreLocation.LocalMachine);
+            store.Open(OpenFlags.ReadOnly);
+            foreach (var certificate in store.Certificates)
+            {
+                result.Add(certificate.Thumbprint);
+            }
+        }
+        catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // 读不到机器存储时按“没有机器证书”处理；后续删除仍会逐张回查
+        }
+
+        return result;
+    }
+
+    /// <summary>删除后回查：只有当前用户存储里确实找不到这张证书，才算清理成功。</summary>
+    private static bool Contains(StoreName storeName, string thumbprint)
+    {
+        try
+        {
+            using var store = new X509Store(storeName, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadOnly);
+            return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Count > 0;
+        }
+        catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // 查不到结果时按“仍存在”处理，宁可少报，也不虚报清理成功
+            return true;
+        }
+    }
+
+    private static void Report(LogBus? log, int removed, int total, string victimLabel, string storeLabel)
+    {
+        if (removed > 0)
+        {
+            log?.Info($"已清理 {removed} 张{victimLabel}（{storeLabel}）");
+        }
+
+        var failed = total - removed;
+        if (failed > 0)
+        {
+            log?.Warn($"有 {failed} 张{victimLabel}未能自动删除（{storeLabel}），不影响本次运行；确认无用时可手动清理");
+        }
+    }
+}

@@ -1,0 +1,208 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.DomainResolve;
+
+namespace Tongtu.Core.Http;
+
+/// <summary>
+/// 绕过系统 DNS 的上游连接器：按解析结果竞速建连，按需手动完成 TLS 握手并伪装 SNI。
+/// v2（2026-12-05）：原先按延迟顺序串行试 IP，首个 IP 抖动时要白等到超时才换下一个，
+/// 最坏 6 条候选 × connectTimeout 全走一遍。改成错峰并发竞速（Happy Eyeballs 的 TCP 版）：
+/// 第 1 个立即发，之后每 200ms 追加一个，谁先握手成功用谁，其余取消并回收。
+/// </summary>
+public sealed class UpstreamConnector
+{
+    /// <summary>错峰间隔：给最快的那条一点先手优势，避免一上来就开满连接把上游打醒。</summary>
+    private const int StaggerDelayMs = 200;
+
+    private readonly DomainResolver resolver;
+    private readonly TimeSpan connectTimeout;
+
+    public UpstreamConnector(DomainResolver resolver, int connectTimeoutMs)
+    {
+        this.resolver = resolver;
+        connectTimeout = TimeSpan.FromMilliseconds(connectTimeoutMs);
+    }
+
+    public async Task<Stream> ConnectAsync(
+        string host,
+        int port,
+        RouteRule config,
+        bool useTls,
+        CancellationToken cancellationToken)
+    {
+        var addresses = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
+        var failures = new ConcurrentBag<Exception>();
+        if (addresses.Count == 0)
+        {
+            throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP", failures.ToArray());
+        }
+
+        // 不 dispose：取消后仍在跑的 Attempt 还要读它的 Token，提前 dispose 会变成 ObjectDisposedException 噪音
+        var raceSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var pending = new List<Task<Stream?>>(addresses.Count);
+        for (var index = 0; index < addresses.Count; index++)
+        {
+            pending.Add(AttemptAsync(addresses[index], index));
+        }
+
+        try
+        {
+            while (pending.Count > 0)
+            {
+                var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(completed);
+                var stream = await completed.ConfigureAwait(false);
+                if (stream is not null)
+                {
+                    raceSource.Cancel();
+                    DisposeLateWinners(pending);
+                    return stream;
+                }
+            }
+        }
+        finally
+        {
+            raceSource.Cancel();
+            if (pending.Count > 0)
+            {
+                DisposeLateWinners(pending);
+            }
+
+            // 等落败的连接真正退出，再释放 CTS。CreateLinkedTokenSource 会在父 token 上注册回调，
+            // 不 Dispose 就永远摘不掉——每建一次连留一条回调，长时间运行就是持续增长的回调链。
+            // 落败方此时都已收到取消，正常在几十毫秒内收敛，加 2 秒兜底防止个别卡死的拖住返回。
+            if (pending.Count > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 落败连接抛什么异常都与本次请求无关
+                }
+            }
+
+            raceSource.Dispose();
+        }
+
+        throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP", failures.ToArray());
+
+        async Task<Stream?> AttemptAsync(ResolvedAddress candidate, int index)
+        {
+            try
+            {
+                if (index > 0)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(StaggerDelayMs * index), raceSource.Token).ConfigureAwait(false);
+                }
+
+                return await ConnectOneAsync(candidate.Address, port, host, config, useTls, raceSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (raceSource.IsCancellationRequested)
+            {
+                // 已经有人赢了，这条不必再报错
+                return null;
+            }
+            catch (Exception ex)
+            {
+                failures.Add(ex);
+                // 把连不上的候选拉黑一分钟：否则下次解析仍会把它排进来，
+                // 每次请求都白等一个 connectTimeout（10 秒）才轮到下一个 IP。
+                resolver.Failures.MarkFailed(candidate.Address);
+                return null;
+            }
+        }
+    }
+
+    /// <summary>输掉竞速但握手晚了一步成功的连接，必须回收，否则句柄泄漏。</summary>
+    private static void DisposeLateWinners(List<Task<Stream?>> losers)
+    {
+        foreach (var loser in losers)
+        {
+            _ = loser.ContinueWith(
+                task =>
+                {
+                    if (task.Status == TaskStatus.RanToCompletion && task.Result is { } stream)
+                    {
+                        stream.Dispose();
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private async Task<Stream> ConnectOneAsync(
+        IPAddress address,
+        int port,
+        string host,
+        RouteRule config,
+        bool useTls,
+        CancellationToken token)
+    {
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeoutSource.CancelAfter(connectTimeout);
+
+        Socket? socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+        };
+
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(address, port), timeoutSource.Token).ConfigureAwait(false);
+
+            var network = new NetworkStream(socket, ownsSocket: true);
+            socket = null;
+
+            if (!useTls)
+            {
+                return network;
+            }
+
+            var ssl = new SslStream(network, leaveInnerStreamOpen: false);
+            try
+            {
+                await ssl.AuthenticateAsClientAsync(
+                    new SslClientAuthenticationOptions
+                    {
+                        TargetHost = GetTargetHost(host, config, address),
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                        RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
+                            SslCertificateValidator.Validate(host, config, certificate, errors),
+                    },
+                    timeoutSource.Token).ConfigureAwait(false);
+
+                return ssl;
+            }
+            catch
+            {
+                ssl.Dispose();
+                throw;
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{address}:{port} 连接超时");
+        }
+        finally
+        {
+            socket?.Dispose();
+        }
+    }
+
+    public static string GetTargetHost(string host, RouteRule config, IPAddress address)
+    {
+        var value = config.ResolveSni().Render(host, address);
+        return string.IsNullOrWhiteSpace(value) ? address.ToString() : value;
+    }
+}

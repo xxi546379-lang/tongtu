@@ -1,0 +1,670 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.Tasks;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.Diagnostics;
+
+namespace Tongtu.Core.Certs;
+
+/// <summary>
+/// 本机自签根 CA、中间 CA 与按域名动态签发的服务器证书。
+/// 采用“根 CA -> 中间 CA -> 域名证书”三级结构，服务器握手时下发叶证书和中间证书，
+/// 客户端只需信任根证书即可完成链校验。
+/// 只对配置命中（或 localhost 白名单）的域名签发，缓存按 LRU 限定容量。
+/// </summary>
+public sealed class CertService : IDisposable
+{
+    private static readonly TimeSpan EvictedCertDisposeDelay = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// RFC 6960 §4.2.2.2.1 的 id-pkix-ocsp-nocheck：声明「本证书无需检查吊销状态」。
+    /// 私有 CA 没有 CRL/OCSP 端点，不写这个扩展时 Windows Schannel 会直接拒绝握手
+    /// （CRYPT_E_NO_REVOCATION_CHECK），curl、部分 .NET 客户端和老版本 git 都会连不上。
+    /// </summary>
+    private const string OcspNoCheckOid = "1.3.6.1.5.5.7.48.1.5";
+
+    private readonly LogBus log;
+    private readonly DomainRuleTable? rules;
+    private readonly bool allowLocalhost;
+    private readonly int cacheCapacity;
+    private readonly Lazy<X509Certificate2> root;
+    private readonly Lazy<X509Certificate2> intermediate;
+    private readonly Lazy<X509Certificate2> rootPublic;
+    private readonly Lazy<X509Certificate2> intermediatePublic;
+
+    private readonly object cacheGate = new();
+    private readonly Dictionary<string, LinkedListNode<CachedCert>> cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<CachedCert> cacheOrder = new();
+    private readonly ConcurrentQueue<(DateTimeOffset Due, X509Certificate2 Certificate)> pendingDisposals = new();
+    private readonly Timer disposalTimer;
+
+    private long lastRejectLogTicks;
+    private long lastEvictLogTicks;
+    private int suppressedRejects;
+    private bool disposed;
+
+    public string CaCertPath { get; }
+
+    public string CaPfxPath { get; }
+
+    public string IntermediateCertPath { get; }
+
+    public string IntermediatePfxPath { get; }
+
+    /// <summary>当前缓存的域名证书数量，用于容量验收。</summary>
+    public int ServerCertCacheCount
+    {
+        get
+        {
+            lock (cacheGate)
+            {
+                return cache.Count;
+            }
+        }
+    }
+
+    public CertService(
+        string certDir,
+        LogBus log,
+        DomainRuleTable? rules = null,
+        int cacheCapacity = 256,
+        bool allowLocalhost = true,
+        bool cleanStoreOnStart = true)
+    {
+        this.log = log;
+        this.rules = rules;
+        this.cacheCapacity = cacheCapacity <= 0 ? 256 : cacheCapacity;
+        this.allowLocalhost = allowLocalhost;
+        Directory.CreateDirectory(certDir);
+        CaPfxPath = Path.Combine(certDir, "tongtu-root-ca.pfx");
+        CaCertPath = Path.Combine(certDir, "tongtu-root-ca.cer");
+        IntermediatePfxPath = Path.Combine(certDir, "tongtu-intermediate-ca.pfx");
+        IntermediateCertPath = Path.Combine(certDir, "tongtu-intermediate-ca.cer");
+
+        root = new Lazy<X509Certificate2>(LoadOrCreateRoot, LazyThreadSafetyMode.ExecutionAndPublication);
+        intermediate = new Lazy<X509Certificate2>(LoadOrCreateIntermediate, LazyThreadSafetyMode.ExecutionAndPublication);
+        rootPublic = new Lazy<X509Certificate2>(
+            () => new X509Certificate2(root.Value.Export(X509ContentType.Cert)),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        intermediatePublic = new Lazy<X509Certificate2>(
+            () => new X509Certificate2(intermediate.Value.Export(X509ContentType.Cert)),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+
+        disposalTimer = new Timer(
+            _ => DrainPendingDisposals(force: false),
+            null,
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromSeconds(30));
+
+        // 启动即自净：Schannel 会把每套历史中间证书缓存进 CurrentUser\CA，
+        // 攒多了会让链构建选错签发者、所有 HTTPS 握手失败。只留当前这套。
+        if (cleanStoreOnStart)
+        {
+            CleanupStaleStoreCertificates();
+        }
+    }
+
+    private void CleanupStaleStoreCertificates()
+    {
+        try
+        {
+            // 另一个实例可能在用另一套数据目录签发的中间证书。
+            // 把它当“历史残留”删掉，会让对方正在服务的 HTTPS 链突然断掉，
+            // 所以有别的实例在跑时这一轮不清理。
+            if (OtherInstanceRunning())
+            {
+                log.Info("检测到其他通途实例在运行，跳过历史中间证书清理（避免移除对方正在使用的证书）");
+                return;
+            }
+
+            // 访问 Value 会触发首次创建，确保保留的是本次真正要用的那一套
+            var keepRoot = root.Value.Thumbprint;
+            var keepIntermediate = intermediate.Value.Thumbprint;
+            CertStoreCleaner.CleanIntermediateStore(log, keepRoot, keepIntermediate);
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"证书库自净跳过：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 是否还有别的通途进程（界面版/常驻版/CLI）在运行。
+    /// 清理证书必须避让：不同数据目录会各有自己的根，互删会让正在跑的实例立即失去信任。
+    /// </summary>
+    private static bool OtherInstanceRunning()
+    {
+        var self = Environment.ProcessId;
+        foreach (var name in new[] { "Tongtu", "Tongtu.Resident", "Tongtu.Cli" })
+        {
+            Process[] processes;
+            try
+            {
+                processes = Process.GetProcessesByName(name);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            foreach (var process in processes)
+            {
+                using (process)
+                {
+                    if (process.Id != self)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public X509Certificate2 GetCaCertificate() => root.Value;
+
+    public X509Certificate2 CaPublicCertificate => rootPublic.Value;
+
+    /// <summary>
+    /// 域名是否允许签发：命中 DomainRuleTable，或（按配置）localhost/回环地址。
+    /// </summary>
+    public bool IsDomainAllowed(string domain)
+    {
+        var key = Normalize(domain);
+        if (allowLocalhost && IsLocalhost(key))
+        {
+            return true;
+        }
+
+        return rules is not null && rules.TryGet(key, out _);
+    }
+
+    public X509Certificate2? GetOrCreateServerCert(string domain) => GetOrCreate(domain)?.Certificate;
+
+    /// <summary>
+    /// 获取带完整链（叶证书 + 中间证书）的服务器证书上下文，避免客户端提示链不完整。
+    /// </summary>
+    public SslStreamCertificateContext? GetOrCreateServerCertContext(string domain) => GetOrCreate(domain)?.Context;
+
+    private CachedCert? GetOrCreate(string domain)
+    {
+        if (disposed)
+        {
+            return null;
+        }
+
+        var key = Normalize(domain);
+        if (!IsDomainAllowed(key))
+        {
+            LogRejected(key, "未命中 RouteRules");
+            return null;
+        }
+
+        lock (cacheGate)
+        {
+            if (cache.TryGetValue(key, out var node))
+            {
+                cacheOrder.Remove(node);
+                cacheOrder.AddFirst(node);
+                return node.Value;
+            }
+        }
+
+        // 生成证书耗时较长，放在锁外，避免阻塞其他域名命中缓存
+        var created = CreateCachedCert(key);
+        lock (cacheGate)
+        {
+            if (cache.TryGetValue(key, out var existing))
+            {
+                cacheOrder.Remove(existing);
+                cacheOrder.AddFirst(existing);
+                created.Certificate.Dispose();
+                return existing.Value;
+            }
+
+            var node = cacheOrder.AddFirst(created);
+            cache[key] = node;
+            while (cache.Count > cacheCapacity)
+            {
+                var last = cacheOrder.Last!;
+                cacheOrder.RemoveLast();
+                cache.Remove(last.Value.Domain);
+                // 延迟释放：可能仍有握手在使用旧证书
+                pendingDisposals.Enqueue((DateTimeOffset.UtcNow.Add(EvictedCertDisposeDelay), last.Value.Certificate));
+                LogEvicted(last.Value.Domain);
+            }
+
+            return created;
+        }
+    }
+
+    private CachedCert CreateCachedCert(string domain)
+    {
+        var certificate = CreateServerCert(domain);
+        var chain = new X509Certificate2Collection { intermediatePublic.Value, rootPublic.Value };
+
+        // 不能扫系统证书库来构建链：用户机器上会积累同名历史中间 CA
+        // （每换一次数据目录/重装就新增一套），链引擎在大量同名证书里选错签发者会直接失败，
+        // 表现为 SslStreamCertificateContext.Create 抛 "unknown chain building error"，
+        // 后果是所有 HTTPS MITM 握手全挂。这里显式声明只信任自己的根。
+        SslStreamCertificateContext context;
+        try
+        {
+            var trust = SslCertificateTrust.CreateForX509Collection(
+                new X509Certificate2Collection(rootPublic.Value),
+                sendTrustInHandshake: false);
+            context = SslStreamCertificateContext.Create(certificate, chain, offline: true, trust: trust);
+        }
+        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or ArgumentException)
+        {
+            log.Warn($"为 {domain} 按自定义信任构建证书上下文失败，退回默认信任：{ex.Message}");
+            context = SslStreamCertificateContext.Create(certificate, chain, offline: true);
+        }
+
+        return new CachedCert(domain, certificate, context);
+    }
+
+    private static string Normalize(string domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain))
+        {
+            return "localhost";
+        }
+
+        return domain.Trim().TrimEnd('.');
+    }
+
+    private static bool IsLocalhost(string domain)
+    {
+        return domain.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || (IPAddress.TryParse(domain, out var address) && IPAddress.IsLoopback(address));
+    }
+
+    private void LogRejected(string domain, string reason)
+    {
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref lastRejectLogTicks);
+        if (now - last >= 1000 && Interlocked.CompareExchange(ref lastRejectLogTicks, now, last) == last)
+        {
+            var suppressed = Interlocked.Exchange(ref suppressedRejects, 0);
+            var suffix = suppressed > 0 ? $"，已合并 {suppressed} 条" : string.Empty;
+            log.Warn($"证书签发已拒绝：{domain}（{reason}）{suffix}");
+            return;
+        }
+
+        Interlocked.Increment(ref suppressedRejects);
+    }
+
+    private void LogEvicted(string domain)
+    {
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref lastEvictLogTicks);
+        if (now - last >= 5000 && Interlocked.CompareExchange(ref lastEvictLogTicks, now, last) == last)
+        {
+            log.Info($"证书缓存淘汰最久未用：{domain}（命中上限 {cacheCapacity}）");
+        }
+    }
+
+    private void DrainPendingDisposals(bool force)
+    {
+        var now = DateTimeOffset.UtcNow;
+        while (pendingDisposals.TryPeek(out var item) && (force || item.Due <= now))
+        {
+            if (!pendingDisposals.TryDequeue(out item))
+            {
+                break;
+            }
+
+            try
+            {
+                item.Certificate.Dispose();
+            }
+            catch (Exception)
+            {
+                // 释放失败不影响主流程
+            }
+        }
+    }
+
+    private sealed record CachedCert(string Domain, X509Certificate2 Certificate, SslStreamCertificateContext Context);
+
+    private X509Certificate2 LoadOrCreateRoot()
+    {
+        if (File.Exists(CaPfxPath))
+        {
+            var existing = new X509Certificate2(CaPfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+            if (!File.Exists(CaCertPath))
+            {
+                File.WriteAllBytes(CaCertPath, existing.Export(X509ContentType.Cert));
+            }
+
+            log.Info($"已加载根 CA 证书：{CaCertPath}");
+            return existing;
+        }
+
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            "CN=Tongtu Root CA",
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 1, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign | X509KeyUsageFlags.DigitalSignature,
+            true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+
+        var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
+        File.WriteAllBytes(CaPfxPath, certificate.Export(X509ContentType.Pfx));
+        File.WriteAllBytes(CaCertPath, certificate.Export(X509ContentType.Cert));
+        log.Info($"已生成根 CA 证书：{CaCertPath}");
+
+        return new X509Certificate2(CaPfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    private X509Certificate2 LoadOrCreateIntermediate()
+    {
+        if (File.Exists(IntermediatePfxPath))
+        {
+            var existing = new X509Certificate2(IntermediatePfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+            if (!File.Exists(IntermediateCertPath))
+            {
+                File.WriteAllBytes(IntermediateCertPath, existing.Export(X509ContentType.Cert));
+            }
+
+            log.Info($"已加载中间 CA 证书：{IntermediateCertPath}");
+            return existing;
+        }
+
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            "CN=Tongtu Intermediate CA",
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign | X509KeyUsageFlags.DigitalSignature,
+            true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+        request.CertificateExtensions.Add(
+            X509AuthorityKeyIdentifierExtension.CreateFromCertificate(root.Value, true, false));
+        // 中间 CA 也标无需吊销检查：部分客户端（如 curl 的 Schannel 后端）会逐级校验证书链
+        request.CertificateExtensions.Add(
+            new X509Extension(OcspNoCheckOid, Array.Empty<byte>(), critical: false));
+
+        using var certificate = request.Create(
+            root.Value,
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddYears(5),
+            RandomNumberGenerator.GetBytes(16));
+        using var withKey = certificate.CopyWithPrivateKey(rsa);
+        File.WriteAllBytes(IntermediatePfxPath, withKey.Export(X509ContentType.Pfx));
+        File.WriteAllBytes(IntermediateCertPath, withKey.Export(X509ContentType.Cert));
+        log.Info($"已生成中间 CA 证书：{IntermediateCertPath}");
+
+        return new X509Certificate2(IntermediatePfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    private X509Certificate2 CreateServerCert(string domain)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            $"CN={domain}",
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment,
+            false));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new("1.3.6.1.5.5.7.3.1") },
+            false));
+        request.CertificateExtensions.Add(
+            X509AuthorityKeyIdentifierExtension.CreateFromCertificate(intermediate.Value, true, false));
+
+        var san = new SubjectAlternativeNameBuilder();
+        if (IPAddress.TryParse(domain, out var address))
+        {
+            san.AddIpAddress(address);
+        }
+        else
+        {
+            san.AddDnsName(domain);
+        }
+
+        request.CertificateExtensions.Add(san.Build());
+        // 叶子证书同样声明无需吊销检查，避免 Schannel 因找不到 CRL/OCSP 而中断握手
+        request.CertificateExtensions.Add(
+            new X509Extension(OcspNoCheckOid, Array.Empty<byte>(), critical: false));
+
+        using var certificate = request.Create(
+            intermediate.Value,
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddYears(1),
+            RandomNumberGenerator.GetBytes(16));
+        using var withKey = certificate.CopyWithPrivateKey(rsa);
+        return new X509Certificate2(withKey.Export(X509ContentType.Pfx));
+    }
+
+    /// <summary>
+    /// 尝试把根 CA 安装到系统信任区，返回给用户看的说明。
+    /// </summary>
+    public string InstallCa()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var publicCert = new X509Certificate2(GetCaCertificate().Export(X509ContentType.Cert));
+            if (IsTrusted(publicCert.Thumbprint))
+            {
+                return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
+            }
+
+            // X509Store.Add 写用户根存储时，系统可能弹出“安全警告”模态框等用户确认。
+            // 常驻版 --headless、CLI、服务这类没有人在电脑前的场景会一直卡在对话框上（实测）。
+            // certutil 写同一套存储但不弹窗，所以优先用它，并在添加后回查确认真的写进去了。
+            if (InstallWithCertutil(CaCertPath) && WaitUntilTrusted(publicCert.Thumbprint))
+            {
+                log.Info("根 CA 已通过 certutil 安装到当前用户根证书存储");
+                return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
+            }
+
+            // certutil 不可用时退回 CryptoAPI；交互式界面里最多弹一次确认框。
+            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+            store.Add(publicCert);
+            log.Info("根 CA 已安装到当前用户根证书存储");
+            return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return $"请手动执行：sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{CaCertPath}\"";
+        }
+
+        return $"请手动执行：sudo cp \"{CaCertPath}\" /usr/local/share/ca-certificates/tongtu.crt && sudo update-ca-certificates";
+    }
+
+    /// <summary>
+    /// 确保根 CA 处于受信任状态：没装就自动装，装了就顺手清掉历史遗留的旧根证书。
+    /// 启动流程调用这里，用户不必再单独点一次「安装证书」。
+    /// 非 Windows 平台写信任区需要 sudo，只返回一条可直接粘贴的命令。
+    /// </summary>
+    public string EnsureTrusted()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return InstallCa();
+        }
+
+        var alreadyTrusted = IsCaInstalled();
+        if (!alreadyTrusted)
+        {
+            InstallCa();
+        }
+
+        // 别的实例可能正在用另一套数据目录的根证书。把它当历史残留清掉，
+        // 对方正在服务的 HTTPS 会立即变成“不受信任”。有实例在跑时这轮不动证书。
+        if (OtherInstanceRunning())
+        {
+            return alreadyTrusted
+                ? "根 CA 已受信任（检测到其他实例在运行，跳过历史根证书清理）"
+                : "根 CA 已自动安装到当前用户根存储（检测到其他实例，跳过历史根证书清理）";
+        }
+
+        // 只保留本次正在使用的根证书，其余同名历史根全部清掉（多一张就多一份可签发任意 HTTPS 的能力）
+        var removed = CertStoreCleaner.CleanRootStore(log, root.Value.Thumbprint);
+
+        if (removed > 0)
+        {
+            return $"根 CA 已受信任，并清理 {removed} 张历史根证书";
+        }
+
+        return alreadyTrusted ? "根 CA 已受信任" : "根 CA 已自动安装到当前用户根存储";
+    }
+
+    /// <summary>
+    /// 用 certutil 把根证书写进当前用户根存储，供 CryptoAPI 拒绝无 UI 写入时回退。
+    /// 输出流必须并发读取，否则子进程把另一路管道写满后会和父进程互相等待（实测卡死）；
+    /// 超时未退出直接结束进程，绝不留下挂起的 certutil 拖住启动流程。
+    /// </summary>
+    private static bool InstallWithCertutil(string cerPath)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo("certutil")
+            {
+                Arguments = $"-user -addstore Root \"{cerPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return false;
+            }
+
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(10000))
+            {
+                try { process.Kill(); } catch { /* 已退出也无妨 */ }
+                return false;
+            }
+
+            Task.WaitAll(stdout, stderr);
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool IsCaInstalled()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            return IsTrusted(GetCaCertificate().Thumbprint);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>当前用户根存储里是否已有这张证书。</summary>
+    private static bool IsTrusted(string thumbprint)
+    {
+        try
+        {
+            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadOnly);
+            return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Count > 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// certutil 返回成功不代表证书一定落库（实测删除时会静默 no-op），
+    /// 安装后短暂重试回查，确认真的能读到再算成功。
+    /// </summary>
+    private static bool WaitUntilTrusted(string thumbprint)
+    {
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            if (IsTrusted(thumbprint))
+            {
+                return true;
+            }
+
+            Thread.Sleep(150);
+        }
+
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        disposalTimer.Dispose();
+
+        lock (cacheGate)
+        {
+            foreach (var node in cache.Values)
+            {
+                node.Value.Certificate.Dispose();
+            }
+
+            cache.Clear();
+            cacheOrder.Clear();
+        }
+
+        DrainPendingDisposals(force: true);
+
+        if (rootPublic.IsValueCreated)
+        {
+            rootPublic.Value.Dispose();
+        }
+
+        if (intermediatePublic.IsValueCreated)
+        {
+            intermediatePublic.Value.Dispose();
+        }
+
+        if (root.IsValueCreated)
+        {
+            root.Value.Dispose();
+        }
+
+        if (intermediate.IsValueCreated)
+        {
+            intermediate.Value.Dispose();
+        }
+    }
+}

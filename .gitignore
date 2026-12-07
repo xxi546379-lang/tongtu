@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+*.user
+TestResults/
+
+# 内部调研、复测记录与界面设计稿，不随仓库发布
+docs/

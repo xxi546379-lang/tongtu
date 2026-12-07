@@ -1,0 +1,16 @@
+<Project>
+
+  <PropertyGroup>
+    <!--
+      产品版本，所有项目统一从这里取。
+      之前只有 Tongtu.App.csproj 写了 Version，Core 和 Cli 都默认 1.0.0，
+      导致命令行版检查更新时把「当前版本」报成 1.0.0，
+      任何清单都被判定为「已是最新」（实测发现）。
+      发布新版本只改这一处。
+    -->
+    <Version>0.3.0</Version>
+    <Product>通途</Product>
+    <Company>Tongtu</Company>
+  </PropertyGroup>
+
+</Project>

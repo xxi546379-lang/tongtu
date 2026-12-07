@@ -1,0 +1,782 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:app="clr-namespace:Tongtu.App"
+        x:Class="Tongtu.App.MainWindow"
+        Title="通途 · GitHub 加速"
+        Width="1440"
+        Height="900"
+        MinWidth="1180"
+        MinHeight="760"
+        Background="{DynamicResource Bg}"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        WindowStartupLocation="CenterScreen">
+
+  <Window.Resources>
+    <StreamGeometry x:Key="IconSpeed">M9 1.5 L4.5 9 H8 L7 14.5 L11.5 7 H8 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconTraffic">M2 13.5 V8 M6 13.5 V4.5 M10 13.5 V9.5 M14 13.5 V2.5</StreamGeometry>
+    <StreamGeometry x:Key="IconDiag">M1.5 8 H4 L6 3 L9 13 L11 8 H14.5</StreamGeometry>
+    <StreamGeometry x:Key="IconLog">M3 3.5 H13 M3 8 H13 M3 12.5 H9</StreamGeometry>
+    <StreamGeometry x:Key="IconGear">M8 5.6 A2.4 2.4 0 1 0 8 10.4 A2.4 2.4 0 1 0 8 5.6 M8 1.5 V3.2 M8 12.8 V14.5 M1.5 8 H3.2 M12.8 8 H14.5</StreamGeometry>
+  </Window.Resources>
+
+  <Grid x:Name="RootGrid" ColumnDefinitions="240,*">
+
+    <!-- ================= 侧栏 ================= -->
+    <Border Grid.Column="0"
+            Background="{DynamicResource Sidebar}"
+            BorderBrush="{DynamicResource BorderBrush}"
+            BorderThickness="0,0,1,0">
+      <Grid Margin="14,22,14,16" RowDefinitions="Auto,Auto,*,Auto">
+
+        <StackPanel Grid.Row="0" Spacing="2" Margin="8,0,0,24">
+          <TextBlock Text="通途" FontSize="19" FontWeight="Bold" />
+          <TextBlock Text="GitHub 加速" FontSize="11" Foreground="{DynamicResource Ink3}" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="1" Spacing="2">
+
+          <Button Classes="nav" Classes.active="{Binding IsMainPage}" Tag="0" Click="OnNavClick">
+            <Grid ColumnDefinitions="3,26,*">
+              <Border Grid.Column="0" Width="3" Height="18" CornerRadius="2"
+                      Background="{DynamicResource Accent}"
+                      IsVisible="{Binding IsMainPage}" VerticalAlignment="Center" />
+              <Path Grid.Column="1" Data="{StaticResource IconSpeed}" Width="16" Height="16"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="2" Text="加速面板" VerticalAlignment="Center" Margin="8,0,0,0" />
+            </Grid>
+          </Button>
+
+          <Button Classes="nav" Classes.active="{Binding IsTrafficPage}" Tag="1" Click="OnNavClick">
+            <Grid ColumnDefinitions="3,26,*">
+              <Border Grid.Column="0" Width="3" Height="18" CornerRadius="2"
+                      Background="{DynamicResource Accent}"
+                      IsVisible="{Binding IsTrafficPage}" VerticalAlignment="Center" />
+              <Path Grid.Column="1" Data="{StaticResource IconTraffic}" Width="16" Height="16"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="2" Text="流量监控" VerticalAlignment="Center" Margin="8,0,0,0" />
+            </Grid>
+          </Button>
+
+          <Button Classes="nav" Classes.active="{Binding IsDiagnosePage}" Tag="2" Click="OnNavClick">
+            <Grid ColumnDefinitions="3,26,*">
+              <Border Grid.Column="0" Width="3" Height="18" CornerRadius="2"
+                      Background="{DynamicResource Accent}"
+                      IsVisible="{Binding IsDiagnosePage}" VerticalAlignment="Center" />
+              <Path Grid.Column="1" Data="{StaticResource IconDiag}" Width="16" Height="16"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="2" Text="域名诊断" VerticalAlignment="Center" Margin="8,0,0,0" />
+            </Grid>
+          </Button>
+
+          <Button Classes="nav" Classes.active="{Binding IsLogPage}" Tag="3" Click="OnNavClick">
+            <Grid ColumnDefinitions="3,26,*">
+              <Border Grid.Column="0" Width="3" Height="18" CornerRadius="2"
+                      Background="{DynamicResource Accent}"
+                      IsVisible="{Binding IsLogPage}" VerticalAlignment="Center" />
+              <Path Grid.Column="1" Data="{StaticResource IconLog}" Width="16" Height="16"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="2" Text="日志" VerticalAlignment="Center" Margin="8,0,0,0" />
+            </Grid>
+          </Button>
+
+          <Button Classes="nav" Classes.active="{Binding IsSettingsPage}" Tag="4" Click="OnNavClick">
+            <Grid ColumnDefinitions="3,26,*">
+              <Border Grid.Column="0" Width="3" Height="18" CornerRadius="2"
+                      Background="{DynamicResource Accent}"
+                      IsVisible="{Binding IsSettingsPage}" VerticalAlignment="Center" />
+              <Path Grid.Column="1" Data="{StaticResource IconGear}" Width="16" Height="16"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="2" Text="设置" VerticalAlignment="Center" Margin="8,0,0,0" />
+            </Grid>
+          </Button>
+
+        </StackPanel>
+
+        <TextBlock Grid.Row="3" Text="{Binding UptimeText}" FontSize="11"
+                   Foreground="{DynamicResource Ink3}" Margin="8,0,0,0" />
+      </Grid>
+    </Border>
+
+    <!-- ================= 右侧 ================= -->
+    <Grid Grid.Column="1" RowDefinitions="56,*">
+
+      <!-- 顶栏 -->
+      <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto" Margin="24,0,24,0">
+        <TextBlock Grid.Column="0" Text="{Binding PageTitle}" FontSize="17" FontWeight="SemiBold"
+                   VerticalAlignment="Center" />
+
+        <Border Grid.Column="1" Classes="pill" VerticalAlignment="Center" Margin="0,0,12,0">
+          <StackPanel Orientation="Horizontal" Spacing="7">
+            <TextBlock Text="●" Classes="dot" Classes.ok="{Binding IsRunning}"
+                       Classes.warn="{Binding HasHostsWarning}" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding ModeText}" FontSize="12" Foreground="{DynamicResource Ink2}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Border>
+
+        <Button Grid.Column="2" Content="全量测速" Classes="ghost" Margin="0,0,8,0"
+                VerticalAlignment="Center" Click="OnTestClick" />
+
+        <Button Grid.Column="3" Content="启动" Classes="primary" IsVisible="{Binding !IsRunning}"
+                VerticalAlignment="Center" Click="OnStartClick" />
+        <Button Grid.Column="3" Content="停止" Classes="ghost" IsVisible="{Binding IsRunning}"
+                VerticalAlignment="Center" Click="OnStopClick" />
+      </Grid>
+
+      <Grid Grid.Row="1" Margin="24,6,24,20">
+
+        <!-- ================= 加速面板 ================= -->
+        <Grid IsVisible="{Binding IsMainPage}" RowDefinitions="Auto,16,Auto,16,Auto,16,*">
+
+          <!-- hosts 残留警示（独占第 0 行，避免与结论卡叠在一起） -->
+          <Border Grid.Row="0" IsVisible="{Binding HasHostsWarning}"
+                  Background="{DynamicResource Card}"
+                  BorderBrush="{DynamicResource Down}" BorderThickness="3,1,1,1"
+                  CornerRadius="8" Padding="14,10" Margin="0,0,0,12">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Spacing="2">
+                <TextBlock Text="hosts 状态异常" FontWeight="SemiBold" Foreground="{DynamicResource Down}" />
+                <TextBlock Text="{Binding HostsWarningText}" Classes="muted" />
+              </StackPanel>
+              <Button Grid.Column="1" Content="一键还原" VerticalAlignment="Center" Click="OnRestoreHostsClick" />
+            </Grid>
+          </Border>
+
+          <!-- 第一行：结论 -->
+          <Grid Grid.Row="2" Margin="0,0,0,0" ColumnDefinitions="*,16,320">
+            <Border Grid.Column="0" Classes="card" Padding="20,14">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
+                  <TextBlock Text="延迟 · 探测域名中位" Classes="label"
+                             ToolTip.Tip="取各探测域名 TCP 建连耗时排序后的中间值。单个域名变慢不会拉高这个数字，比算术平均更接近日常体感。" />
+                  <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,0,0">
+                    <TextBlock Text="{Binding AverageLatencyValue}" Classes="big" />
+                    <TextBlock Text="ms" FontSize="17" Foreground="{DynamicResource Ink3}"
+                               VerticalAlignment="Bottom" Margin="0,0,0,12" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding LatencySpreadText}" Classes="micro" />
+                  <TextBlock Text="{Binding HealthSentence}" Classes="muted" Margin="0,4,0,0" />
+                </StackPanel>
+
+                <app:TrafficChart Grid.Column="1" Name="MiniChart" Height="52" Margin="26,0"
+                                  VerticalAlignment="Center" IsHitTestVisible="False" ShowLabels="False" />
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+                  <Border Width="1" Background="{DynamicResource BorderBrush}" Margin="0,6" />
+                  <Grid Width="88" Height="88"
+                        ToolTip.Tip="健康分 = 可达率 60% + 延迟 25% + 稳定性 15%。延迟按探测域名中位扣分（100ms 内满分、500ms 归零），稳定性按最慢与最快的跨度扣分（300ms 扣满）。">
+                    <Ellipse Width="88" Height="88" Stroke="{DynamicResource Panel2}" StrokeThickness="7" />
+                    <Arc Width="88" Height="88" StartAngle="-90" SweepAngle="{Binding HealthSweep}"
+                         Stroke="{DynamicResource Accent}" StrokeThickness="7"
+                         StrokeLineCap="Round" Fill="Transparent" />
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="0">
+                      <TextBlock Text="{Binding HealthScoreText}" FontFamily="Cascadia Mono, Consolas"
+                                 FontSize="22" HorizontalAlignment="Center" />
+                      <TextBlock Text="健康分" FontSize="10" Foreground="{DynamicResource Ink3}"
+                                 HorizontalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <Border Grid.Column="2" Classes="card" Padding="18">
+              <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="最近巡检" Classes="h2" />
+                  <TextBlock Grid.Column="1" Text="{Binding InspectionTimeText}" Classes="micro" />
+                </Grid>
+                <TextBlock Text="{Binding StatusText}" Classes="muted" TextWrapping="Wrap" />
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="正向代理" Classes="label" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1" Text="{Binding ConnectText}" Classes="mono" />
+                </Grid>
+              </StackPanel>
+            </Border>
+          </Grid>
+
+          <!-- 第二行：四个指标 -->
+          <Grid Grid.Row="4" ColumnDefinitions="*,16,*,16,*,16,*">
+            <Border Grid.Column="0" Classes="tile">
+              <StackPanel Spacing="4">
+                <TextBlock Text="可用域名" Classes="label" />
+                <TextBlock Text="{Binding AvailableDomainsText}" Classes="value" />
+                <TextBlock Text="{Binding DomainsSummary}" Classes="micro" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="2" Classes="tile">
+              <StackPanel Spacing="4">
+                <TextBlock Text="活跃连接" Classes="label" />
+                <TextBlock Text="{Binding ConnectionText}" Classes="value" />
+                <TextBlock Text="本机代理转发" Classes="micro" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="4" Classes="tile">
+              <StackPanel Spacing="4">
+                <TextBlock Text="累计下行" Classes="label" />
+                <TextBlock Text="{Binding DownloadTotalText}" Classes="value" />
+                <TextBlock Text="本次运行" Classes="micro" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="6" Classes="tile">
+              <StackPanel Spacing="4">
+                <TextBlock Text="根证书" Classes="label" />
+                <TextBlock Text="{Binding CertText}" Classes="value" />
+                <TextBlock Text="{Binding CertHint}" Classes="micro" />
+              </StackPanel>
+            </Border>
+          </Grid>
+
+          <!-- 第三行：表格 + 右栏 -->
+          <Grid Grid.Row="6" ColumnDefinitions="*,16,304">
+
+            <Border Grid.Column="0" Classes="card" Padding="0">
+              <Grid RowDefinitions="Auto,Auto,*">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="18,10,14,6">
+                  <TextBlock Grid.Column="0" Text="域名状态" Classes="h2" VerticalAlignment="Center" />
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding DomainCountText}" Classes="micro" VerticalAlignment="Center" />
+                    <Button Content="全量测速" Classes="plain" Click="OnTestClick" />
+                  </StackPanel>
+                </Grid>
+
+                <Grid Grid.Row="1" ColumnDefinitions="1.7*,1.6*,0.7*,0.6*" Margin="18,0,30,6">
+                  <TextBlock Grid.Column="0" Text="域名" Classes="label" />
+                  <TextBlock Grid.Column="1" Text="当前 IP" Classes="label" />
+                  <TextBlock Grid.Column="2" Text="延迟" Classes="label" HorizontalAlignment="Right" />
+                  <TextBlock Grid.Column="3" Text="状态" Classes="label" HorizontalAlignment="Right" />
+                </Grid>
+
+                <ListBox Grid.Row="2" Name="DomainList" ItemsSource="{Binding Domains}"
+                         SelectionChanged="OnDomainSelected" Margin="0,0,0,6">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <Border Height="34" Padding="18,0">
+                        <Grid ColumnDefinitions="1.7*,1.6*,0.7*,0.6*">
+                          <TextBlock Grid.Column="0" Text="{Binding Domain}" FontSize="13" VerticalAlignment="Center"
+                                     TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="1" Text="{Binding Address}" Classes="mono" VerticalAlignment="Center"
+                                     TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="2" Text="{Binding Latency}" Classes="mono" VerticalAlignment="Center"
+                                     HorizontalAlignment="Right" />
+                          <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5"
+                                      HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <TextBlock Text="●" Classes="dot" Classes.ok="{Binding IsOk}"
+                                       Classes.fail="{Binding IsFailed}" Classes.warn="{Binding IsPending}"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding State}" FontSize="12" Foreground="{DynamicResource Ink2}"
+                                       VerticalAlignment="Center" />
+                          </StackPanel>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </Grid>
+            </Border>
+
+            <Grid Grid.Column="2" RowDefinitions="Auto,16,*">
+              <Border Grid.Row="0" Classes="card" Padding="14">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="快捷操作" Classes="h2" Margin="4,0,0,6" />
+                  <Button Classes="action" Click="OnApplyHostsClick" IsVisible="{Binding !IsHostsApplied}">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Grid.Column="0" Text="写入 hosts" FontSize="13" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                  <Button Classes="action" Click="OnInstallCaClick">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Grid.Column="0" Text="安装证书" FontSize="13" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                  <Button Classes="action" Click="OnRestoreHostsClick" IsVisible="{Binding IsHostsApplied}">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Grid.Column="0" Text="还原 hosts" FontSize="13" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                  <Button Classes="action" Tag="3" Click="OnNavClick">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Grid.Column="0" Text="打开日志" FontSize="13" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Row="2" Classes="card" Padding="16">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="运行信息" Classes="h2" />
+                  <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto" >
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="HTTP" Classes="label" Margin="0,3,0,0" />
+                    <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding HttpPortText}" Classes="mono" HorizontalAlignment="Right" />
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="HTTPS" Classes="label" Margin="0,3,0,0" />
+                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding HttpsPortText}" Classes="mono" HorizontalAlignment="Right" />
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="版本" Classes="label" Margin="0,3,0,0" />
+                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding VersionText}" Classes="mono" HorizontalAlignment="Right" />
+                  </Grid>
+                  <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                  <Button Content="检查更新" Classes="ghost" HorizontalAlignment="Stretch" Click="OnCheckUpdateClick" />
+                  <TextBlock Text="{Binding UpdateText}" Classes="micro" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+            </Grid>
+          </Grid>
+        </Grid>
+
+        <!-- ================= 流量监控 ================= -->
+        <Grid IsVisible="{Binding IsTrafficPage}" RowDefinitions="Auto,16,*,16,Auto">
+
+          <Grid Grid.Row="0" ColumnDefinitions="*,16,*,16,*,16,*">
+            <Border Grid.Column="0" Classes="tile" Padding="18,16">
+              <StackPanel Spacing="4">
+                <TextBlock Text="实时下行" Classes="label" />
+                <TextBlock Text="{Binding DownloadRateText}" Classes="value" Foreground="{DynamicResource Up}" />
+                <TextBlock Text="上游 → 本机" Classes="micro" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="2" Classes="tile" Padding="18,16">
+              <StackPanel Spacing="4">
+                <TextBlock Text="实时上行" Classes="label" />
+                <TextBlock Text="{Binding UploadRateText}" Classes="value" Foreground="{DynamicResource SeriesUp}" />
+                <TextBlock Text="本机 → 上游" Classes="micro" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="4" Classes="tile" Padding="18,16">
+              <StackPanel Spacing="4">
+                <TextBlock Text="累计下行" Classes="label" />
+                <TextBlock Text="{Binding DownloadTotalText}" Classes="value" />
+                <TextBlock Text="本次运行" Classes="micro" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="6" Classes="tile" Padding="18,16">
+              <StackPanel Spacing="4">
+                <TextBlock Text="累计上行" Classes="label" />
+                <TextBlock Text="{Binding UploadTotalText}" Classes="value" />
+                <TextBlock Text="本次运行" Classes="micro" />
+              </StackPanel>
+            </Border>
+          </Grid>
+
+          <Grid Grid.Row="2" ColumnDefinitions="*,16,304">
+            <Border Grid.Column="0" Classes="card" Padding="16,12">
+              <Grid RowDefinitions="Auto,*">
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="16" Margin="2,0,2,6">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Border Width="10" Height="3" Background="{DynamicResource SeriesDown}" CornerRadius="2" VerticalAlignment="Center" />
+                    <TextBlock Text="下行" Classes="micro" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Border Width="10" Height="3" Background="{DynamicResource SeriesUp}" CornerRadius="2" VerticalAlignment="Center" />
+                    <TextBlock Text="上行" Classes="micro" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock Text="最近 60 秒 · 每秒采样" Classes="micro" VerticalAlignment="Center" />
+                </StackPanel>
+                <app:TrafficChart Grid.Row="1" Name="TrafficChartControl" MinHeight="220" Margin="2" />
+              </Grid>
+            </Border>
+
+            <Grid Grid.Column="2" RowDefinitions="Auto,16,*">
+              <Border Grid.Row="0" Classes="card" Padding="16">
+                <StackPanel Spacing="10">
+                  <TextBlock Text="连接" Classes="h2" />
+                  <Grid ColumnDefinitions="*,Auto"><TextBlock Grid.Column="0" Text="活跃" Classes="muted" /><TextBlock Grid.Column="1" Text="{Binding ConnectionText}" Classes="mono strong" /></Grid>
+                  <Grid ColumnDefinitions="*,Auto"><TextBlock Grid.Column="0" Text="累计" Classes="muted" /><TextBlock Grid.Column="1" Text="{Binding SessionText}" Classes="mono strong" /></Grid>
+                  <Grid ColumnDefinitions="*,Auto"><TextBlock Grid.Column="0" Text="已处理请求" Classes="muted" /><TextBlock Grid.Column="1" Text="{Binding RequestText}" Classes="mono strong" /></Grid>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Row="2" Classes="card" Padding="16">
+                <StackPanel Spacing="10">
+                  <TextBlock Text="峰值" Classes="h2" />
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="下行峰值" Classes="label" />
+                    <TextBlock Text="{Binding PeakText}" Classes="value" Foreground="{DynamicResource Up}" />
+                  </StackPanel>
+                  <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                  <Button Content="清零" Classes="ghost" HorizontalAlignment="Stretch" Click="OnResetTrafficClick" />
+                </StackPanel>
+              </Border>
+            </Grid>
+          </Grid>
+
+          <TextBlock Grid.Row="4" Classes="micro" TextWrapping="Wrap"
+                     Text="{Binding TrafficHintText}" />
+        </Grid>
+
+        <!-- ================= 域名诊断 ================= -->
+        <Grid IsVisible="{Binding IsDiagnosePage}" RowDefinitions="Auto,16,Auto,16,Auto,16,*">
+
+          <Grid Grid.Row="0" ColumnDefinitions="Auto,12,Auto,*,Auto">
+            <ComboBox Grid.Column="0" Width="220" ItemsSource="{Binding Diagnoses}"
+                      SelectedItem="{Binding SelectedDiagnosis, Mode=TwoWay}"
+                      PlaceholderText="选择域名" VerticalAlignment="Center">
+              <ComboBox.ItemTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding Domain}" FontSize="12" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+            <TextBlock Grid.Column="2" Text="{Binding DiagnoseSummary}" Classes="muted" VerticalAlignment="Center" />
+            <Button Grid.Column="4" Content="重新诊断" Classes="primary" Click="OnDiagnoseClick" />
+          </Grid>
+
+          <!-- 五步流水 -->
+          <Border Grid.Row="2" Classes="card" Padding="20,16">
+            <ItemsControl ItemsSource="{Binding SelectedDiagnosis.Steps}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <UniformGrid Columns="5" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel Spacing="6" HorizontalAlignment="Center">
+                    <Border Width="30" Height="30" CornerRadius="999"
+                            Background="{DynamicResource Panel2}"
+                            BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                      <TextBlock Text="{Binding Mark}" FontSize="13" FontWeight="Bold"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                 Classes="dot" Classes.ok="{Binding IsOk}"
+                                 Classes.warn="{Binding IsWarn}" Classes.fail="{Binding IsFail}" />
+                    </Border>
+                    <TextBlock Text="{Binding Name}" FontSize="12" HorizontalAlignment="Center"
+                               Foreground="{DynamicResource Ink2}" />
+                  </StackPanel>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+
+          <!-- 五张结论卡 -->
+          <Border Grid.Row="4" Classes="card" Padding="14">
+            <ItemsControl ItemsSource="{Binding SelectedDiagnosis.Steps}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <UniformGrid Columns="5" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Classes="step" Margin="0,0,10,0"
+                          Classes.warn="{Binding IsWarn}" Classes.fail="{Binding IsFail}">
+                    <StackPanel Spacing="4">
+                      <TextBlock Text="{Binding Name}" Classes="label" />
+                      <TextBlock Text="{Binding Detail}" Classes="muted" TextWrapping="Wrap"
+                                 MaxLines="3" TextTrimming="CharacterEllipsis"
+                                 ToolTip.Tip="{Binding Detail}" />
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+
+          <!-- 结论与建议 -->
+          <Grid Grid.Row="6" ColumnDefinitions="*,16,320">
+            <Border Grid.Column="0" Classes="card" Padding="14">
+              <Grid RowDefinitions="Auto,8,*">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="诊断结论" Classes="h2" />
+                  <Button Grid.Column="1" Content="复制" Classes="plain" Click="OnCopyDiagnosisClick" />
+                </Grid>
+                <TextBox Grid.Row="2" Text="{Binding DiagnoseText}" IsReadOnly="True" AcceptsReturn="True"
+                         TextWrapping="NoWrap" VerticalAlignment="Stretch"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+              </Grid>
+            </Border>
+
+            <Border Grid.Column="2" Classes="card" Padding="16">
+              <StackPanel Spacing="10">
+                <TextBlock Text="建议" Classes="h2" />
+                <TextBlock Text="{Binding DiagnoseAdvice}" Classes="muted" TextWrapping="Wrap" />
+                <Button Content="一键写入 hosts" Classes="ghost" HorizontalAlignment="Left"
+                        Click="OnApplyHostsClick" />
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <TextBlock Text="{Binding SelectedDiagnosis.Conclusion}" Classes="micro" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Grid>
+
+        <!-- ================= 日志 ================= -->
+        <Grid IsVisible="{Binding IsLogPage}" RowDefinitions="Auto,16,*">
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto">
+            <StackPanel Grid.Column="0" Spacing="2">
+              <TextBlock Text="运行日志" FontSize="16" FontWeight="SemiBold" />
+              <TextBlock Text="{Binding LogFileHintText}" Classes="micro" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" Margin="0,0,12,0" VerticalAlignment="Center">
+              <TextBlock Text="显示明细" Classes="micro" VerticalAlignment="Center" />
+              <ToggleSwitch IsChecked="{Binding ShowLogDetails, Mode=TwoWay}" OnContent="" OffContent="" />
+            </StackPanel>
+            <Button Grid.Column="2" Content="复制" Classes="ghost" Margin="0,0,8,0" Click="OnCopyLogClick" />
+            <Button Grid.Column="3" Content="打开目录" Classes="ghost" Click="OnOpenLogFolderClick" />
+          </Grid>
+
+          <Border Grid.Row="2" Classes="card" Padding="10">
+            <TextBox x:Name="LogBox" Text="{Binding LogText}" IsReadOnly="True" AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
+          </Border>
+        </Grid>
+
+        <!-- ================= 设置 ================= -->
+        <ScrollViewer x:Name="SettingsScroll" IsVisible="{Binding IsSettingsPage}" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,16,*" RowDefinitions="Auto,16,Auto,16,Auto">
+
+            <Border Grid.Row="0" Grid.Column="0" Classes="card">
+              <StackPanel Spacing="14">
+                <TextBlock Text="加速方式" Classes="h2" />
+                <StackPanel Spacing="10">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2">
+                      <TextBlock Text="hosts 重定向" FontSize="13" />
+                      <TextBlock Text="把域名指向 127.0.0.1，需要写 hosts 权限" Classes="micro" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Text="●" Classes="dot" Classes.ok="{Binding IsHostsApplied}" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding HostsStateText}" Classes="micro" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2">
+                      <TextBlock Text="正向代理 CONNECT" FontSize="13" />
+                      <TextBlock Text="浏览器代理指向本机端口，不依赖 hosts 与证书" Classes="micro" />
+                    </StackPanel>
+                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding ConnectEnabled, Mode=TwoWay}"
+                                  OnContent="" OffContent="" VerticalAlignment="Center" />
+                  </Grid>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <Border Grid.Row="0" Grid.Column="2" Classes="card">
+              <StackPanel Spacing="14">
+                <TextBlock Text="端口" Classes="h2" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="HTTP 端口" Classes="muted" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1" Text="{Binding HttpPortText}" Classes="mono strong" />
+                </Grid>
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="HTTPS 端口" Classes="muted" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1" Text="{Binding HttpsPortText}" Classes="mono strong" />
+                </Grid>
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <TextBlock Text="端口与其它参数在下面这份配置文件里修改，改完重启生效："
+                           Classes="micro" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding ConfigPathText}" Classes="micro mono" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+
+            <Border Grid.Row="2" Grid.Column="0" Classes="card">
+              <StackPanel Spacing="14">
+                <TextBlock Text="启动与驻留" Classes="h2" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="开机自启" Classes="muted" VerticalAlignment="Center" />
+                  <ToggleSwitch Grid.Column="1" IsChecked="{Binding AutoStartEnabled, Mode=TwoWay}" OnContent="" OffContent="" />
+                </Grid>
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="自动巡检" Classes="muted" VerticalAlignment="Center" />
+                  <ToggleSwitch Grid.Column="1" IsChecked="{Binding AutoInspectionEnabled, Mode=TwoWay}" OnContent="" OffContent="" />
+                </Grid>
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <TextBlock Text="点窗口右上角关闭只会收进托盘，加速继续；退出请用托盘菜单。"
+                           Classes="micro" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+
+            <Border Grid.Row="2" Grid.Column="2" Classes="card">
+              <StackPanel Spacing="14">
+                <TextBlock Text="外观" Classes="h2" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0" Text="主题" Classes="muted" VerticalAlignment="Center" />
+                  <Border Grid.Column="1" CornerRadius="8" Background="{DynamicResource Panel2}" Padding="2">
+                    <StackPanel Orientation="Horizontal">
+                      <Button Content="深色" Classes="seg" Classes.active="{Binding !IsLightTheme}" Click="OnThemeDarkClick" />
+                      <Button Content="浅色" Classes="seg" Classes.active="{Binding IsLightTheme}" Click="OnThemeLightClick" />
+                    </StackPanel>
+                  </Border>
+                </Grid>
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <TextBlock Text="主题切换即时生效，不重启代理。" Classes="micro" />
+                <Button Content="打开配置目录" Classes="ghost" HorizontalAlignment="Left" Click="OnOpenCertClick" />
+              </StackPanel>
+            </Border>
+
+            <!-- 日志与反馈：三类日志分开记、分开给，用户只需要选发哪一份 -->
+            <Border Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="3" Classes="card">
+              <StackPanel Spacing="14">
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="日志与反馈" Classes="h2" />
+                    <TextBlock Text="三类日志分开记录；反馈时在「反馈问题」里勾选要附带的类别"
+                               Classes="micro" />
+                  </StackPanel>
+                  <Button Grid.Column="1" Content="反馈问题" Classes="ghost" Click="OnOpenFeedbackClick" />
+                </Grid>
+
+                <!-- 上次异常退出的提示：程序自己崩了、被强杀、卡死，都会在这里浮出来 -->
+                <Border IsVisible="{Binding HasStartupNotice}" Background="#26FFB020"
+                        BorderBrush="#55FFB020" BorderThickness="1" CornerRadius="8" Padding="12">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="4">
+                      <TextBlock Text="上次运行异常结束" FontSize="12" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding StartupNoticeText}" Classes="micro" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="知道了" Classes="plain" VerticalAlignment="Top"
+                            Click="OnDismissStartupNoticeClick" />
+                  </Grid>
+                </Border>
+
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                  <TextBlock Grid.Column="0" Text="保留天数" Classes="muted" VerticalAlignment="Center" />
+                  <Border Grid.Column="1" CornerRadius="8" Background="{DynamicResource Panel2}"
+                          Padding="2" HorizontalAlignment="Left" Margin="12,0,0,0">
+                    <StackPanel Orientation="Horizontal">
+                      <Button Content="7 天" Classes="seg" Classes.active="{Binding Keep7Active}" Click="OnKeep7Click" />
+                      <Button Content="30 天" Classes="seg" Classes.active="{Binding Keep30Active}" Click="OnKeep30Click" />
+                      <Button Content="90 天" Classes="seg" Classes.active="{Binding Keep90Active}" Click="OnKeep90Click" />
+                    </StackPanel>
+                  </Border>
+                  <Grid Grid.Column="2" ColumnDefinitions="Auto,Auto">
+                    <TextBlock Grid.Column="0" Text="异常自动记录" Classes="muted" VerticalAlignment="Center" />
+                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding RecordCrashes, Mode=TwoWay}"
+                                  OnContent="" OffContent="" Margin="10,0,0,0" />
+                  </Grid>
+                </Grid>
+
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*">
+                  <Button Grid.Column="0" Content="保存诊断包到桌面" Classes="ghost" Click="OnSaveFeedbackClick" />
+                  <Button Grid.Column="1" Content="打开日志目录" Classes="ghost" Margin="8,0,0,0"
+                          Click="OnOpenLogFolderClick" />
+                  <TextBlock Grid.Column="3" Text="诊断包含摘要与当天三类日志，可直接拖进聊天窗口"
+                             Classes="micro" VerticalAlignment="Center" Margin="12,0,0,0" />
+                </Grid>
+              </StackPanel>
+            </Border>
+          </Grid>
+        </ScrollViewer>
+
+        <!-- ================= 反馈面板 ================= -->
+        <Grid IsVisible="{Binding IsFeedbackOpen}">
+          <Border Background="#99101418" PointerPressed="OnFeedbackScrimPressed" />
+          <Border Width="780" MaxHeight="640" Classes="card" Padding="22"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                  BoxShadow="0 24 60 -20 #66000000">
+            <Grid RowDefinitions="Auto,10,Auto,10,Auto,10,*,10,Auto">
+              <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                <StackPanel Grid.Column="0" Spacing="4">
+                  <TextBlock Text="反馈问题" FontSize="18" FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding FeedbackTip}" Classes="micro" TextWrapping="Wrap" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="关闭" Classes="plain" VerticalAlignment="Top"
+                        Click="OnCloseFeedbackClick" />
+              </Grid>
+
+              <Grid Grid.Row="2" IsVisible="{Binding CanMailFeedback}" ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Classes="micro" VerticalAlignment="Center"
+                           Text="{Binding FeedbackEmailAddress}" TextWrapping="Wrap" />
+                <Button Grid.Column="1" Content="复制邮箱" Classes="ghost" Margin="8,0,0,0"
+                        Click="OnCopyEmailClick" />
+              </Grid>
+
+              <StackPanel Grid.Row="4" Orientation="Horizontal" Spacing="18"
+                          VerticalAlignment="Center">
+                <CheckBox IsChecked="{Binding IncludeRuntimeLog, Mode=TwoWay}" Content="运行日志" />
+                <CheckBox IsChecked="{Binding IncludeConnectLog, Mode=TwoWay}" Content="连接失败日志" />
+                <CheckBox IsChecked="{Binding IncludeFaultLog, Mode=TwoWay}" Content="故障日志" />
+                <TextBlock Classes="micro" VerticalAlignment="Center"
+                           Text="勾选本次诊断包附带的日志类别" />
+              </StackPanel>
+
+              <Border Grid.Row="6" CornerRadius="10" Padding="2" Background="{DynamicResource Panel2}">
+                <TextBox Text="{Binding FeedbackText, Mode=TwoWay}" IsReadOnly="False"
+                         AcceptsReturn="True" TextWrapping="Wrap" MinHeight="330"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         Background="Transparent" BorderThickness="0" />
+              </Border>
+
+              <Grid Grid.Row="8" ColumnDefinitions="Auto,Auto,Auto,*,Auto">
+                <Button Grid.Column="0" Content="复制到剪贴板" Classes="primary" Click="OnCopyFeedbackClick" />
+                <Button Grid.Column="1" Content="保存诊断包" Classes="ghost" Margin="8,0,0,0"
+                        Click="OnSaveFeedbackClick" />
+                <Button Grid.Column="2" Content="发邮件" Classes="ghost" Margin="8,0,0,0"
+                        IsEnabled="{Binding CanMailFeedback}" Click="OnMailFeedbackClick" />
+                <TextBlock Grid.Column="3" Classes="micro" VerticalAlignment="Center" Margin="12,0,0,0"
+                           Text="先存诊断包，再把桌面 zip 拖进邮件附件；复制内容也可直接粘贴到聊天窗口"
+                           TextWrapping="Wrap" />
+                <Button Grid.Column="4" Content="打开工单页" Classes="ghost"
+                        IsEnabled="{Binding CanOpenIssue}" Click="OnOpenIssueClick" />
+              </Grid>
+            </Grid>
+          </Border>
+        </Grid>
+
+        <!-- ================= 域名详情抽屉 ================= -->
+        <Grid IsVisible="{Binding IsDrawerOpen}">
+          <Border Background="#99101418" PointerPressed="OnScrimPressed" />
+          <Border Width="400" Classes="card" Padding="22" Margin="0,0,0,0"
+                  HorizontalAlignment="Right" VerticalAlignment="Stretch"
+                  BoxShadow="0 24 60 -20 #66000000">
+            <Grid RowDefinitions="Auto,Auto,*,Auto">
+
+              <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                <StackPanel Grid.Column="0" Spacing="6">
+                  <TextBlock Text="{Binding SelectedDomain.Domain}" FontSize="19" FontWeight="SemiBold"
+                             TextTrimming="CharacterEllipsis" />
+                  <Border Classes="pill" HorizontalAlignment="Left" Padding="9,3">
+                    <TextBlock Text="{Binding DrawerHostsText}" FontSize="11" Foreground="{DynamicResource Accent}" />
+                  </Border>
+                </StackPanel>
+                <Button Grid.Column="1" Content="✕" Classes="plain" VerticalAlignment="Top" Click="OnCloseDrawerClick" />
+              </Grid>
+
+              <StackPanel Grid.Row="1" Spacing="16" Margin="0,22,0,0">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="当前 IP" Classes="label" />
+                  <TextBlock Text="{Binding SelectedDomain.Address}" FontFamily="Cascadia Mono, Consolas"
+                             FontSize="24" />
+                </StackPanel>
+                <StackPanel Spacing="4">
+                  <TextBlock Text="最近一次延迟" Classes="label" />
+                  <TextBlock Text="{Binding SelectedDomain.Latency}" FontFamily="Cascadia Mono, Consolas"
+                             FontSize="18" />
+                </StackPanel>
+                <StackPanel Spacing="4">
+                  <TextBlock Text="状态" Classes="label" />
+                  <StackPanel Orientation="Horizontal" Spacing="7">
+                    <TextBlock Text="●" Classes="dot" Classes.ok="{Binding SelectedDomain.IsOk}"
+                               Classes.fail="{Binding SelectedDomain.IsFailed}"
+                               Classes.warn="{Binding SelectedDomain.IsPending}" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SelectedDomain.State}" FontSize="13" VerticalAlignment="Center" />
+                  </StackPanel>
+                </StackPanel>
+                <StackPanel Spacing="4">
+                  <TextBlock Text="原因" Classes="label" />
+                  <TextBlock Text="{Binding DrawerReasonText}" Classes="muted" TextWrapping="Wrap" />
+                </StackPanel>
+              </StackPanel>
+
+              <StackPanel Grid.Row="3" Spacing="8">
+                <Button Content="重新测速" Classes="primary" HorizontalAlignment="Stretch" Click="OnTestClick" />
+                <Button Content="复制诊断" Classes="ghost" HorizontalAlignment="Stretch" Click="OnCopyDiagnosisClick" />
+              </StackPanel>
+            </Grid>
+          </Border>
+        </Grid>
+
+      </Grid>
+    </Grid>
+  </Grid>
+</Window>

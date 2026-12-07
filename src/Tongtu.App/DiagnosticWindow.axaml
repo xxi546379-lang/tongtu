@@ -1,0 +1,126 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Tongtu.App.DiagnosticWindow"
+        Title="诊断 · 通途"
+        Width="880"
+        Height="660"
+        MinWidth="720"
+        MinHeight="480"
+        Background="#12141A"
+        RequestedThemeVariant="Dark"
+        WindowStartupLocation="CenterOwner">
+
+  <Window.Styles>
+    <Style Selector="TextBlock">
+      <Setter Property="Foreground" Value="#E5E7EB" />
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="#94A3B8" />
+    </Style>
+    <Style Selector="TextBlock.mono">
+      <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="#CBD5E1" />
+    </Style>
+    <Style Selector="TextBlock.mark">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="FontWeight" Value="Bold" />
+      <Setter Property="Foreground" Value="#64748B" />
+    </Style>
+    <Style Selector="TextBlock.mark.ok">
+      <Setter Property="Foreground" Value="#22C55E" />
+    </Style>
+    <Style Selector="TextBlock.mark.warn">
+      <Setter Property="Foreground" Value="#F59E0B" />
+    </Style>
+    <Style Selector="TextBlock.mark.fail">
+      <Setter Property="Foreground" Value="#EF4444" />
+    </Style>
+    <Style Selector="TextBlock.concl">
+      <Setter Property="Foreground" Value="#94A3B8" />
+      <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+    <Style Selector="TextBlock.concl.ok">
+      <Setter Property="Foreground" Value="#86EFAC" />
+    </Style>
+    <Style Selector="TextBlock.concl.warn">
+      <Setter Property="Foreground" Value="#FCD34D" />
+    </Style>
+    <Style Selector="TextBlock.concl.fail">
+      <Setter Property="Foreground" Value="#FCA5A5" />
+    </Style>
+    <Style Selector="Button">
+      <Setter Property="Background" Value="#1F2530" />
+      <Setter Property="Foreground" Value="#E5E7EB" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="14,7" />
+      <Setter Property="Margin" Value="0,0,8,0" />
+    </Style>
+  </Window.Styles>
+
+  <Grid RowDefinitions="Auto,*,Auto" Margin="20,18,20,16">
+
+    <StackPanel Grid.Row="0" Spacing="4" Margin="0,0,0,14">
+      <TextBlock Text="链路诊断" FontSize="18" FontWeight="SemiBold" />
+      <TextBlock Name="SummaryText" Text="正在检测…" Classes="muted" />
+      <TextBlock Text="五步依次是：DNS 解析 → TCP 连接 → TLS 握手 → 证书 → hosts 映射。红色是硬故障，黄色是能通但有隐患。"
+                 Classes="muted" TextWrapping="Wrap" />
+    </StackPanel>
+
+    <ScrollViewer x:Name="CardsScroller" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <ItemsControl ItemsSource="{Binding Items}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate>
+            <Border Background="#171A22"
+                    BorderBrush="#262B36"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="14,12"
+                    Margin="0,0,0,10">
+              <StackPanel Spacing="7">
+                <TextBlock Text="{Binding Domain}" FontSize="14" FontWeight="SemiBold" />
+
+                <ItemsControl ItemsSource="{Binding Steps}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Grid ColumnDefinitions="18,84,*" Margin="0,1">
+                        <TextBlock Grid.Column="0"
+                                   Text="{Binding Mark}"
+                                   Classes="mark"
+                                   Classes.ok="{Binding IsOk}"
+                                   Classes.warn="{Binding IsWarn}"
+                                   Classes.fail="{Binding IsFail}" />
+                        <TextBlock Grid.Column="1" Text="{Binding Name}" Classes="muted" />
+                        <TextBlock Grid.Column="2"
+                                   Text="{Binding Detail}"
+                                   Classes="mono"
+                                   TextTrimming="CharacterEllipsis" />
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <Border Background="#0E1117" CornerRadius="6" Padding="10,7">
+                  <TextBlock Text="{Binding Conclusion}"
+                             Classes="concl"
+                             Classes.ok="{Binding IsOk}"
+                             Classes.warn="{Binding IsWarn}"
+                             Classes.fail="{Binding IsFail}" />
+                </Border>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </ScrollViewer>
+
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto,Auto" Margin="0,12,0,0">
+      <Button Grid.Column="1" Name="RerunButton" Content="重新检测" Click="OnRerunClick" />
+      <Button Grid.Column="2" Name="CopyButton" Content="复制报告" Click="OnCopyClick" />
+      <Button Grid.Column="3" Name="CloseButton" Content="关闭" Click="OnCloseClick" />
+    </Grid>
+  </Grid>
+</Window>

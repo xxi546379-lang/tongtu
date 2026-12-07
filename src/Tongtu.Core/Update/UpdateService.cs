@@ -1,0 +1,429 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Net.Http;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace Tongtu.Core.Update;
+
+/// <summary>更新清单。由发布端提供，UTF-8 JSON。</summary>
+public sealed class UpdateManifest
+{
+    public string Version { get; set; } = "0.0.0";
+
+    public string? Notes { get; set; }
+
+    public string? ReleasedAt { get; set; }
+
+    public UpdatePackage[] Packages { get; set; } = [];
+}
+
+/// <summary>单个可下载的更新包。</summary>
+public sealed class UpdatePackage
+{
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>绝对下载地址。相对地址会按清单 URL 的基址解析。</summary>
+    public string Url { get; set; } = string.Empty;
+
+    /// <summary>小写十六进制的 SHA256。为空表示不校验（不建议）。</summary>
+    public string Sha256 { get; set; } = string.Empty;
+
+    public long Size { get; set; }
+}
+
+/// <summary>检查结果。</summary>
+public sealed record UpdateCheckResult(
+    bool HasUpdate,
+    string CurrentVersion,
+    string? LatestVersion,
+    UpdateManifest? Manifest,
+    string? Error)
+{
+    public static UpdateCheckResult Fail(string currentVersion, string error) =>
+        new(false, currentVersion, null, null, error);
+}
+
+/// <summary>
+/// 自动更新：检查清单、下载安装包、校验 SHA256、解压到暂存目录，
+/// 最后交给一个独立脚本在本进程退出后替换文件并拉起新版本。
+/// </summary>
+public sealed class UpdateService : IDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        AllowTrailingCommas = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+    };
+
+    private readonly HttpClient http;
+    private readonly string workDirectory;
+
+    public UpdateService(string workDirectory)
+    {
+        this.workDirectory = workDirectory;
+        http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        // 更新清单与安装包来自发布端，带上 UA 便于服务端统计与排查。
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("Tongtu-Updater/1.0");
+    }
+
+    /// <summary>当前程序版本，取自程序集版本。</summary>
+    public static string CurrentVersion
+    {
+        get
+        {
+            var assembly = Assembly.GetEntryAssembly() ?? typeof(UpdateService).Assembly;
+            var informational = assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                .InformationalVersion;
+
+            // InformationalVersion 可能带 "+<commit>" 后缀，截掉只保留版本号
+            if (!string.IsNullOrWhiteSpace(informational))
+            {
+                var plus = informational.IndexOf('+');
+                return plus > 0 ? informational[..plus] : informational;
+            }
+
+            return assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+        }
+    }
+
+    /// <summary>
+    /// 把配置里的「更新源」归一成清单地址。三种写法都接受，省得用户记具体文件名：
+    /// ① 已经指向清单（以 .json 结尾）：原样使用；
+    /// ② GitHub 仓库地址（https://github.com/owner/repo）：转成 Releases 最新版的 update.json，
+    ///    发布时只要把清单和安装包传到 Release 资产里，用户填仓库地址即可；
+    /// ③ 其他目录地址（以 / 结尾或不带扩展名）：拼上 update.json。
+    /// </summary>
+    public static string NormalizeFeedUrl(string feedUrl)
+    {
+        var value = (feedUrl ?? string.Empty).Trim();
+        if (value.Length == 0 || !Uri.TryCreate(value, UriKind.Absolute, out var uri))
+        {
+            return value;
+        }
+
+        var path = uri.AbsolutePath;
+        if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            return uri.ToString();
+        }
+
+        if (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            var segments = path.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 2)
+            {
+                return $"https://github.com/{segments[0]}/{segments[1]}/releases/latest/download/update.json";
+            }
+        }
+
+        var builder = new UriBuilder(uri)
+        {
+            Path = path.TrimEnd('/') + "/update.json",
+        };
+        return builder.Uri.ToString();
+    }
+
+    /// <summary>拉取清单并比较版本。</summary>
+    public async Task<UpdateCheckResult> CheckAsync(string feedUrl, CancellationToken cancellationToken = default)
+    {
+        var current = CurrentVersion;
+
+        if (string.IsNullOrWhiteSpace(feedUrl))
+        {
+            return UpdateCheckResult.Fail(current, "未配置更新源地址");
+        }
+
+        if (!Uri.TryCreate(NormalizeFeedUrl(feedUrl), UriKind.Absolute, out var feedUri))
+        {
+            return UpdateCheckResult.Fail(current, "更新源地址不是合法的绝对 URL");
+        }
+
+        try
+        {
+            var json = await http.GetStringAsync(feedUri, cancellationToken);
+            var manifest = JsonSerializer.Deserialize<UpdateManifest>(json, JsonOptions);
+            if (manifest is null || string.IsNullOrWhiteSpace(manifest.Version))
+            {
+                return UpdateCheckResult.Fail(current, "更新清单格式无效");
+            }
+
+            if (!Version.TryParse(manifest.Version, out var latest))
+            {
+                return UpdateCheckResult.Fail(current, $"清单版本号无法解析：{manifest.Version}");
+            }
+
+            Version.TryParse(current, out var local);
+            var hasUpdate = local is null || latest > local;
+
+            // 相对下载地址按清单地址的基址解析，方便发布端只写文件名
+            foreach (var package in manifest.Packages)
+            {
+                if (!string.IsNullOrWhiteSpace(package.Url) && !Uri.IsWellFormedUriString(package.Url, UriKind.Absolute))
+                {
+                    package.Url = new Uri(feedUri, package.Url).ToString();
+                }
+            }
+
+            return new UpdateCheckResult(hasUpdate, current, manifest.Version, manifest, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return UpdateCheckResult.Fail(current, "检查更新已取消");
+        }
+        catch (OperationCanceledException ex)
+        {
+            // HttpClient 超时也抛 TaskCanceledException（派生自 OperationCanceledException），
+            // 但这不是用户主动取消：按网络中断/超时提示，避免误导排查方向。
+            return UpdateCheckResult.Fail(current, $"检查更新超时或网络中断：{ex.Message}");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException or UriFormatException)
+        {
+            return UpdateCheckResult.Fail(current, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 下载安装包到工作目录，边下边算 SHA256。
+    /// 校验不通过时删除文件并抛异常，绝不把不可信的包交给安装流程。
+    /// </summary>
+    public async Task<string> DownloadAsync(
+        UpdatePackage package,
+        IProgress<double>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        Directory.CreateDirectory(workDirectory);
+
+        var safeName = SanitizeFileName(string.IsNullOrWhiteSpace(package.Name) ? "update.zip" : package.Name);
+        var targetPath = Path.Combine(workDirectory, safeName);
+
+        // 每次都重新下，避免残留的旧包被当成新包安装
+        TryDelete(targetPath);
+
+        using var response = await http.GetAsync(package.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        var total = response.Content.Headers.ContentLength ?? package.Size;
+        string? hashError = null;
+
+        await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
+        await using (var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var sha = SHA256.Create())
+        await using (var crypto = new CryptoStream(target, sha, CryptoStreamMode.Write))
+        {
+            var buffer = new byte[81920];
+            long received = 0;
+            int read;
+            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                received += read;
+                if (total > 0 && progress is not null)
+                {
+                    progress.Report(Math.Clamp((double)received / total, 0, 1));
+                }
+            }
+
+            await crypto.FlushFinalBlockAsync(cancellationToken);
+
+            var actual = Convert.ToHexString(sha.Hash ?? []);
+            if (!string.IsNullOrWhiteSpace(package.Sha256) &&
+                !string.Equals(actual, package.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                // 只记录，删除动作必须放到 using 之外：此处 FileStream 尚未释放，
+                // 直接删会抛 "file is being used by another process"，脏包留在磁盘上导致后续更新永久失败。
+                hashError = $"安装包校验失败：期望 {package.Sha256}，实际 {actual}。";
+            }
+        }
+
+        if (hashError is not null)
+        {
+            TryDelete(targetPath);
+            throw new InvalidDataException(hashError + "已删除下载文件。");
+        }
+
+        progress?.Report(1);
+        return targetPath;
+    }
+
+    /// <summary>
+    /// 解压到暂存目录。返回暂存目录路径。
+    /// 会先清空暂存目录，避免上一次未完成的残留文件混进新版本。
+    /// </summary>
+    public string Extract(string packagePath)
+    {
+        var staging = Path.Combine(workDirectory, "staging");
+        if (Directory.Exists(staging))
+        {
+            Directory.Delete(staging, recursive: true);
+        }
+
+        Directory.CreateDirectory(staging);
+        ZipFile.ExtractToDirectory(packagePath, staging, overwriteFiles: true);
+        return staging;
+    }
+
+    /// <summary>
+    /// 生成替换脚本并执行。脚本会等待本进程退出，覆盖安装目录后拉起新版本。
+    /// 调用方在返回后应尽快退出进程，否则脚本会一直等。
+    /// </summary>
+    /// <remarks>
+    /// 用 PowerShell 而不是 cmd：cmd 对 LF 换行的批处理会解析错行（实测把 robocopy 读成 obocopy），
+    /// 且对中文路径的代码页处理不可靠。PowerShell 脚本用 UTF-8 BOM 保存后两者都不是问题。
+    /// </remarks>
+    /// <summary>当前平台是否支持脚本化自动覆盖更新（PowerShell + robocopy 进程模型仅 Windows）。</summary>
+    public static bool CanAutoApply => OperatingSystem.IsWindows();
+
+    public string CreateApplyScript(string stagingDirectory, string installDirectory, string executableName)
+    {
+        // 非 Windows 暂不生成替换脚本：返回暂存目录，由用户手动解压替换程序文件。
+        if (!OperatingSystem.IsWindows())
+        {
+            return stagingDirectory;
+        }
+
+        var scriptPath = Path.Combine(workDirectory, "apply-update.ps1");
+        var logPath = Path.Combine(workDirectory, "apply-update.log");
+        var processName = Path.GetFileNameWithoutExtension(executableName);
+        var exePath = Path.Combine(installDirectory, executableName);
+        var backupDirectory = Path.Combine(workDirectory, "backup");
+
+        // 用户改过的 appsettings.json 不能被更新包覆盖，否则端口、域名列表、更新源全被重置。
+        var excludeUserConfig = File.Exists(Path.Combine(installDirectory, "appsettings.json"))
+            ? " /XF appsettings.json"
+            : string.Empty;
+
+        // 用 verbatim 模板 + 占位替换：比逐行拼接直观，也不会踩原始字符串的引号/花括号坑。
+        const string template = @"
+$ErrorActionPreference = 'Continue'
+$logPath = ""__LOG__""
+function Write-Log([string] $message) {
+    ""$(Get-Date -Format 'HH:mm:ss.fff') $message"" | Out-File -LiteralPath $logPath -Append -Encoding utf8
+}
+Write-Log 'apply start'
+Start-Sleep -Seconds 2
+Get-Process -Name ""__PROC__"" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+
+$backup = ""__BACKUP__""
+if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+robocopy ""__INSTALL__"" $backup /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+$backupCode = $LASTEXITCODE
+Write-Log ""backup exit=$backupCode""
+
+if ($backupCode -ge 8) {
+    Write-Log 'backup failed, aborting update'
+    Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
+}
+else {
+    robocopy ""__STAGING__"" ""__INSTALL__"" /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS ""/LOG+:$logPath""__XF__
+    $code = $LASTEXITCODE
+    Write-Log ""robocopy exit=$code""
+
+    if ($code -ge 8) {
+        Write-Log 'copy failed, restoring backup'
+        robocopy $backup ""__INSTALL__"" /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+        Write-Log ""restore exit=$LASTEXITCODE""
+        Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
+        Write-Log 'copy failed, relaunched old version'
+    }
+    else {
+        $newProc = Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -PassThru
+        $healthy = $false
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Seconds 1
+            if ($newProc.HasExited) {
+                Write-Log ""new version exited, code=$($newProc.ExitCode)""
+                break
+            }
+            $listen = @(Get-NetTCPConnection -State Listen -LocalPort 443 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $newProc.Id })
+            if ($listen.Count -gt 0) {
+                $healthy = $true
+                Write-Log 'new version listening on 443'
+                break
+            }
+        }
+        if ($healthy) {
+            Write-Log 'new version running'
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath ""__STAGING__"" -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath ""__WORK__"" -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            Write-Log 'health check failed, rolling back'
+            if (-not $newProc.HasExited) { Stop-Process -Id $newProc.Id -Force -ErrorAction SilentlyContinue }
+            Get-Process -Name ""__PROC__"" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            robocopy $backup ""__INSTALL__"" /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+            Write-Log ""rollback copy exit=$LASTEXITCODE""
+            Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
+            Write-Log 'rolled back and relaunched'
+        }
+    }
+}
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+";
+
+        var script = template
+            .Replace("\r\n", "\n")
+            .Replace("__LOG__", logPath)
+            .Replace("__PROC__", processName)
+            .Replace("__BACKUP__", backupDirectory)
+            .Replace("__WORK__", workDirectory)
+            .Replace("__STAGING__", stagingDirectory)
+            .Replace("__INSTALL__", installDirectory)
+            .Replace("__EXE__", exePath)
+            .Replace("__XF__", excludeUserConfig)
+            .Trim()
+            .Replace("\n", "\r\n") + "\r\n";
+
+        // 必须带 BOM：powershell.exe 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文路径就废了。
+        File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+
+        Process.Start(startInfo);
+        return scriptPath;
+    }
+
+    /// <summary>PowerShell 单引号字符串里，单引号要写成两个。</summary>
+    private static string Quote(string value) => value.Replace("'", "''");
+
+    /// <summary>删除文件，失败不抛。占用、权限问题都不该让更新流程崩掉。</summary>
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = name.Select(c => invalid.Contains(c) ? '_' : c).ToArray();
+        return new string(chars);
+    }
+
+    public void Dispose() => http.Dispose();
+}

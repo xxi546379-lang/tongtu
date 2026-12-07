@@ -1,0 +1,104 @@
+using System.Collections.ObjectModel;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Tongtu.App.Diagnostics;
+using Tongtu.Core;
+
+namespace Tongtu.App;
+
+public partial class DiagnosticWindow : Window
+{
+    private readonly DiagnosisRunner runner;
+    private readonly string[] domains;
+    private CancellationTokenSource? cts;
+
+    public ObservableCollection<DomainDiagnosis> Items { get; } = new();
+
+    /// <summary>
+    /// 设计器/运行时加载器需要的无参构造，正常使用请走带 AppRuntime 的重载。
+    /// </summary>
+    public DiagnosticWindow() : this(AppRuntime.Create())
+    {
+    }
+
+    public DiagnosticWindow(AppRuntime runtime)
+    {
+        InitializeComponent();
+        DataContext = this;
+
+        runner = new DiagnosisRunner(runtime);
+        domains = runtime.Options.ProbeDomains;
+
+        Opened += async (_, _) => await RunAsync();
+        Closed += (_, _) => cts?.Cancel();
+    }
+
+    private async Task RunAsync()
+    {
+        cts?.Cancel();
+        cts = new CancellationTokenSource();
+        var token = cts.Token;
+
+        Items.Clear();
+        SummaryText.Text = "正在检测…";
+        CardsScroller.Offset = new Avalonia.Vector(0, 0);
+
+        var progress = new Progress<DomainDiagnosis>(Items.Add);
+
+        try
+        {
+            await runner.RunAsync(domains, progress, token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            SummaryText.Text = $"诊断中断：{ex.Message}";
+            return;
+        }
+
+        CardsScroller.Offset = new Avalonia.Vector(0, 0);
+
+        var total = Items.Count;
+        var ok = Items.Count(item => item.ConclusionState == StepState.Ok);
+        var failed = Items.Count(item => item.ConclusionState == StepState.Fail);
+        var warn = total - ok - failed;
+
+        SummaryText.Text = failed > 0
+            ? $"共 {total} 个域名：{ok} 个正常，{warn} 个有隐患，{failed} 个故障。先看红色那几步。"
+            : warn > 0
+                ? $"共 {total} 个域名：{ok} 个正常，{warn} 个能通但有隐患。"
+                : $"共 {total} 个域名，全部正常。";
+    }
+
+    private async void OnRerunClick(object? sender, RoutedEventArgs e) => await RunAsync();
+
+    private async void OnCopyClick(object? sender, RoutedEventArgs e)
+    {
+        var text = DiagnosisRunner.ToText(Items);
+        var clipboard = GetTopLevel(this)?.Clipboard;
+        if (clipboard is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await clipboard.SetTextAsync(text);
+            SummaryText.Text = $"{SummaryText.Text}  已复制到剪贴板。";
+        }
+        catch (Exception ex)
+        {
+            // 剪贴板可能被其他进程独占，失败只提示，不能让 async void 抛出终止进程。
+            SummaryText.Text = $"复制失败：{ex.Message}";
+        }
+    }
+
+    private void OnCloseClick(object? sender, RoutedEventArgs e)
+    {
+        cts?.Cancel();
+        Close();
+    }
+}

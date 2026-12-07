@@ -1,0 +1,77 @@
+name: cross-platform-cli-check
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+  workflow_dispatch:
+
+# 三系统 CLI 冒烟：出站 TLS 探测 + 短时服务端口自检。
+# GUI / 托盘 / 常驻版仍是 Windows 专属，不在本工作流范围。
+jobs:
+  cli-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            ext: ""
+          - os: windows-latest
+            rid: win-x64
+            ext: ".exe"
+          - os: macos-latest
+            rid: osx-arm64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: 发布自包含 CLI
+        run: >
+          dotnet publish src/Tongtu.Cli/Tongtu.Cli.csproj
+          -c Release -r ${{ matrix.rid }} --self-contained true
+          -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true
+          -o out --nologo -v q
+
+      - name: 发布 Windows 界面版 / 常驻版（仅 Windows）
+        if: runner.os == 'Windows'
+        run: |
+          dotnet publish src/Tongtu.App/Tongtu.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out-app --nologo -v q
+          dotnet publish src/Tongtu.Resident/Tongtu.Resident.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out-res --nologo -v q
+
+      - name: 出站探测自检（DNS + TCP + TLS + SNI）
+        run: ./out/Tongtu.Cli${{ matrix.ext }} --selftest
+
+      - name: 服务冒烟（Linux / macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x ./out/Tongtu.Cli 2>/dev/null || true
+          ./out/Tongtu.Cli --serve \
+            --http-port 18080 --https-port 18443 --ssh-port 10022 &
+          pid=$!
+          sleep 10
+          # HTTP 反向代理应能应答上游 301/302；探测不到不阻断，只留日志。
+          curl -sf -o /dev/null -H "Host: github.com" http://127.0.0.1:18080/ \
+            || echo "HTTP 探测未达预期，见上方日志"
+          kill "$pid" 2>/dev/null || true
+
+      - name: 服务冒烟（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\out\Tongtu.Cli.exe" `
+            -ArgumentList '--serve','--http-port','18080','--https-port','18443','--ssh-port','10022' `
+            -PassThru
+          Start-Sleep 10
+          $ok = (Test-NetConnection -ComputerName 127.0.0.1 -Port 18080).TcpTestSucceeded
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "HTTP 端口 18080 未监听" }

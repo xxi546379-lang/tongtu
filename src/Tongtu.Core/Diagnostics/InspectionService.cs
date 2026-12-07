@@ -1,0 +1,287 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.DomainResolve;
+using Tongtu.Core.Hosts;
+
+namespace Tongtu.Core.Diagnostics;
+
+public sealed record InspectionReport(
+    DateTimeOffset Time,
+    int Total,
+    int Success,
+    IReadOnlyList<ProbeResult> Results,
+    bool HostsRepaired,
+    string Message,
+    long ElapsedMs);
+
+/// <summary>
+/// 后台自动巡检：周期性复验域名、清理失效 DNS 缓存，并在 hosts 条目被篡改/丢失时自动修复。
+/// </summary>
+public sealed class InspectionService : IAsyncDisposable
+{
+    private readonly TongtuOptions options;
+    private readonly IUpstreamProbe probe;
+    private readonly DomainResolver resolver;
+    private readonly HostsFileService hosts;
+    private readonly LogBus log;
+    private readonly Func<bool> proxyRunning;
+    private CancellationTokenSource? cts;
+    private Task? loopTask;
+    private int running;
+
+    /// <summary>
+    /// 外部要求立即巡检的信号。网络变化后需要打断定时等待，
+    /// 否则要等满一个巡检间隔才发现上游整批失效。
+    /// </summary>
+    private readonly SemaphoreSlim wakeUp = new(0, 1);
+
+    public event Action<InspectionReport>? Completed;
+
+    public InspectionReport? LastReport { get; private set; }
+
+    public bool IsRunning => loopTask is { IsCompleted: false };
+
+    public InspectionService(
+        TongtuOptions options,
+        IUpstreamProbe probe,
+        DomainResolver resolver,
+        HostsFileService hosts,
+        LogBus log,
+        Func<bool> proxyRunning)
+    {
+        this.options = options;
+        this.probe = probe;
+        this.resolver = resolver;
+        this.hosts = hosts;
+        this.log = log;
+        this.proxyRunning = proxyRunning;
+    }
+
+    public void Start()
+    {
+        if (loopTask is { IsCompleted: false })
+        {
+            return;
+        }
+
+        cts = new CancellationTokenSource();
+        var token = cts.Token;
+        loopTask = Task.Run(() => LoopAsync(token), CancellationToken.None);
+        log.Info($"自动巡检已启动：间隔 {options.InspectionIntervalSeconds} 秒");
+    }
+
+    public async Task StopAsync()
+    {
+        var source = cts;
+        if (source is null)
+        {
+            return;
+        }
+
+        cts = null;
+        source.Cancel();
+        var task = loopTask;
+        loopTask = null;
+        if (task is not null)
+        {
+            try
+            {
+                await task;
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        source.Dispose();
+        log.Info("自动巡检已停止");
+    }
+
+    private async Task LoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await RunOnceAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                log.Warn($"巡检异常：{ex.Message}");
+            }
+
+            try
+            {
+                // 定时等待，但允许被 RequestImmediateRun 提前打断。
+                // 两个等待必须挂在同一个可取消源上：WhenAny 返回后另一条等待仍挂着，
+                // 若不取消，每轮都会留下一个永不完成的 SemaphoreSlim 等待者；
+                // 之后 RequestImmediateRun 放出的信号会被旧等待者抢走，当前这一轮反而不醒。
+                using var waitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var delay = Task.Delay(TimeSpan.FromSeconds(options.InspectionIntervalSeconds), waitSource.Token);
+                var wake = wakeUp.WaitAsync(waitSource.Token);
+                await Task.WhenAny(delay, wake).ConfigureAwait(false);
+                waitSource.Cancel();
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 请求立即执行一次巡检，打断当前的定时等待。
+    /// 网络变化后调用：让链路在 3 秒内重新选路，而不是等满一个巡检周期。
+    /// </summary>
+    public void RequestImmediateRun()
+    {
+        try
+        {
+            // 已经有排队信号就不重复加，避免连点导致连续猛跑
+            if (wakeUp.CurrentCount == 0)
+            {
+                wakeUp.Release();
+            }
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 执行一次巡检。若已有巡检在进行，直接返回上一次报告。
+    /// </summary>
+    public async Task<InspectionReport> RunOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref running, 1) == 1)
+        {
+            return LastReport
+                ?? new InspectionReport(DateTimeOffset.Now, 0, 0, Array.Empty<ProbeResult>(), false, "巡检正在进行", 0);
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            var results = new ConcurrentDictionary<string, ProbeResult>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                await Parallel.ForEachAsync(
+                    options.ProbeDomains,
+                    new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken },
+                    async (host, token) =>
+                    {
+                        try
+                        {
+                            var list = await probe.ProbeAsync(host, token);
+                            // 选「延迟 + 稳定性惩罚」最低的可信 IP：之前只取第一个 TLS 成功的，
+                            // 后来又只按单次延迟取最低，都会让间歇性节点（延迟低但不稳定）反复当选。
+                            // ProbeAsync 已按 ScoreMs 升序返回，这里取第一个可用项。
+                            var best = list
+                                .Where(item => item.TlsOk && item.ConnectMs.HasValue)
+                                .FirstOrDefault()
+                                ?? list.FirstOrDefault(item => item.TlsOk)
+                                ?? list.FirstOrDefault();
+                            results[host] = best ?? new ProbeResult(host, string.Empty, null, false, null, "无可用 IP");
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            // 停巡检打断了这一项，不是这个域名本身失败
+                            results[host] = new ProbeResult(host, string.Empty, null, false, null, "巡检已取消");
+                        }
+                        catch (Exception ex)
+                        {
+                            results[host] = new ProbeResult(host, string.Empty, null, false, null, ex.Message);
+                        }
+                    });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                // 取消路径不能继续往下走：否则会把「未完成」记成失败、清空 DNS 缓存，
+                // 甚至用半截结果去改写 hosts。
+                return LastReport
+                    ?? new InspectionReport(DateTimeOffset.Now, 0, 0, Array.Empty<ProbeResult>(), false, "巡检已取消", stopwatch.ElapsedMilliseconds);
+            }
+
+            var ordered = options.ProbeDomains
+                .Select(host => results.TryGetValue(host, out var result)
+                    ? result
+                    : new ProbeResult(host, string.Empty, null, false, null, "未完成"))
+                .ToArray();
+            var success = ordered.Count(item => item.TlsOk);
+            var hostsRepaired = TryRepairHosts();
+
+            if (success < ordered.Length)
+            {
+                resolver.Clear();
+                log.Warn($"巡检：{success}/{ordered.Length} 通过，已清空 DNS 缓存");
+            }
+            else
+            {
+                log.Info($"巡检：{success}/{ordered.Length} 全部通过");
+            }
+
+            var report = new InspectionReport(
+                DateTimeOffset.Now,
+                ordered.Length,
+                success,
+                ordered,
+                hostsRepaired,
+                hostsRepaired ? "hosts 条目缺失，已自动修复" : "巡检完成",
+                stopwatch.ElapsedMilliseconds);
+
+            LastReport = report;
+            Completed?.Invoke(report);
+            return report;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref running, 0);
+        }
+    }
+
+    private bool TryRepairHosts()
+    {
+        if (!options.AutoRepairHosts || !proxyRunning())
+        {
+            return false;
+        }
+
+        try
+        {
+            // hosts 校验与修复针对「接管集」，比巡检的「探测集」广：
+            // 探测只覆盖核心域名以控制耗时，但 hosts 需要接管图片、Pages、S3 下载等全部链路。
+            var hostsDomains = options.HostsDomains ?? options.ProbeDomains;
+            if (!hosts.IsApplied() || hosts.VerifyDomains(hostsDomains))
+            {
+                return false;
+            }
+
+            hosts.Apply(hostsDomains);
+            log.Info("巡检发现 hosts 条目缺失，已自动修复");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"hosts 自动修复失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync();
+        wakeUp.Dispose();
+    }
+}

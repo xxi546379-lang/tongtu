@@ -1,0 +1,1869 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Avalonia.Threading;
+using Tongtu.App.Diagnostics;
+using Tongtu.Core;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Update;
+
+namespace Tongtu.App;
+
+public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
+{
+    private readonly AppRuntime runtime;
+    private readonly HostsGuard hostsGuard;
+    private readonly StringBuilder logBuilder = new();
+    private readonly DispatcherTimer stateTimer;
+    private readonly DispatcherTimer trafficTimer;
+    private const int TrafficHistoryLength = 60;
+    private readonly double[] uploadRates = new double[TrafficHistoryLength];
+    private readonly double[] downloadRates = new double[TrafficHistoryLength];
+    private long lastUploadBytes;
+    private long lastDownloadBytes;
+    private long lastSampleTimestamp;
+    private int currentPage;
+    private string uploadRateText = "0 B/s";
+    private string downloadRateText = "0 B/s";
+    private string uploadTotalText = "0 B";
+    private string downloadTotalText = "0 B";
+    private string connectionText = "0";
+    private string sessionText = "0";
+    private string requestText = "0";
+    private string peakText = "0 B/s";
+    private double peakDownloadRate;
+    private string statusText = "就绪";
+    private string logText = string.Empty;
+    private string modeText = "hosts 重定向";
+    private string averageLatency = "-";
+    private string hostsWarningText = string.Empty;
+    private string connectText = "CONNECT 关闭";
+    private bool connectEnabled;
+    private bool busy;
+    private bool autoInspection;
+    private bool autoStart;
+    private bool inspectionRunning;
+    private bool isRunning;
+    private bool hasHostsWarning;
+    private bool isHostsApplied;
+    private bool showLog;
+    private bool sessionOwned;
+    private string updateText = "上次检查：尚未检查";
+
+    // 日志记录选项（设置页可改，改完立即写回配置文件并生效，不需要重启）
+    private int logKeepDays = 7;
+    private bool recordCrashes = true;
+
+    // 反馈面板：本次诊断包附带哪些类别日志（只影响打包内容，不影响后台是否记录）
+    private bool includeRuntimeLog = true;
+    private bool includeConnectLog = true;
+    private bool includeFaultLog = true;
+
+    // 反馈面板
+    private bool isFeedbackOpen;
+    private string feedbackText = string.Empty;
+    private string feedbackTip = "把下面这段发给开发者即可，不需要懂日志。";
+    private string startupNoticeText = string.Empty;
+    private bool hasStartupNotice;
+    private bool canMailFeedback;
+    private bool canOpenIssue;
+
+    private readonly DateTime startedAt = DateTime.Now;
+    private string averageLatencyValue = "-";
+    private string latencySpreadText = "等待首次测速";
+    private double healthSweep;
+    private string healthScoreText = "-";
+    private string healthSentence = "尚未测速";
+    private string availableDomainsText = "-";
+    private string domainsSummary = "等待首次测速";
+    private string certText = "检测中";
+    private string certHint = string.Empty;
+    private bool certOk;
+    private string uptimeText = "已运行 0 分钟";
+    private string inspectionTimeText = "-";
+    private DomainStatus? selectedDomain;
+    private bool isDrawerOpen;
+    private bool isLightTheme;
+    private bool isDiagnosing;
+    private DomainDiagnosis? selectedDiagnosis;
+    private string diagnoseText = "尚未运行诊断";
+    private string diagnoseAdvice = "等待诊断结果";
+    private string diagnoseSummary = "尚未诊断";
+    private DateTime certCheckedAt = DateTime.MinValue;
+    private bool certCheckValue;
+
+    public ObservableCollection<DomainStatus> Domains { get; } = new();
+
+    /// <summary>诊断页的域名结果，按探测域名顺序排列。</summary>
+    public ObservableCollection<DomainDiagnosis> Diagnoses { get; } = new();
+
+    /// <summary>版本号与更新进度提示，显示在工具栏右侧。</summary>
+    public string UpdateText
+    {
+        get => updateText;
+        private set => SetField(ref updateText, value);
+    }
+
+    public string AverageLatencyValue { get => averageLatencyValue; private set => SetField(ref averageLatencyValue, value); }
+
+    /// <summary>副行：样本数、最快、最慢。让延迟不再是一个孤立的平均数，能看出样本与离散度。</summary>
+    public string LatencySpreadText { get => latencySpreadText; private set => SetField(ref latencySpreadText, value); }
+
+    /// <summary>健康分对应的环扫角度（-90 起算）。</summary>
+    public double HealthSweep { get => healthSweep; private set => SetField(ref healthSweep, value); }
+
+    public string HealthScoreText { get => healthScoreText; private set => SetField(ref healthScoreText, value); }
+
+    public string HealthSentence { get => healthSentence; private set => SetField(ref healthSentence, value); }
+
+    public string AvailableDomainsText { get => availableDomainsText; private set => SetField(ref availableDomainsText, value); }
+
+    public string DomainsSummary { get => domainsSummary; private set => SetField(ref domainsSummary, value); }
+
+    public string CertText { get => certText; private set => SetField(ref certText, value); }
+
+    public string CertHint { get => certHint; private set => SetField(ref certHint, value); }
+
+    public bool CertOk { get => certOk; private set => SetField(ref certOk, value); }
+
+    public string UptimeText { get => uptimeText; private set => SetField(ref uptimeText, value); }
+
+    public string InspectionTimeText { get => inspectionTimeText; private set => SetField(ref inspectionTimeText, value); }
+
+    public string HttpPortText => runtime.Options.HttpPort.ToString();
+
+    public string HttpsPortText => runtime.Options.HttpsPort.ToString();
+
+    /// <summary>
+    /// 当前实际生效的配置文件路径。用户改配置前先看到这个，才不会改错文件。
+    /// </summary>
+    public string ConfigPathText => string.IsNullOrWhiteSpace(runtime.Options.LoadedFrom)
+        ? "未从文件加载（使用内置默认值）"
+        : runtime.Options.LoadedFrom;
+
+    public string VersionText => $"v{UpdateService.CurrentVersion}";
+
+    public string DomainCountText => $"共 {Domains.Count} 个";
+
+    public DomainStatus? SelectedDomain
+    {
+        get => selectedDomain;
+        set
+        {
+            if (!SetField(ref selectedDomain, value))
+            {
+                return;
+            }
+
+            Raise(nameof(DrawerReasonText));
+            Raise(nameof(DrawerHostsText));
+        }
+    }
+
+    public string DrawerReasonText => string.IsNullOrWhiteSpace(selectedDomain?.Reason)
+        ? "无（解析、连接与 TLS 全部通过）"
+        : selectedDomain!.Reason;
+
+    public string DrawerHostsText => SafeIsHostsApplied() ? "hosts 已接管" : "hosts 未接管";
+
+    public bool IsDrawerOpen { get => isDrawerOpen; set => SetField(ref isDrawerOpen, value); }
+
+    public bool IsLightTheme
+    {
+        get => isLightTheme;
+        set
+        {
+            if (SetField(ref isLightTheme, value))
+            {
+                ThemeChanged?.Invoke(value);
+            }
+        }
+    }
+
+    /// <summary>主题变化时通知窗口换 ResourceDictionary 变体。</summary>
+    public event Action<bool>? ThemeChanged;
+
+    public bool IsDiagnosing { get => isDiagnosing; private set => SetField(ref isDiagnosing, value); }
+
+    public DomainDiagnosis? SelectedDiagnosis
+    {
+        get => selectedDiagnosis;
+        set => SetField(ref selectedDiagnosis, value);
+    }
+
+    public string DiagnoseText { get => diagnoseText; private set => SetField(ref diagnoseText, value); }
+
+    public string DiagnoseAdvice { get => diagnoseAdvice; private set => SetField(ref diagnoseAdvice, value); }
+
+    public string DiagnoseSummary { get => diagnoseSummary; private set => SetField(ref diagnoseSummary, value); }
+
+    /// <summary>
+    /// 每次采样后推送两条曲线（上行、下行，单位 B/s）。界面拿到后重绘。
+    /// </summary>
+    public event Action<double[], double[]>? TrafficUpdated;
+
+    /// <summary>0 加速面板 / 1 流量监控 / 2 域名诊断 / 3 日志 / 4 设置。</summary>
+    public int CurrentPage
+    {
+        get => currentPage;
+        private set
+        {
+            if (currentPage == value)
+            {
+                return;
+            }
+
+            currentPage = value;
+            Raise(nameof(CurrentPage));
+            Raise(nameof(IsMainPage));
+            Raise(nameof(IsTrafficPage));
+            Raise(nameof(IsDiagnosePage));
+            Raise(nameof(IsLogPage));
+            Raise(nameof(IsSettingsPage));
+            Raise(nameof(PageTitle));
+        }
+    }
+
+    public bool IsMainPage => currentPage == 0;
+
+    public bool IsTrafficPage => currentPage == 1;
+
+    public bool IsDiagnosePage => currentPage == 2;
+
+    public bool IsLogPage => currentPage == 3;
+
+    public bool IsSettingsPage => currentPage == 4;
+
+    public string PageTitle => currentPage switch
+    {
+        1 => "流量监控",
+        2 => "域名诊断",
+        3 => "日志",
+        4 => "设置",
+        _ => "加速面板",
+    };
+
+    /// <summary>侧栏导航。进诊断页时如果没有结果，自动跑一次。</summary>
+    public void Navigate(int page)
+    {
+        // 切页时收起详情抽屉，否则新页面上会压着一张旧域名的卡片
+        IsDrawerOpen = false;
+        CurrentPage = Math.Clamp(page, 0, 4);
+        if (page == 2 && Diagnoses.Count == 0 && !isDiagnosing)
+        {
+            _ = DiagnoseAsync();
+        }
+    }
+
+    public string UploadRateText { get => uploadRateText; private set => SetField(ref uploadRateText, value); }
+
+    public string DownloadRateText { get => downloadRateText; private set => SetField(ref downloadRateText, value); }
+
+    public string UploadTotalText { get => uploadTotalText; private set => SetField(ref uploadTotalText, value); }
+
+    public string DownloadTotalText { get => downloadTotalText; private set => SetField(ref downloadTotalText, value); }
+
+    public string ConnectionText { get => connectionText; private set => SetField(ref connectionText, value); }
+
+    public string SessionText { get => sessionText; private set => SetField(ref sessionText, value); }
+
+    public string RequestText { get => requestText; private set => SetField(ref requestText, value); }
+
+    public string PeakText { get => peakText; private set => SetField(ref peakText, value); }
+
+    /// <summary>
+    /// 供诊断窗口复用同一份运行时（配置、缓存、证书），不要另建实例。
+    /// </summary>
+    public AppRuntime Runtime => runtime;
+
+    public bool AutoInspectionEnabled
+    {
+        get => autoInspection;
+        set
+        {
+            if (!SetField(ref autoInspection, value))
+            {
+                return;
+            }
+
+            runtime.Options.EnableInspection = value;
+            if (value)
+            {
+                if (runtime.Server.IsRunning)
+                {
+                    runtime.Inspection.Start();
+                }
+            }
+            else
+            {
+                _ = runtime.Inspection.StopAsync();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 开机自启开关。首次运行默认打开，之后尊重用户选择。
+    /// </summary>
+    public bool AutoStartEnabled
+    {
+        get => autoStart;
+        set
+        {
+            if (!SetField(ref autoStart, value))
+            {
+                return;
+            }
+
+            try
+            {
+                AutoStartManager.Set(value);
+                runtime.Log.Info(value
+                    ? $"已设置开机自启：{AutoStartManager.ExecutablePath} --tray"
+                    : "已关闭开机自启");
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"写开机自启失败：{ex.Message}");
+                StatusText = $"开机自启设置失败：{ex.Message}";
+            }
+        }
+    }
+
+    // ===== 日志与反馈（设置页） =====
+
+    /// <summary>诊断包是否附带运行日志（启动、端口、巡检、更新）。只影响打包，不影响记录。</summary>
+    public bool IncludeRuntimeLog
+    {
+        get => includeRuntimeLog;
+        set => SetField(ref includeRuntimeLog, value);
+    }
+
+    /// <summary>诊断包是否附带连接失败日志（解析失败、握手失败）。只影响打包，不影响记录。</summary>
+    public bool IncludeConnectLog
+    {
+        get => includeConnectLog;
+        set => SetField(ref includeConnectLog, value);
+    }
+
+    /// <summary>诊断包是否附带故障日志（崩溃、卡死、异常退出）。只影响打包，不影响记录。</summary>
+    public bool IncludeFaultLog
+    {
+        get => includeFaultLog;
+        set => SetField(ref includeFaultLog, value);
+    }
+
+    /// <summary>日志保留天数，界面上给 7 / 30 / 90 三档。</summary>
+    public int LogKeepDays
+    {
+        get => logKeepDays;
+        set
+        {
+            if (!SetField(ref logKeepDays, value))
+            {
+                return;
+            }
+
+            runtime.Options.LogKeepDays = value;
+            Raise(nameof(Keep7Active));
+            Raise(nameof(Keep30Active));
+            Raise(nameof(Keep90Active));
+            Raise(nameof(LogFileHintText));
+            SaveLogOptions();
+        }
+    }
+
+    public bool Keep7Active => logKeepDays == 7;
+
+    public bool Keep30Active => logKeepDays == 30;
+
+    public bool Keep90Active => logKeepDays == 90;
+
+    /// <summary>是否在启动时检查上次异常退出（崩溃、卡死、强杀）。</summary>
+    public bool RecordCrashes
+    {
+        get => recordCrashes;
+        set
+        {
+            if (!SetField(ref recordCrashes, value))
+            {
+                return;
+            }
+
+            runtime.Options.RecordCrashes = value;
+            SaveLogOptions();
+        }
+    }
+
+    /// <summary>上次异常退出的说明，为空时界面不显示提示条。</summary>
+    public string StartupNoticeText
+    {
+        get => startupNoticeText;
+        private set => SetField(ref startupNoticeText, value);
+    }
+
+    public bool HasStartupNotice
+    {
+        get => hasStartupNotice;
+        private set => SetField(ref hasStartupNotice, value);
+    }
+
+    /// <summary>反馈面板是否展开。</summary>
+    public bool IsFeedbackOpen
+    {
+        get => isFeedbackOpen;
+        set => SetField(ref isFeedbackOpen, value);
+    }
+
+    /// <summary>反馈面板里可编辑的正文。用户能自己删掉不想发的内容。</summary>
+    public string FeedbackText
+    {
+        get => feedbackText;
+        set => SetField(ref feedbackText, value);
+    }
+
+    public string FeedbackTip
+    {
+        get => feedbackTip;
+        set => SetField(ref feedbackTip, value);
+    }
+
+    /// <summary>是否配置了有效反馈邮箱，控制「发邮件」按钮可用性。</summary>
+    public bool CanMailFeedback
+    {
+        get => canMailFeedback;
+        private set => SetField(ref canMailFeedback, value);
+    }
+
+    /// <summary>是否配置了工单仓库地址，控制「打开工单页」按钮可用性。</summary>
+    public bool CanOpenIssue
+    {
+        get => canOpenIssue;
+        private set => SetField(ref canOpenIssue, value);
+    }
+
+    /// <summary>面板上展示的反馈邮箱地址；未配置时为空串。</summary>
+    public string FeedbackEmailAddress =>
+        FeedbackLinks.ResolveEmail(runtime.Options.FeedbackEmail, runtime.Options.FeedbackUrl) ?? string.Empty;
+
+    public string StatusText
+    {
+        get => statusText;
+        private set => SetField(ref statusText, value);
+    }
+
+    public string LogText
+    {
+        get => logText;
+        private set => SetField(ref logText, value);
+    }
+
+    public string ModeText
+    {
+        get => modeText;
+        private set => SetField(ref modeText, value);
+    }
+
+    public string AverageLatency
+    {
+        get => averageLatency;
+        private set => SetField(ref averageLatency, value);
+    }
+
+    public string HostsWarningText
+    {
+        get => hostsWarningText;
+        private set => SetField(ref hostsWarningText, value);
+    }
+
+    /// <summary>
+    /// 正向代理（HTTP CONNECT 隧道）开关。开启后浏览器可直接把代理指向本机端口，
+    /// 不依赖 hosts，也不需要装 CA 证书。
+    /// </summary>
+    public bool ConnectEnabled
+    {
+        get => connectEnabled;
+        set
+        {
+            if (!SetField(ref connectEnabled, value))
+            {
+                return;
+            }
+
+            runtime.Options.EnableConnectProxy = value;
+
+            // 流量页的说明文字跟着模式走：hosts 直连时流量不经过本程序，一直是 0，
+            // 不写清楚用户会以为统计坏了
+            Raise(nameof(TrafficHintText));
+
+            // 运行中切换：代理服务器已启动，直接增删监听，不必整体重启
+            if (!runtime.Server.IsRunning)
+            {
+                return;
+            }
+
+            _ = value ? runtime.ConnectServer.StartAsync() : runtime.ConnectServer.StopAsync();
+            runtime.Log.Info(value
+                ? $"已开启正向代理 CONNECT :{runtime.Options.ConnectProxyPort}"
+                : "已关闭正向代理 CONNECT");
+            RefreshRuntimeState();
+        }
+    }
+
+    public string ConnectText
+    {
+        get => connectText;
+        private set => SetField(ref connectText, value);
+    }
+
+    /// <summary>
+    /// 流量页底部的模式说明。
+    /// 早期版本这里写的是「hosts 模式流量不经过本程序，所以显示 0」——这是错的：
+    /// hosts 把 GitHub 域名指到 127.0.0.1，本程序在 80/443 上转发，流量当然经过程序。
+    /// 写错会让人以为统计坏了，而且和页面上真实的 MB 数与曲线自相矛盾。
+    /// </summary>
+    public string TrafficHintText => ConnectEnabled
+        ? "当前为「正向代理 CONNECT」模式：浏览器经本程序转发的全部流量都会计入这里"
+        : "当前为 hosts 模式：只有 GitHub 相关域名的流量经本程序转发，这里统计的就是这些；其他网站不经过本程序。打开「正向代理 CONNECT」后，经代理的全部流量都会计入";
+
+    public bool IsRunning
+    {
+        get => isRunning;
+        private set => SetField(ref isRunning, value);
+    }
+
+    public bool HasHostsWarning
+    {
+        get => hasHostsWarning;
+        private set => SetField(ref hasHostsWarning, value);
+    }
+
+    /// <summary>hosts 当前是否已指向本机，供快捷操作按状态二选一显示。</summary>
+    public bool IsHostsApplied
+    {
+        get => isHostsApplied;
+        private set
+        {
+            if (SetField(ref isHostsApplied, value))
+            {
+                Raise(nameof(HostsStateText));
+            }
+        }
+    }
+
+    /// <summary>设置页里显示的状态文字，避免只有一个孤零零的圆点。</summary>
+    public string HostsStateText => IsHostsApplied ? "已启用" : "未启用";
+
+    public bool ShowLog
+    {
+        get => showLog;
+        set => SetField(ref showLog, value);
+    }
+
+    public MainViewModel()
+    {
+        runtime = AppRuntime.Create();
+        // 文件订阅必须早于启动自检：自愈阶段的 WARN/ERROR 也要落盘，
+        // 否则崩溃后第一次启动的证据只留在内存快照，打包诊断包时看不到。
+        runtime.Log.Written += LogFile.Append;
+        // hosts 的还原由 HostsGuard 统一管理：只有本次真正接管过 hosts 的实例才允许还原，
+        // 否则多开/外部工具写入的 hosts 会被本实例退出时误删。
+        runtime.RestoreHostsOnExit = false;
+        hostsGuard = new HostsGuard(runtime.Paths.Root);
+        foreach (var host in runtime.Options.ProbeDomains)
+        {
+            Domains.Add(new DomainStatus(host));
+        }
+
+        autoInspection = runtime.Options.EnableInspection;
+        connectEnabled = runtime.Options.EnableConnectProxy;
+
+        // 装完开一次就自动挂上开机自启，重启后不必再手动点
+        try
+        {
+            AutoStartManager.EnsureFirstRun();
+            autoStart = AutoStartManager.IsEnabled();
+        }
+        catch
+        {
+            // 注册表不可写（受限账户/策略）时只降级为关闭，不影响加速主流程
+            autoStart = false;
+        }
+        runtime.Log.Written += OnLogWritten;
+        runtime.Inspection.Completed += OnInspectionCompleted;
+
+        // 启动自检必须早于任何 hosts 操作：上次强杀留下的 127.0.0.1 会直接让整机断网。
+        var recovery = hostsGuard.RecoverIfNeeded(runtime.Hosts, runtime.Log);
+        sessionOwned = recovery is HostsRecovery.None or HostsRecovery.Recovered
+            && hostsGuard.BeginSession(runtime.Log);
+
+        stateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        stateTimer.Tick += (_, _) => RefreshRuntimeState();
+        stateTimer.Start();
+
+        trafficTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        trafficTimer.Tick += (_, _) => SampleTraffic();
+        trafficTimer.Start();
+        SampleTraffic();
+
+        RefreshRuntimeState();
+        StatusText = recovery switch
+        {
+            HostsRecovery.Recovered => "已自动还原上次异常退出残留的 hosts；如需继续加速，请重新点「应用 hosts」",
+            HostsRecovery.AnotherInstance => "另一个界面实例正在运行，本次不会接管 hosts",
+            HostsRecovery.Failed => "上次 hosts 残留自动还原失败，请点「还原 hosts」或手工删除标记段",
+            _ when !sessionOwned => "界面状态文件不可写，已禁用 hosts 接管，避免异常退出后无法还原",
+            _ => $"已加载 {Domains.Count} 个探测域名 · CA：{runtime.Certs.CaCertPath}",
+        };
+
+        // 记录类别以配置文件为准；LogFile 在 Program.Main 里已按默认值初始化，
+        // 这里把保留天数同步过去（改天数即时生效，不必重启）。
+        logKeepDays = runtime.Options.LogKeepDays;
+        recordCrashes = runtime.Options.RecordCrashes;
+        LogFile.ApplyOptions(runtime.Options);
+
+        // 日志目录不可写时不能静默丢日志：状态条明确提示，反馈摘要里也留一行。
+        if (!LogFile.IsAvailable)
+        {
+            StatusText = $"日志目录不可写，运行/故障记录不会落盘：{LogFile.InitError}";
+        }
+
+        // 上次异常退出的说明由 Program 在窗口创建前读出，这里只负责显示。
+        if (runtime.Options.RecordCrashes && Program.StartupNotice is { Length: > 0 } notice)
+        {
+            StartupNoticeText = notice;
+            HasStartupNotice = true;
+            runtime.Log.Warn(notice);
+        }
+
+        AppSession.Stage("主窗口就绪");
+
+        // --settings 直接停在设置页：排查"日志开关在哪""反馈按钮在哪"时省得一步步点，
+        // 也方便将来做一个「反馈问题」的快捷方式指向这里。
+        if (Environment.GetCommandLineArgs().Contains("--settings"))
+        {
+            currentPage = 4;
+        }
+    }
+
+    public async Task StartAsync()
+    {
+        if (busy)
+        {
+            StatusText = "上一个操作还在进行，请稍候";
+            return;
+        }
+
+        busy = true;
+        runtime.Options.EnableInspection = AutoInspectionEnabled;
+        StatusText = "正在启动代理...";
+        AppSession.Stage("启动代理服务");
+        try
+        {
+            await runtime.StartProxyAsync();
+
+            // 启动即选线：先跑一轮探测，把每个域名延迟最低的 IP 写进解析缓存，再接管 hosts。
+            // 顺序反过来，第一批请求会打到旧缓存里的次优节点，体感就是"刚点启动那几秒特别慢"。
+            if (AutoInspectionEnabled)
+            {
+                StatusText = "正在测速，选择延迟最低的线路...";
+                AppSession.Stage("测速选线");
+                try
+                {
+                    await runtime.Inspection.RunOnceAsync();
+                }
+                catch (Exception ex)
+                {
+                    runtime.Log.Warn($"启动测速失败，沿用已有解析结果：{ex.Message}");
+                }
+            }
+
+            // 自动接管 hosts：启动即生效，不必再单独点一次「写入 hosts」。
+            // 降级模式下 443 上是别人的程序，写 hosts 只会把流量送错地方，跳过。
+            if (runtime.ListenMode == ProxyListenMode.Hosts && !SafeIsHostsApplied())
+            {
+                AppSession.Stage("写入 hosts");
+                await ApplyHostsAsync();
+            }
+
+            // 后台预热：接管集里有 16 个域名不在测速集里（README 图片、Release 落点、Pages），
+            // 不预热的话第一次访问要现解析，体感就是「网页开了但图片和下载一直转」。
+            // 放后台跑，不拖慢启动，也不影响状态栏的「最快 X ms」。
+            var warmupTargets = (runtime.Options.HostsDomains ?? runtime.Options.ProbeDomains)
+                .Where(host => !runtime.Options.ProbeDomains.Contains(host, StringComparer.OrdinalIgnoreCase))
+                .ToArray();
+            if (warmupTargets.Length > 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await runtime.WarmupAsync(warmupTargets);
+                    }
+                    catch (Exception ex)
+                    {
+                        runtime.Log.Warn($"后台预热失败：{ex.Message}");
+                    }
+                });
+            }
+
+            var ssh = runtime.Options.EnableSshProxy
+                ? (runtime.TcpServer.IsSshListening ? $"SSH {runtime.Options.SshPort}" : "SSH 未监听")
+                : "SSH 关闭";
+            var best = runtime.Inspection.LastReport;
+            var line = best is null
+                ? string.Empty
+                : $" · 最快 {best.Results.Where(r => r.TlsOk && r.ConnectMs.HasValue).Select(r => r.ConnectMs!.Value).DefaultIfEmpty(0).Min()} ms";
+            StatusText = runtime.ListenMode == ProxyListenMode.PortDegraded
+                ? $"443 被占用，已改听 {runtime.Options.HttpsPort}，加速未生效（日志里有处置建议）{line}"
+                : $"HTTP {runtime.Options.HttpPort} / HTTPS {runtime.Options.HttpsPort} / {ssh}{line}";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"启动失败：{ex.Message}";
+            runtime.Log.Error($"启动代理失败：{ex}");
+            runtime.Log.Fault("启动代理失败", ex);
+        }
+        finally
+        {
+            busy = false;
+            AppSession.Stage("运行中");
+            RefreshRuntimeState();
+        }
+    }
+
+    /// <summary>
+    /// 检查更新：拉清单 → 比对版本 → 下载 → SHA256 校验 → 解压 → 交给脚本替换并重启。
+    /// 需要在配置里设置 UpdateFeedUrl，为空时直接提示未配置。
+    /// </summary>
+    public async Task CheckUpdateAsync()
+    {
+        if (busy)
+        {
+            UpdateText = "上一个操作还在进行";
+            return;
+        }
+
+        busy = true;
+        UpdateService? service = null;
+        try
+        {
+            var workDirectory = Path.Combine(new DataPaths().Root, "update");
+            service = new UpdateService(workDirectory);
+
+            UpdateText = $"检查更新中（当前 v{UpdateService.CurrentVersion}）...";
+            var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
+
+            if (check.Error is not null)
+            {
+                UpdateText = check.Error;
+                runtime.Log.Warn($"检查更新失败：{check.Error}");
+                return;
+            }
+
+            if (!check.HasUpdate)
+            {
+                UpdateText = $"已是最新 v{check.CurrentVersion}";
+                runtime.Log.Info($"检查更新：已是最新 v{check.CurrentVersion}");
+                return;
+            }
+
+            var package = check.Manifest?.Packages.FirstOrDefault();
+            if (package is null)
+            {
+                UpdateText = $"发现 v{check.LatestVersion}，但清单里没有安装包";
+                runtime.Log.Warn($"更新清单 v{check.LatestVersion} 的 Packages 为空");
+                return;
+            }
+
+            runtime.Log.Info($"发现新版本 {check.LatestVersion}，开始下载 {package.Name}（{package.Size} B）");
+            UpdateText = $"发现 v{check.LatestVersion}，开始下载...";
+
+            // 下载进度回主线程更新界面
+            var progress = new Progress<double>(value =>
+                Dispatcher.UIThread.Post(() => UpdateText = $"正在下载 {value * 100:F0}%"));
+
+            var packagePath = await service.DownloadAsync(package, progress, CancellationToken.None);
+            UpdateText = "下载完成，校验通过，正在解压...";
+            runtime.Log.Info($"安装包下载完成并通过 SHA256 校验：{packagePath}");
+
+            var staging = service.Extract(packagePath);
+            var installDirectory = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+            var executable = Path.GetFileName(Environment.ProcessPath) ?? "Tongtu.exe";
+
+            // 非 Windows 暂不支持脚本化自动覆盖：保留暂存包，提示手动替换，不退进程。
+            if (!UpdateService.CanAutoApply)
+            {
+                UpdateText = $"v{check.LatestVersion} 已解压到暂存目录；当前系统需手动替换程序文件";
+                runtime.Log.Info($"更新包已解压：{staging}（非 Windows，跳过自动覆盖）");
+                return;
+            }
+
+            UpdateText = $"v{check.LatestVersion} 已就绪，即将安装并重启";
+            runtime.Log.Info($"更新就绪：{staging} → {installDirectory}，稍后由脚本替换并重启");
+
+            // 先把 hosts 还原：否则本进程退出到新进程接管之间，127.0.0.1 无人监听
+            try
+            {
+                if (runtime.Hosts.IsApplied())
+                {
+                    runtime.RestoreHosts();
+                    runtime.Log.Info("更新前已还原 hosts，等待新版本重新接管");
+                }
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"更新前还原 hosts 失败（不影响替换）：{ex.Message}");
+            }
+
+            service.CreateApplyScript(staging, installDirectory, executable);
+
+            // 留一秒给界面把提示画出来，然后退出让脚本接管
+            await Task.Delay(1200);
+            runtime.Log.Info("退出当前进程以完成更新");
+            Environment.Exit(0);
+        }
+        catch (Exception ex)
+        {
+            UpdateText = $"更新失败：{ex.Message}";
+            runtime.Log.Error($"更新失败：{ex}");
+        }
+        finally
+        {
+            service?.Dispose();
+            busy = false;
+        }
+    }
+
+    public async Task StopAsync()
+    {
+        if (busy)
+        {
+            StatusText = "上一个操作还在进行，请稍候";
+            return;
+        }
+
+        busy = true;
+        try
+        {
+            await runtime.StopProxyAsync();
+
+            // 代理停了，hosts 里的 127.0.0.1 就没有人接，必须还原，否则这台机器直接断网。
+            // 但只有本次会话真正写过 hosts 才动它：另一实例写入的映射不能被我们停服务时顺手清掉。
+            if (sessionOwned && hostsGuard.HostsApplied && runtime.TryRestoreHostsOnExit())
+            {
+                hostsGuard.MarkHostsRestored(runtime.Log);
+                StatusText = "代理已停止，hosts 已自动还原";
+                runtime.Log.Info("停止时检测到 hosts 仍指向本机，已自动还原");
+            }
+            else
+            {
+                StatusText = "代理已停止";
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"停止失败：{ex.Message}";
+        }
+        finally
+        {
+            busy = false;
+            RefreshRuntimeState();
+        }
+    }
+
+    public async Task TestAllAsync()
+    {
+        if (busy)
+        {
+            StatusText = "上一个操作还在进行，请稍候";
+            return;
+        }
+
+        busy = true;
+        foreach (var domain in Domains)
+        {
+            domain.Address = "-";
+            domain.Latency = "-";
+            domain.State = "检测中";
+            domain.Reason = string.Empty;
+        }
+
+        StatusText = "正在通过 DoH 解析、TCP 初筛并复验 TLS...";
+        try
+        {
+            await runtime.ProbeAllAsync(result => Dispatcher.UIThread.Post(() => UpdateDomain(result)));
+            StatusText = "测速完成";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"测速失败：{ex.Message}";
+        }
+        finally
+        {
+            busy = false;
+            RefreshRuntimeState();
+        }
+    }
+
+    public async Task InspectNowAsync()
+    {
+        if (inspectionRunning)
+        {
+            return;
+        }
+
+        inspectionRunning = true;
+        StatusText = "正在执行巡检...";
+        try
+        {
+            await runtime.Inspection.RunOnceAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"巡检失败：{ex.Message}";
+        }
+        finally
+        {
+            inspectionRunning = false;
+        }
+    }
+
+    /// <summary>
+    /// 诊断：对全部探测域名依次跑五步检查，结果进 Diagnoses，第一份作为当前展示。
+    /// </summary>
+    public async Task DiagnoseAsync()
+    {
+        if (isDiagnosing)
+        {
+            return;
+        }
+
+        isDiagnosing = true;
+        DiagnoseSummary = "正在诊断…";
+        DiagnoseText = "诊断进行中，完成后可复制全文";
+        try
+        {
+            Diagnoses.Clear();
+            SelectedDiagnosis = null;
+
+            var runner = new DiagnosisRunner(runtime);
+            var index = 0;
+            var total = Domains.Count;
+            var progress = new Progress<DomainDiagnosis>(item =>
+            {
+                Diagnoses.Add(item);
+                index++;
+                DiagnoseSummary = $"正在诊断 {index}/{total} · {item.Domain}";
+                SelectedDiagnosis ??= item;
+            });
+
+            var watch = Stopwatch.StartNew();
+            await runner.RunAsync(Domains.Select(domain => domain.Domain).ToArray(), progress);
+            watch.Stop();
+
+            SelectedDiagnosis ??= Diagnoses.FirstOrDefault();
+            DiagnoseText = DiagnosisRunner.ToText(Diagnoses);
+            // 未选中具体域名时给汇总建议，否则建议区会一直停在「等待诊断结果」
+            DiagnoseAdvice = SelectedDiagnosis is null
+                ? BuildOverallAdvice()
+                : BuildAdvice(SelectedDiagnosis);
+
+            var failed = Diagnoses.Count(item => item.IsFail);
+            var warned = Diagnoses.Count(item => item.IsWarn);
+            DiagnoseSummary = $"诊断完成 · {Diagnoses.Count} 个域名 · 失败 {failed} · 需注意 {warned} · 耗时 {watch.Elapsed.TotalSeconds:F1}s";
+            StatusText = DiagnoseSummary;
+            // DiagnoseSummary 本身已以「诊断完成」开头，这里再加前缀会变成「诊断完成：诊断完成 · …」。
+            runtime.Log.Info(DiagnoseSummary);
+        }
+        catch (Exception ex)
+        {
+            DiagnoseSummary = "诊断失败";
+            DiagnoseText = $"诊断失败：{ex.Message}";
+            StatusText = DiagnoseText;
+            runtime.Log.Error($"诊断失败：{ex}");
+        }
+        finally
+        {
+            isDiagnosing = false;
+        }
+    }
+
+    private string BuildOverallAdvice()
+    {
+        if (Diagnoses.Count == 0)
+        {
+            return "等待诊断结果";
+        }
+
+        var failed = Diagnoses.Where(item => item.IsFail).ToList();
+        var warned = Diagnoses.Where(item => item.IsWarn).ToList();
+        if (failed.Count == 0 && warned.Count == 0)
+        {
+            return $"{Diagnoses.Count} 个域名五步全部通过，当前链路健康。";
+        }
+
+        var lines = new List<string>();
+        if (failed.Count > 0)
+        {
+            lines.Add($"{failed.Count} 个域名失败（{string.Join("、", failed.Take(3).Select(item => item.Domain))}）：先「全部测速」换一条线路再重测。");
+        }
+
+        if (warned.Count > 0)
+        {
+            lines.Add($"{warned.Count} 个域名需注意（{string.Join("、", warned.Take(3).Select(item => item.Domain))}）：选中该行看具体哪一步异常。");
+        }
+
+        lines.Add("点列表任一行可查看该域名的五步明细与对应建议。");
+        return string.Join("\n", lines);
+    }
+
+    private static string BuildAdvice(DomainDiagnosis? diagnosis)
+    {
+        if (diagnosis is null)
+        {
+            return "等待诊断结果";
+        }
+
+        var problems = new List<string>();
+        foreach (var step in diagnosis.Steps.Where(step => !step.IsOk && !step.IsSkip))
+        {
+            problems.Add(step.Name switch
+            {
+                "DNS 解析" => "解析不出 IP：换 DoH 服务器，或确认当前网络没有被劫持。",
+                "TCP 连接" => "443 不可达：换一条线路，或检查本机防火墙与上游封锁。",
+                "TLS 握手" => "TLS 不通：疑似中间设备干扰，试试图层的 SNI 直通后重测。",
+                "证书" => "证书校验被放宽：只对确认可信的域名放宽，其余保持严格。",
+                "hosts 映射" => "hosts 缺条目：点「写入 hosts」补齐，或让巡检自动修复。",
+                _ => $"{step.Name}：{step.Detail}",
+            });
+        }
+
+        if (problems.Count == 0)
+        {
+            return "五步全部通过，当前链路健康。";
+        }
+
+        return string.Join("\n", problems.Select((text, index) => $"{index + 1}. {text}"));
+    }
+
+    public async Task InstallCaAsync()
+    {
+        StatusText = "正在安装 CA...";
+        try
+        {
+            var message = await Task.Run(runtime.InstallCa);
+            StatusText = message;
+        }
+        catch (Exception ex)
+        {
+            // 装证书需要写当前用户证书库，权限被组策略/安全软件挡掉是常见情况。
+            // 这里必须兜住：异常会冒到 async void 事件处理器，直接终止进程。
+            StatusText = $"安装 CA 失败：{ex.Message}";
+            runtime.Log.Error($"安装 CA 失败：{ex}");
+        }
+    }
+
+    public async Task ApplyHostsAsync()
+    {
+        if (!sessionOwned)
+        {
+            StatusText = "当前未接管 hosts 状态（另一个界面实例在运行或状态文件不可写），已取消写入";
+            return;
+        }
+
+        // 先落盘脏标记再写 hosts：强杀后下次启动才知道要还原。
+        if (!hostsGuard.MarkHostsApplied(runtime.Log))
+        {
+            StatusText = "状态文件不可写，已取消写入 hosts，避免异常退出后无法还原";
+            return;
+        }
+
+        StatusText = "正在写入 hosts...";
+        try
+        {
+            await Task.Run(runtime.ApplyHosts);
+            StatusText = "hosts 已写入。注意：代理停止后会自动还原，避免断网。";
+            runtime.Log.Info("hosts 写入完成");
+        }
+        catch (Exception ex)
+        {
+            StatusText = ex.Message;
+            runtime.Log.Error(ex.Message);
+            if (!SafeIsHostsApplied())
+            {
+                hostsGuard.MarkHostsRestored(runtime.Log);
+            }
+        }
+        finally
+        {
+            RefreshRuntimeState();
+        }
+    }
+
+    public async Task RestoreHostsAsync()
+    {
+        StatusText = "正在还原 hosts...";
+        try
+        {
+            await Task.Run(runtime.RestoreHosts);
+            if (sessionOwned)
+            {
+                hostsGuard.MarkHostsRestored(runtime.Log);
+            }
+
+            StatusText = "hosts 已还原";
+        }
+        catch (Exception ex)
+        {
+            StatusText = ex.Message;
+            runtime.Log.Error(ex.Message);
+        }
+        finally
+        {
+            RefreshRuntimeState();
+        }
+    }
+
+    public void ToggleLog()
+    {
+        ShowLog = !ShowLog;
+    }
+
+    /// <summary>
+    /// 界面入口的统一兜底：把异常写日志并反映到状态栏，不让它冒到 async void 处理器上终止进程。
+    /// </summary>
+    public void ReportUiError(string action, Exception exception)
+    {
+        try
+        {
+            runtime.Log.Error($"{action}失败：{exception}");
+        }
+        catch (Exception)
+        {
+            // 日志本身失败时不能再抛，否则又回到未处理异常。
+        }
+
+        StatusText = $"{action}失败：{exception.Message}";
+    }
+
+    public void OpenCertFolder()
+    {
+        try
+        {
+            var directory = runtime.Paths.CertDir;
+            if (OperatingSystem.IsWindows())
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", directory) { UseShellExecute = true });
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                Process.Start(new ProcessStartInfo("open", directory) { UseShellExecute = false });
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo("xdg-open", directory) { UseShellExecute = false });
+            }
+        }
+        catch (Exception ex)
+        {
+            runtime.Log.Error($"打开证书目录失败：{ex.Message}");
+        }
+    }
+
+    private void SampleTraffic()
+    {
+        Tongtu.Core.Traffic.TrafficSnapshot snapshot;
+        try
+        {
+            snapshot = Tongtu.Core.Traffic.TrafficMeter.Shared.Snapshot();
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        var uploadDelta = snapshot.UploadBytes - lastUploadBytes;
+        var downloadDelta = snapshot.DownloadBytes - lastDownloadBytes;
+        var elapsedSeconds = lastSampleTimestamp == 0
+            ? 1d
+            : (snapshot.Timestamp - lastSampleTimestamp) / (double)Stopwatch.Frequency;
+
+        lastUploadBytes = snapshot.UploadBytes;
+        lastDownloadBytes = snapshot.DownloadBytes;
+        lastSampleTimestamp = snapshot.Timestamp;
+
+        if (uploadDelta < 0 || downloadDelta < 0 || elapsedSeconds <= 0)
+        {
+            return;
+        }
+
+        var uploadRate = uploadDelta / elapsedSeconds;
+        var downloadRate = downloadDelta / elapsedSeconds;
+
+        Array.Copy(uploadRates, 1, uploadRates, 0, TrafficHistoryLength - 1);
+        Array.Copy(downloadRates, 1, downloadRates, 0, TrafficHistoryLength - 1);
+        uploadRates[^1] = uploadRate;
+        downloadRates[^1] = downloadRate;
+
+        UploadRateText = FormatRate(uploadRate);
+        DownloadRateText = FormatRate(downloadRate);
+        UploadTotalText = FormatBytes(snapshot.UploadBytes);
+        DownloadTotalText = FormatBytes(snapshot.DownloadBytes);
+        ConnectionText = snapshot.ActiveConnections.ToString();
+        SessionText = snapshot.TotalConnections.ToString();
+        RequestText = snapshot.Requests.ToString();
+
+        if (downloadRate > peakDownloadRate)
+        {
+            peakDownloadRate = downloadRate;
+            PeakText = FormatRate(peakDownloadRate);
+        }
+
+        TrafficUpdated?.Invoke((double[])uploadRates.Clone(), (double[])downloadRates.Clone());
+    }
+
+    public void ResetTraffic()
+    {
+        Tongtu.Core.Traffic.TrafficMeter.Shared.Reset();
+        lastUploadBytes = 0;
+        lastDownloadBytes = 0;
+        lastSampleTimestamp = 0;
+        Array.Clear(uploadRates);
+        Array.Clear(downloadRates);
+        peakDownloadRate = 0;
+        PeakText = "-";
+        SampleTraffic();
+    }
+
+    private static string FormatRate(double bytesPerSecond)
+        => bytesPerSecond <= 0 ? "0 B/s" : $"{FormatBytes((long)bytesPerSecond)}/s";
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024)
+        {
+            return $"{bytes} B";
+        }
+
+        if (bytes < 1024 * 1024)
+        {
+            return $"{bytes / 1024d:F1} KB";
+        }
+
+        if (bytes < 1024L * 1024 * 1024)
+        {
+            return $"{bytes / 1024d / 1024:F1} MB";
+        }
+
+        return $"{bytes / 1024d / 1024 / 1024:F2} GB";
+    }
+
+    private void RefreshRuntimeState()
+    {
+        // 这个方法跑在 UI 线程的定时器上：它停了说明界面卡了，
+        // 会话哨兵据此判断"程序还在跑但界面死了"。
+        AppSession.UiTick();
+
+        IsRunning = runtime.Server.IsRunning;
+
+        ConnectText = runtime.ConnectServer.IsListening
+            ? $"CONNECT :{runtime.Options.ConnectProxyPort}"
+            : runtime.Options.EnableConnectProxy
+                ? $"CONNECT :{runtime.Options.ConnectProxyPort} 待启动"
+                : "CONNECT 关闭";
+
+        var hostsApplied = SafeIsHostsApplied();
+        IsHostsApplied = hostsApplied;
+        HasHostsWarning = hostsApplied && !IsRunning;
+        HostsWarningText = "hosts 仍指向本机，但代理没有运行，当前网络会断。";
+
+        // 状态栏文案统一在刷新时按真实现状生成，避免出现"灯是绿的但 hosts 没写"。
+        var mode = runtime.ListenMode == ProxyListenMode.PortDegraded
+            ? "端口降级：443 被占用"
+            : hostsApplied ? "hosts 已接管" : "hosts 未接管";
+        ModeText = runtime.ConnectServer.IsListening
+            ? $"{mode} + CONNECT {runtime.Options.ConnectProxyPort}"
+            : mode;
+
+        // 延迟口径：主数字用中位数，副行给样本数 + 最快 + 最慢。
+        // 原先只显示"有值样本的算术平均"，一个慢域名就能把典型体感拉高，失败域名被静默剔除后
+        // 分母也看不见，于是顶部和底部必然对不上。中位数抗尖峰，副行把分布和不达数摆出来。
+        var latencies = Domains
+            .Select(item => item.LatencyMs)
+            .Where(value => value.HasValue)
+            .Select(value => value!.Value)
+            .OrderBy(value => value)
+            .ToArray();
+        var median = latencies.Length == 0
+            ? 0d
+            : latencies.Length % 2 == 1
+                ? latencies[latencies.Length / 2]
+                : (latencies[latencies.Length / 2 - 1] + latencies[latencies.Length / 2]) / 2d;
+
+        AverageLatency = latencies.Length == 0
+            ? "-"
+            : $"{latencies.Average():F0} ms";
+        AverageLatencyValue = latencies.Length == 0
+            ? "-"
+            : $"{median:F0}";
+        LatencySpreadText = latencies.Length == 0
+            ? $"样本 0/{Domains.Count} · 等待首次测速"
+            : $"样本 {latencies.Length}/{Domains.Count} · 最快 {latencies[0]} · 最慢 {latencies[^1]}";
+
+        RefreshHealth(latencies);
+
+        var elapsed = DateTime.Now - startedAt;
+        // 启动头一分钟显示分钟会是「0 分钟」，观感像没在跑，所以一分钟内按秒显示。
+        UptimeText = elapsed.TotalHours >= 1
+            ? $"已运行 {(int)elapsed.TotalHours} 小时 {elapsed.Minutes} 分"
+            : elapsed.TotalMinutes >= 1
+                ? $"已运行 {(int)elapsed.TotalMinutes} 分钟"
+                : $"已运行 {Math.Max(1, (int)elapsed.TotalSeconds)} 秒";
+
+        RefreshCertState();
+
+        if (HasHostsWarning)
+        {
+            StatusText = "hosts 残留，代理未运行";
+        }
+    }
+
+    /// <summary>
+    /// 健康分 = 可达率 60% + 延迟 25% + 稳定性 15%。
+    /// 原实现只算可达率（ok/total），10 个域名全通时恒等于 100，成了一个不动的小数点，
+    /// 看不出「通得快」和「通得慢」的区别。现在延迟按中位数扣分（100ms 内满分、500ms 归零），
+    /// 稳定性按最慢-最快跨度扣分（300ms 跨度扣满）；失败域名不进延迟样本，但直接拉低可达率。
+    /// </summary>
+    private void RefreshHealth(int[] latencies)
+    {
+        var total = Domains.Count;
+        var ok = Domains.Count(domain => domain.IsOk);
+        var measured = latencies.Length;
+        var score = 0d;
+
+        if (total > 0 && measured > 0)
+        {
+            var reach = ok * 100d / total;
+            var median = measured % 2 == 1
+                ? latencies[measured / 2]
+                : (latencies[measured / 2 - 1] + latencies[measured / 2]) / 2d;
+            var latencyScore = Math.Clamp(100 - (median - 100) * 100d / 400, 0, 100);
+            var stabilityScore = Math.Clamp(100 - (latencies[^1] - latencies[0]) * 100d / 300, 0, 100);
+            score = reach * 0.6 + latencyScore * 0.25 + stabilityScore * 0.15;
+        }
+
+        HealthScoreText = measured == 0 ? "-" : $"{score:F0}";
+        HealthSweep = measured == 0 ? 0 : score * 3.6;
+        AvailableDomainsText = total == 0 ? "-" : $"{ok}/{total}";
+        DomainsSummary = measured == 0
+            ? "等待首次测速"
+            : ok == total
+                ? "全部可达"
+                : $"{total - ok} 个异常";
+
+        HealthSentence = measured == 0
+            ? "尚未测速，点「全量测速」开始"
+            : !IsRunning
+                ? $"代理已停止 · {ok}/{total} 域名可达"
+                : ok < total
+                    ? $"GitHub 部分可达，{total - ok} 个域名异常"
+                    : score < 85
+                        ? $"全部可达，但延迟偏高（最快 {latencies[0]} · 最慢 {latencies[^1]} ms）"
+                        : $"GitHub 已连通，{total} 个域名全部可达";
+    }
+
+    private void RefreshCertState()
+    {
+        if ((DateTime.Now - certCheckedAt).TotalSeconds < 20)
+        {
+            return;
+        }
+
+        certCheckedAt = DateTime.Now;
+        try
+        {
+            certCheckValue = runtime.Certs.IsCaInstalled();
+        }
+        catch (Exception)
+        {
+            certCheckValue = false;
+        }
+
+        CertOk = certCheckValue;
+        CertText = certCheckValue ? "有效" : "未安装";
+        CertHint = certCheckValue ? "已装入受信任存储" : "点下方「安装证书」";
+    }
+
+    private bool SafeIsHostsApplied()
+    {
+        try
+        {
+            // 只判标记块存在不够：环回分离模式要求 v4 指向 127.0.0.2 且不写 ::1，
+            // 旧块可能还全是 127.0.0.1，必须按当前地址重新校验后再决定是否补写。
+            return runtime.Hosts.IsApplied()
+                && runtime.Hosts.VerifyDomains(runtime.Options.HostsDomains ?? runtime.Options.ProbeDomains);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private void UpdateDomain(ProbeResult result)
+    {
+        var item = Domains.FirstOrDefault(domain => domain.Domain == result.Host);
+        if (item is null)
+        {
+            return;
+        }
+
+        item.Address = string.IsNullOrWhiteSpace(result.Address) ? "-" : result.Address;
+        item.LatencyMs = result.ConnectMs;
+        item.Latency = result.ConnectMs is { } milliseconds ? $"{milliseconds} ms" : "-";
+        item.State = result.TlsOk ? "正常" : "失败";
+        item.Reason = result.TlsOk ? string.Empty : result.Error ?? string.Empty;
+
+        if (!result.TlsOk && !string.IsNullOrWhiteSpace(result.Error))
+        {
+            runtime.Log.Warn($"{result.Host}: {result.Error}");
+        }
+
+        RefreshRuntimeState();
+    }
+
+    private void OnInspectionCompleted(InspectionReport report)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            foreach (var result in report.Results)
+            {
+                UpdateDomain(result);
+            }
+
+            var suffix = report.HostsRepaired ? "，hosts 已自动修复" : string.Empty;
+            var elapsed = report.ElapsedMs >= 1000
+                ? $"{report.ElapsedMs / 1000.0:F1}s"
+                : $"{report.ElapsedMs}ms";
+            StatusText = $"巡检完成 {report.Time:HH:mm:ss}：{report.Success}/{report.Total} 通过 · 耗时 {elapsed}{suffix}";
+            InspectionTimeText = $"{report.Time:HH:mm:ss} · {report.Success}/{report.Total}";
+            RefreshRuntimeState();
+        });
+    }
+
+    private void OnLogWritten(LogEntry entry)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            AppendLogLine(entry);
+            LogText = logBuilder.ToString();
+        });
+    }
+
+    // ===== 日志与反馈 =====
+
+    private void SaveLogOptions()
+    {
+        // 先把开关推给 LogFile（立即生效），再落盘（下次启动仍生效）。
+        LogFile.ApplyOptions(runtime.Options);
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            StatusText = "日志设置本次运行已生效，但写配置文件失败（可能没有权限）";
+        }
+    }
+
+    public void SetKeepDays(int days) => LogKeepDays = days;
+
+    /// <summary>日志页副标题：保留天数跟着设置走，别写死 7 天。</summary>
+    public string LogFileHintText =>
+        $"关键事件按天写入数据目录 logs 下，保留 {logKeepDays} 天；本页默认只显示关键事件，排查时再打开右侧开关";
+
+    private bool showLogDetails;
+
+    /// <summary>
+    /// 日志页是否显示明细（解析候选 IP、逐连接记录那一类 DEBUG 行）。
+    /// 默认关：这些内容一天上千行，会把启动、证书、巡检这些真正要看的行淹掉；
+    /// 落盘文件本来也不写明细，页面默认与文件保持一致。
+    /// </summary>
+    public bool ShowLogDetails
+    {
+        get => showLogDetails;
+        set
+        {
+            if (!SetField(ref showLogDetails, value))
+            {
+                return;
+            }
+
+            RebuildLogText();
+        }
+    }
+
+    private void RebuildLogText()
+    {
+        logBuilder.Clear();
+        foreach (var entry in runtime.Log.Snapshot)
+        {
+            AppendLogLine(entry);
+        }
+
+        LogText = logBuilder.ToString();
+    }
+
+    private void AppendLogLine(LogEntry entry)
+    {
+        if (!showLogDetails && entry.Level == "DEBUG")
+        {
+            return;
+        }
+
+        logBuilder.AppendLine($"[{entry.Time:HH:mm:ss}] {entry.Level,-5} {entry.Message}");
+        if (logBuilder.Length > 60_000)
+        {
+            logBuilder.Remove(0, logBuilder.Length - 60_000);
+        }
+    }
+
+    public void DismissStartupNotice() => HasStartupNotice = false;
+
+    public void OpenFeedback()
+    {
+        FeedbackText = BuildFeedbackSummary();
+        CanMailFeedback = BuildMailtoUrl() is not null;
+        CanOpenIssue = BuildIssueUrl() is not null;
+        FeedbackTip = "下面这段就是全部内容。可以自己删掉不想发的部分；先存诊断包，再选一种方式发出去。";
+        IsFeedbackOpen = true;
+    }
+
+    public void CloseFeedback() => IsFeedbackOpen = false;
+
+    /// <summary>
+    /// 生成给开发者看的摘要，控制在 6000 字符内：浏览器地址栏和邮件正文都塞得下。
+    /// 排序按「最有用在前」：环境 → 链路 → 失败项 → 故障记录。
+    /// 不含任何账号、订阅、浏览记录，只描述本机加速状态。
+    /// </summary>
+    public string BuildFeedbackSummary()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"【通途反馈】v{UpdateService.CurrentVersion} · {DateTime.Now:yyyy-MM-dd HH:mm}");
+        sb.AppendLine($"系统：{Environment.OSVersion.VersionString} / {RuntimeInformation.OSArchitecture}");
+        sb.AppendLine($"权限：{(IsElevated() ? "管理员" : "普通用户")}");
+        sb.AppendLine($"运行：{UptimeText} · {ModeText}");
+        sb.AppendLine($"端口：HTTP {HttpPortText} / HTTPS {HttpsPortText} / CONNECT {runtime.Options.ConnectProxyPort}");
+        sb.AppendLine($"证书：{CertText}");
+        sb.AppendLine($"健康分：{HealthScoreText} · 中位 {AverageLatencyValue} ms · {LatencySpreadText}");
+        if (!LogFile.IsAvailable)
+        {
+            sb.AppendLine($"⚠ 日志目录不可写，本机故障记录未落盘：{LogFile.InitError}");
+        }
+
+        if (HasStartupNotice)
+        {
+            sb.AppendLine($"上次异常：{StartupNoticeText}");
+        }
+
+        var failed = Domains.Where(item => item.IsFailed).Take(8).ToArray();
+        if (failed.Length > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"不通的域名（{failed.Length} 个）：");
+            foreach (var item in failed)
+            {
+                var reason = string.IsNullOrWhiteSpace(item.Reason) ? item.State : item.Reason;
+                sb.AppendLine($"  - {item.Domain}：{reason}");
+            }
+        }
+
+        var ok = Domains.Where(item => item.IsOk).Take(5).ToArray();
+        if (ok.Length > 0)
+        {
+            sb.AppendLine($"通的域名（示例）：{string.Join("、", ok.Select(item => $"{item.Domain} {item.Latency}"))}");
+        }
+
+        // 故障与连接失败才是排查的关键；运行日志只带尾巴，避免用户嫌长不敢发。
+        var faults = runtime.Log.Snapshot.Where(entry => entry.Category == LogCategory.Fault).TakeLast(8).ToArray();
+        if (includeFaultLog && faults.Length > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("故障记录：");
+            foreach (var entry in faults)
+            {
+                sb.AppendLine($"  [{entry.Time:HH:mm:ss}] {entry.Message}");
+            }
+        }
+
+        var connects = runtime.Log.Snapshot.Where(entry => entry.Category == LogCategory.Connect).TakeLast(10).ToArray();
+        if (includeConnectLog && connects.Length > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("连接失败：");
+            foreach (var entry in connects)
+            {
+                sb.AppendLine($"  [{entry.Time:HH:mm:ss}] {entry.Message}");
+            }
+        }
+
+        // 摘要里也不要 DEBUG 明细：6000 字符的预算，几条候选 IP 就吃掉一半，
+        // 反而把启动、证书、巡检这些真正要看的挤掉了。
+        var tail = runtime.Log.Snapshot.Where(entry => entry.Level != "DEBUG").TakeLast(15).ToArray();
+        if (includeRuntimeLog && tail.Length > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("最近运行日志：");
+            foreach (var entry in tail)
+            {
+                sb.AppendLine($"  [{entry.Time:HH:mm:ss}] {entry.Level} {entry.Message}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"日志目录：{LogFile.Directory ?? "不可用"}");
+
+        const int maxLength = 6000;
+        var text = sb.ToString();
+        return text.Length <= maxLength
+            ? text
+            : text[..maxLength] + "\n…（已截断，完整日志请用「保存诊断包」）";
+    }
+
+    /// <summary>
+    /// 打包诊断文件到桌面：一份摘要 + 当天的三类日志。
+    /// 用户把 zip 拖进聊天窗口就行，不需要懂任何格式。
+    /// </summary>
+    public string SaveFeedbackPackage()
+    {
+        try
+        {
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrWhiteSpace(desktop))
+            {
+                desktop = new DataPaths().Root;
+            }
+
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var target = Path.Combine(desktop, $"通途反馈-{stamp}.zip");
+            var staging = Path.Combine(Path.GetTempPath(), $"tongtu-feedback-{stamp}");
+            Directory.CreateDirectory(staging);
+
+            var summaryPath = Path.Combine(staging, "反馈摘要.txt");
+            // 不能直接用 FeedbackText：它只有在打开反馈面板时才会被赋值，
+            // 用户直接点「保存诊断包」时它是空串，打出来的摘要就只剩 BOM（3 字节）。
+            var summary = LogSanitizer.Redact(BuildFeedbackSummary());
+            FeedbackText = summary;
+            File.WriteAllText(summaryPath, summary, Encoding.UTF8);
+
+            foreach (var (category, path) in LogFile.GetTodayFiles())
+            {
+                var included = category switch
+                {
+                    "运行" => includeRuntimeLog,
+                    "连接失败" => includeConnectLog,
+                    "故障" => includeFaultLog,
+                    _ => true,
+                };
+                if (!included)
+                {
+                    continue;
+                }
+
+                // 打包副本先脱敏：去掉本机用户名、主机名、代理凭据，原始日志仍留在本地。
+                var sanitized = LogSanitizer.Redact(File.ReadAllText(path, Encoding.UTF8));
+                var name = $"{category}-{Path.GetFileName(path)}";
+                File.WriteAllText(Path.Combine(staging, name), sanitized, Encoding.UTF8);
+            }
+
+            if (File.Exists(target))
+            {
+                File.Delete(target);
+            }
+
+            ZipFile.CreateFromDirectory(staging, target);
+            try
+            {
+                Directory.Delete(staging, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            return target;
+        }
+        catch (Exception ex)
+        {
+            runtime.Log.Fault("生成诊断包失败", ex);
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// 构造工单链接。配置里没填仓库地址时返回 null，界面据此只保留复制与存文件。
+    /// </summary>
+    public string? BuildIssueUrl() =>
+        FeedbackLinks.IssueUrl(
+            runtime.Options.FeedbackUrl,
+            $"[反馈] {ShortIssueTitle()}",
+            FeedbackText);
+
+    /// <summary>邮件草稿地址。正文只放摘要，附件由用户自己拖进邮件。</summary>
+    public string? BuildMailtoUrl()
+    {
+        var subject = $"[通途反馈] v{UpdateService.CurrentVersion}";
+        return FeedbackLinks.MailtoUrl(FeedbackEmailAddress, subject, FeedbackText);
+    }
+
+    private string ShortIssueTitle()
+    {
+        if (HasStartupNotice)
+        {
+            return "启动异常退出";
+        }
+
+        var failed = Domains.Count(item => item.IsFailed);
+        return failed > 0
+            ? $"{failed} 个域名不通"
+            : $"v{UpdateService.CurrentVersion} 使用问题";
+    }
+
+    private static bool IsElevated()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var principal = new System.Security.Principal.WindowsPrincipal(identity);
+            return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        stateTimer.Stop();
+        trafficTimer.Stop();
+        runtime.Log.Written -= OnLogWritten;
+        runtime.Inspection.Completed -= OnInspectionCompleted;
+        if (sessionOwned)
+        {
+            // 只还原本会话自己写过的 hosts；别的实例写入的标记块不能在这里删掉。
+            var restored = !hostsGuard.HostsApplied || runtime.TryRestoreHostsOnExit();
+            if (restored)
+            {
+                hostsGuard.MarkHostsRestored(runtime.Log);
+                hostsGuard.CompleteSession(runtime.Log);
+            }
+            else
+            {
+                // 还原失败就保留 running:true，下次启动继续自愈
+                runtime.Log.Warn("退出时 hosts 仍未还原，已保留脏标记供下次启动自愈");
+            }
+        }
+
+        await runtime.DisposeAsync();
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return false;
+        }
+
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        return true;
+    }
+
+    private void Raise(string propertyName)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+}
+
+public sealed class DomainStatus : INotifyPropertyChanged
+{
+    private string address = "-";
+    private string latency = "-";
+    private string state = "未测速";
+    private string reason = string.Empty;
+    private int? latencyMs;
+
+    public string Domain { get; }
+
+    public string Address
+    {
+        get => address;
+        set => SetField(ref address, value);
+    }
+
+    public string Latency
+    {
+        get => latency;
+        set => SetField(ref latency, value);
+    }
+
+    public string State
+    {
+        get => state;
+        set
+        {
+            if (!SetField(ref state, value))
+            {
+                return;
+            }
+
+            Raise(nameof(IsOk));
+            Raise(nameof(IsFailed));
+            Raise(nameof(IsPending));
+        }
+    }
+
+    public string Reason
+    {
+        get => reason;
+        set => SetField(ref reason, value);
+    }
+
+    public int? LatencyMs
+    {
+        get => latencyMs;
+        set => SetField(ref latencyMs, value);
+    }
+
+    public bool IsOk => state == "正常";
+
+    public bool IsFailed => state == "失败";
+
+    public bool IsPending => state is "未测速" or "检测中";
+
+    public DomainStatus(string domain)
+    {
+        Domain = domain;
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return false;
+        }
+
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        return true;
+    }
+
+    private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}

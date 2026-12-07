@@ -1,0 +1,155 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Win32;
+
+namespace Tongtu.Resident;
+
+/// <summary>
+/// 系统代理接管：开启前快照当前用户 WinINET 设置，退出时原样写回。
+/// 只改 HKCU，不需要管理员。
+/// </summary>
+public sealed class SystemProxyManager
+{
+    private const string RegKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    private const int InternetOptionRefresh = 37;
+    private const int InternetOptionSettingsChanged = 39;
+
+    private readonly string backupPath;
+    private readonly string server;
+
+    public SystemProxyManager(string dataDir, int port)
+    {
+        backupPath = Path.Combine(dataDir, "system-proxy-backup.json");
+        server = $"127.0.0.1:{port}";
+    }
+
+    public string BackupPath => backupPath;
+
+    public bool HasBackup => File.Exists(backupPath);
+
+    public bool IsEnabled
+    {
+        get
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RegKey);
+            return key?.GetValue("ProxyEnable") is int enabled
+                && enabled == 1
+                && string.Equals(key.GetValue("ProxyServer") as string, server, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>上次异常退出留下的备份，先恢复再继续。</summary>
+    public void EnsureCleanState()
+    {
+        if (File.Exists(backupPath))
+        {
+            Disable();
+        }
+    }
+
+    public void Enable()
+    {
+        if (File.Exists(backupPath))
+        {
+            return;
+        }
+
+        using var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: true)
+            ?? throw new InvalidOperationException("无法打开 Internet Settings 注册表键");
+
+        var backup = new Backup(
+            Convert.ToInt32(key.GetValue("ProxyEnable") ?? 0),
+            key.GetValue("ProxyServer") as string,
+            key.GetValue("ProxyOverride") as string);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
+        File.WriteAllText(backupPath, JsonSerializer.Serialize(backup));
+
+        var list = (backup.ProxyOverride ?? string.Empty)
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
+
+        if (!list.Contains("<local>", StringComparer.OrdinalIgnoreCase))
+        {
+            list.Add("<local>");
+        }
+
+        key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+        key.SetValue("ProxyServer", server, RegistryValueKind.String);
+        key.SetValue("ProxyOverride", string.Join(';', list), RegistryValueKind.String);
+        Notify();
+    }
+
+    public void Disable()
+    {
+        if (!File.Exists(backupPath))
+        {
+            return;
+        }
+
+        var backup = JsonSerializer.Deserialize<Backup>(File.ReadAllText(backupPath));
+        using var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: true);
+        if (key is not null && backup is not null)
+        {
+            key.SetValue("ProxyEnable", backup.ProxyEnable, RegistryValueKind.DWord);
+            if (backup.ProxyServer is null)
+            {
+                key.DeleteValue("ProxyServer", throwOnMissingValue: false);
+            }
+            else
+            {
+                key.SetValue("ProxyServer", backup.ProxyServer, RegistryValueKind.String);
+            }
+
+            if (backup.ProxyOverride is null)
+            {
+                key.DeleteValue("ProxyOverride", throwOnMissingValue: false);
+            }
+            else
+            {
+                key.SetValue("ProxyOverride", backup.ProxyOverride, RegistryValueKind.String);
+            }
+        }
+
+        File.Delete(backupPath);
+        Notify();
+    }
+
+    /// <summary>
+    /// 丢弃过期的代理快照，不影响当前注册表值。
+    /// </summary>
+    public void DiscardBackup()
+    {
+        try
+        {
+            if (File.Exists(backupPath))
+            {
+                File.Delete(backupPath);
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 备份丢失但代理仍指向本程序时的兜底：只关掉开关，避免整机断网。
+    /// </summary>
+    public void DisableWithoutBackup()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: true);
+        key?.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+        Notify();
+    }
+
+    private static void Notify()
+    {
+        InternetSetOption(IntPtr.Zero, InternetOptionSettingsChanged, IntPtr.Zero, 0);
+        InternetSetOption(IntPtr.Zero, InternetOptionRefresh, IntPtr.Zero, 0);
+    }
+
+    [DllImport("wininet.dll", SetLastError = true)]
+    private static extern bool InternetSetOption(IntPtr hInternet, int option, IntPtr buffer, int length);
+
+    private sealed record Backup(int ProxyEnable, string? ProxyServer, string? ProxyOverride);
+}

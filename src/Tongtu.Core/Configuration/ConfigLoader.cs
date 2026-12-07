@@ -1,0 +1,282 @@
+using System.Text.Json;
+
+namespace Tongtu.Core.Configuration;
+
+/// <summary>
+/// 配置加载：优先显式路径，其次程序目录 appsettings.json，最后使用内置默认值并落盘到数据目录。
+/// </summary>
+public static class ConfigLoader
+{
+    private static readonly JsonSerializerOptions jsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        WriteIndented = true,
+    };
+
+    public static TongtuOptions Load(string? path = null)
+    {
+        // 显式 --config：只认这一份。解析失败时退回内置默认值但绝不覆盖用户文件，
+        // 否则一次手写错误就把配置整份冲掉。
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            var explicitOptions = TryLoad(path);
+            var fallback = explicitOptions ?? CreateDefault();
+            Normalize(fallback);
+            fallback.LoadedFrom = explicitOptions is null ? null : path;
+            return fallback;
+        }
+
+        var paths = new DataPaths();
+        string? loadedFrom;
+
+        // 数据目录是唯一的用户可编辑位置，必须优先。
+        // 曾经把程序目录 appsettings.json 排在前面，导致用户改 %LOCALAPPDATA% 下这份重启后毫无反应，
+        // 而且不报任何错——排查时会误判成「配置没被读取」。
+        var options = TryLoad(paths.ConfigPath);
+        loadedFrom = options is null ? null : paths.ConfigPath;
+
+        if (options is null && File.Exists(paths.ConfigPath))
+        {
+            // 文件存在却解析失败：先留一份现场再落默认值。
+            // 直接覆盖会让用户手工改的内容无痕消失，事后完全找不回来。
+            BackupBrokenConfig(paths.ConfigPath);
+        }
+
+        if (options is null)
+        {
+            // 首次运行：把程序目录的出厂配置播种到数据目录，
+            // 让「能改的那一份」从第一天就存在，避免两份并存各改各的。
+            var appsettings = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+            var seeded = TryLoad(appsettings);
+            if (seeded is not null)
+            {
+                options = seeded;
+                loadedFrom = paths.ConfigPath;
+                TryWrite(paths.ConfigPath, seeded);
+            }
+        }
+
+        if (options is null)
+        {
+            options = CreateDefault();
+            loadedFrom = paths.ConfigPath;
+            TryWrite(paths.ConfigPath, options);
+        }
+
+        Normalize(options);
+        options.LoadedFrom = loadedFrom;
+        return options;
+    }
+
+    /// <summary>
+    /// 把界面上的开关写回配置文件。写不进去时返回 false，界面据此提示，但不影响运行。
+    /// </summary>
+    public static bool Save(TongtuOptions options, string? path = null)
+    {
+        var target = string.IsNullOrWhiteSpace(path) ? new DataPaths().ConfigPath : path;
+        try
+        {
+            Normalize(options);
+            var dir = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            File.WriteAllText(
+                target,
+                JsonSerializer.Serialize(new ConfigRoot { Tongtu = options }, jsonOptions));
+            options.LoadedFrom = target;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 尽力落盘：写不进去时仍然用内存里的值运行，不能因此起不来。
+    /// </summary>
+    private static void TryWrite(string path, TongtuOptions options)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            File.WriteAllText(
+                path,
+                JsonSerializer.Serialize(new ConfigRoot { Tongtu = options }, jsonOptions));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 同上：配置写不进去不影响本次启动
+        }
+    }
+
+    private static void BackupBrokenConfig(string path)
+    {
+        try
+        {
+            var backup = $"{path}.broken-{DateTime.Now:yyyyMMddHHmmss}";
+            File.Copy(path, backup, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 备份失败不能阻断启动，后面仍会用默认值把程序跑起来
+        }
+    }
+
+    private static TongtuOptions? TryLoad(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(path);
+            return JsonSerializer.Deserialize<ConfigRoot>(json, jsonOptions)?.Tongtu;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            // 配置文件可能被手工改坏。界面版直接在构造函数里加载配置，
+            // 这里一旦抛异常就是进程启动即崩溃；退回内置默认值让程序能起来。
+            return null;
+        }
+    }
+
+    private static void Normalize(TongtuOptions options)
+    {
+        // JSON 里显式写 null 时反序列化结果是 null，直接取 Count/Length 会空引用。
+        if (options.RouteRules is null || options.RouteRules.Count == 0)
+        {
+            options.RouteRules = CreateDefault().RouteRules;
+        }
+
+        if (options.ProbeDomains is null || options.ProbeDomains.Length == 0)
+        {
+            options.ProbeDomains = CreateDefault().ProbeDomains;
+        }
+
+        if (options.HostsDomains is null || options.HostsDomains.Length == 0)
+        {
+            options.HostsDomains = CreateDefault().HostsDomains;
+        }
+
+        if (options.DohServers is null || options.DohServers.Length == 0)
+        {
+            options.DohServers = CreateDefault().DohServers;
+        }
+
+        if (options.FallbackDns is null || options.FallbackDns.Length == 0)
+        {
+            options.FallbackDns = CreateDefault().FallbackDns;
+        }
+
+        if (options.ConnectTimeoutMs <= 0)
+        {
+            options.ConnectTimeoutMs = 10_000;
+        }
+
+        if (options.ConnectProxyPort <= 0)
+        {
+            options.ConnectProxyPort = 38457;
+        }
+
+        if (options.InspectionIntervalSeconds < 30)
+        {
+            options.InspectionIntervalSeconds = 30;
+        }
+
+        if (string.IsNullOrWhiteSpace(options.SshTargetHost))
+        {
+            options.SshTargetHost = "github.com";
+        }
+
+        if (string.IsNullOrWhiteSpace(options.GitTargetHost))
+        {
+            options.GitTargetHost = "github.com";
+        }
+    }
+
+    public static TongtuOptions CreateDefault() => new()
+    {
+        // 接管集：比探测集广，覆盖 README 图片与 Releases 的 S3 下载链路。
+        // S3 的 bucket 名是固定的（不是每次随机），因此可以写死具体域名；hosts 本身不支持通配。
+        //
+        // 实测剔除（2026-12-06，接管后反而不可用，切勿加回）：
+        //   assets-cdn.github.com              外部 DNS 无 A 记录，GitHub 已迁移到 githubassets.com
+        //   github.global.ssl.fastly.net        已废弃，直连本身 15s 超时
+        //   pipelines.actions.githubusercontent.com  走代理 TLS 立即失败（9ms），直连 404 正常
+        //   github.dev                          直连 302 正常跳转，走代理上游 502
+        HostsDomains =
+        [
+            // 核心
+            "github.com",
+            "api.github.com",
+            "gist.github.com",
+            "codeload.github.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "avatars.githubusercontent.com",
+            "user-images.githubusercontent.com",
+            "github.githubassets.com",
+            "githubstatus.com",
+            // 图片与资源
+            "media.githubusercontent.com",
+            "camo.githubusercontent.com",
+            "private-user-images.githubusercontent.com",
+            // 站点
+            "github.io",
+            "github.blog",
+            "github.community",
+            "education.github.com",
+            "central.github.com",
+            "collector.github.com",
+            "alive.github.com",
+            // Releases 下载（S3，bucket 名固定）
+            "github-cloud.s3.amazonaws.com",
+            "github-com.s3.amazonaws.com",
+            "github-production-release-asset-2e65be.s3.amazonaws.com",
+            "github-production-user-asset-6210df.s3.amazonaws.com",
+            "github-production-repository-file-5c1aeb.s3.amazonaws.com",
+            // Releases 下载的真实域名（2026 现状）：github.com 的下载链接 302 到这里，
+            // 直连实测 23 秒超时，是「点了下载没反应」的直接原因。旧 S3 域名保留做兼容。
+            "release-assets.githubusercontent.com",
+        ],
+
+        RouteRules = new Dictionary<string, RouteRule>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["github.com"] = new() { SendSni = false },
+            ["api.github.com"] = new() { SendSni = false },
+            ["githubstatus.com"] = new() { SendSni = true },
+            ["gist.github.com"] = new() { RelaxNameCheck = true },
+            ["vscode-auth.github.com"] = new() { SendSni = true },
+            ["*.github.com"] = new() { RelaxNameCheck = true },
+            ["*.github.io"] = new() { RelaxNameCheck = true },
+            ["*.githubapp.com"] = new() { RelaxNameCheck = true },
+            ["*.githubassets.com"] = new() { RelaxNameCheck = true },
+            ["*.githubusercontent.com"] = new() { RelaxNameCheck = true },
+            // 以下为根域，无法被上面的 *.xxx 通配覆盖（通配要求至少有一个点）
+            ["github.io"] = new() { RelaxNameCheck = true },
+            ["github.blog"] = new() { RelaxNameCheck = true },
+            ["github.community"] = new() { RelaxNameCheck = true },
+            // Releases 下载走亚马逊 S3：上游证书主体是 s3.amazonaws.com，
+            // 与请求的具体 bucket 域名不一致，必须忽略名称不匹配。
+            ["*.s3.amazonaws.com"] = new() { RelaxNameCheck = true },
+        },
+    };
+
+    private sealed class ConfigRoot
+    {
+        public TongtuOptions? Tongtu { get; set; }
+    }
+}

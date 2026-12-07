@@ -1,0 +1,373 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using Tongtu.Core;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Update;
+using Tongtu.Core.Bundle;
+
+Console.OutputEncoding = Encoding.UTF8;
+
+if (args.Contains("--runtime-id"))
+{
+    Console.WriteLine(PlatformDetector.CurrentRuntimeId);
+    return 0;
+}
+
+var options = ConfigLoader.Load(GetValue(args, "--config"));
+
+// 只检查更新、不启动代理：给发布方和排障用，也方便自动化验证更新源是否可用。
+// 退出码：0 有新版本，1 已是最新，2 检查失败。
+// 注意：只要带了 --check-update 就进分支；缺省值/空值交给 CheckAsync 判为「未配置更新源」，
+// 不能因为取值为空就落到末尾的帮助输出，否则检查失败会被误报成退出码 1。
+if (args.Contains("--check-update"))
+{
+    var feedUrl = GetValue(args, "--check-update") ?? string.Empty;
+    var workDir = Path.Combine(Path.GetTempPath(), "tongtu-update-check");
+    using var updateService = new UpdateService(workDir);
+    var check = await updateService.CheckAsync(feedUrl);
+    if (check.Error is not null)
+    {
+        Console.WriteLine($"检查失败：{check.Error}");
+        return 2;
+    }
+
+    Console.WriteLine($"当前 {check.CurrentVersion} · 最新 {check.LatestVersion} · {(check.HasUpdate ? "有新版本" : "已是最新")}");
+    foreach (var package in check.Manifest?.Packages ?? [])
+    {
+        Console.WriteLine($"  包 {package.Name}  {Math.Round(package.Size / 1024d / 1024d, 1)} MB");
+    }
+
+    return check.HasUpdate ? 0 : 1;
+}
+if (TryGetInt(args, "--http-port") is { } httpPort)
+{
+    options.HttpPort = httpPort;
+}
+
+if (TryGetInt(args, "--https-port") is { } httpsPort)
+{
+    options.HttpsPort = httpsPort;
+}
+
+if (TryGetInt(args, "--ssh-port") is { } sshPort)
+{
+    options.SshPort = sshPort;
+}
+
+if (TryGetInt(args, "--https-backend-port") is { } httpsBackendPort)
+{
+    options.HttpsBackendPort = httpsBackendPort;
+}
+
+if (TryGetInt(args, "--sniff-timeout") is { } sniffTimeout)
+{
+    options.ProtocolSniffTimeoutMs = sniffTimeout;
+}
+
+if (TryGetInt(args, "--ssh443-port") is { } ssh443Port)
+{
+    options.SshOver443Port = ssh443Port;
+    options.EnableSshOver443 = true;
+}
+
+if (args.Contains("--enable-ssh443"))
+{
+    options.EnableSshOver443 = true;
+    if (TryGetInt(args, "--ssh443-port") is null)
+    {
+        options.SshOver443Port = options.HttpsPort;
+    }
+}
+
+if (TryGetInt(args, "--git-port") is { } gitPort)
+{
+    options.GitPort = gitPort;
+    options.EnableGitProxy = true;
+}
+
+if (TryGetInt(args, "--inspect-interval") is { } inspectInterval)
+{
+    options.InspectionIntervalSeconds = inspectInterval;
+}
+
+if (TryGetInt(args, "--connect-port") is { } connectPort)
+{
+    options.ConnectProxyPort = connectPort;
+    options.EnableConnectProxy = true;
+}
+
+if (args.Contains("--enable-connect"))
+{
+    options.EnableConnectProxy = true;
+}
+
+if (args.Contains("--disable-ssh"))
+{
+    options.EnableSshProxy = false;
+}
+
+if (args.Contains("--enable-git"))
+{
+    options.EnableGitProxy = true;
+}
+
+if (args.Contains("--help") || args.Contains("-h") || args.Length == 0)
+{
+    PrintHelp();
+    return 0;
+}
+
+await using var runtime = new AppRuntime(options);
+// CLI 的只读命令（--selftest/--inspect/--install-ca）不能因为退出就“顺手还原” hosts：
+// 那里可能正有界面版/常驻版在用，还原会把它们正在生效的映射抽走。
+// 需要还原时用户会显式执行 --restore-hosts。
+runtime.RestoreHostsOnExit = false;
+// 控制台输出照常；同时按类别落盘到数据目录日志，CLI 报错退出后仍可纳入反馈包。
+var fileLogger = new SharedFileLogger(runtime.Paths.Root);
+runtime.Log.Written += entry =>
+{
+    Console.WriteLine($"[{entry.Time:HH:mm:ss}] {entry.Level,-5} {entry.Message}");
+    fileLogger.Write(entry);
+};
+
+if (args.Contains("--selftest"))
+{
+    return await RunSelfTestAsync(runtime);
+}
+
+if (args.Contains("--inspect"))
+{
+    return await RunInspectionAsync(runtime);
+}
+
+if (args.Contains("--serve"))
+{
+    return await RunServerAsync(runtime);
+}
+
+if (args.Contains("--apply-hosts"))
+{
+    try
+    {
+        runtime.ApplyHosts();
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+}
+
+if (args.Contains("--restore-hosts"))
+{
+    try
+    {
+        runtime.RestoreHosts();
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+}
+
+if (args.Contains("--install-ca"))
+{
+    try
+    {
+        Console.WriteLine(runtime.InstallCa());
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"安装 CA 失败：{ex.Message}");
+        return 1;
+    }
+}
+
+PrintHelp();
+return 1;
+
+static async Task<int> RunSelfTestAsync(AppRuntime runtime)
+{
+    Console.WriteLine($"数据目录：{runtime.Paths.Root}");
+    Console.WriteLine($"CA 证书：{runtime.Certs.CaCertPath}");
+    Console.WriteLine($"开始探测 {runtime.Options.ProbeDomains.Length} 个域名（TCP + TLS + SNI）...\n");
+
+    var success = 0;
+    foreach (var host in runtime.Options.ProbeDomains)
+    {
+        IReadOnlyList<Tongtu.Core.Diagnostics.ProbeResult> results;
+        try
+        {
+            results = await runtime.Probe.ProbeAsync(host, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"✗ {host,-40} {ex.Message}");
+            continue;
+        }
+
+        var best = results.FirstOrDefault(item => item.TlsOk);
+        if (best is not null)
+        {
+            success++;
+            Console.WriteLine($"✓ {host,-40} {best.Address,-16} {best.ConnectMs,5}ms  {best.Subject}");
+        }
+        else
+        {
+            var error = results.FirstOrDefault()?.Error ?? "无可用 IP";
+            Console.WriteLine($"✗ {host,-40} {error}");
+        }
+    }
+
+    Console.WriteLine($"\n完成：{success}/{runtime.Options.ProbeDomains.Length} 个域名通过 TLS 复验");
+    return success > 0 ? 0 : 1;
+}
+
+static async Task<int> RunInspectionAsync(AppRuntime runtime)
+{
+    Console.WriteLine($"开始巡检 {runtime.Options.ProbeDomains.Length} 个域名...\n");
+    var report = await runtime.Inspection.RunOnceAsync();
+    foreach (var result in report.Results)
+    {
+        if (result.TlsOk)
+        {
+            Console.WriteLine($"✓ {result.Host,-40} {result.Address,-16} {result.ConnectMs,5}ms  {result.Subject}");
+        }
+        else
+        {
+            Console.WriteLine($"✗ {result.Host,-40} {result.Error}");
+        }
+    }
+
+    Console.WriteLine($"\n巡检完成：{report.Success}/{report.Total} 通过" +
+        (report.HostsRepaired ? "，hosts 已自动修复" : string.Empty));
+    return report.Success > 0 ? 0 : 1;
+}
+
+static async Task<int> RunServerAsync(AppRuntime runtime)
+{
+    try
+    {
+        await runtime.StartProxyAsync();
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"启动失败：{ex.Message}");
+        return 1;
+    }
+
+    Console.WriteLine(runtime.Server.EnableHttp
+        ? $"HTTP  代理监听：http://localhost:{runtime.Options.HttpPort}"
+        : "HTTP  代理未启动（降级模式：hosts 未接管，不占用 80 端口）");
+    Console.WriteLine(runtime.Options.EnableSshOver443
+        ? $"HTTPS 后端监听：https://localhost:{runtime.Options.HttpsBackendPort}"
+        : $"HTTPS 代理监听：https://{runtime.Options.ListenAddress}:{runtime.Options.HttpsPort}");
+
+    if (runtime.Options.EnableSshOver443)
+    {
+        Console.WriteLine(runtime.FrontServer.IsListening
+            ? $"443 分流监听：{runtime.Options.ListenAddress}:{runtime.Options.SshOver443Port}（TLS -> 127.0.0.1:{runtime.Options.HttpsBackendPort}，" +
+              $"SSH -> {runtime.Options.SshOver443Host}:{runtime.Options.SshOver443UpstreamPort}）"
+            : $"443 分流未启动（端口 {runtime.Options.SshOver443Port} 可能被占用）");
+    }
+
+    if (runtime.Options.EnableSshProxy)
+    {
+        Console.WriteLine(runtime.TcpServer.IsSshListening
+            ? $"SSH   代理监听：localhost:{runtime.Options.SshPort} -> {runtime.Options.SshTargetHost}:{runtime.Options.SshTargetPort}"
+            : $"SSH   代理未启动（端口 {runtime.Options.SshPort} 可能被占用）");
+    }
+
+    if (runtime.Options.EnableGitProxy)
+    {
+        Console.WriteLine(runtime.TcpServer.IsGitListening
+            ? $"Git   代理监听：localhost:{runtime.Options.GitPort} -> {runtime.Options.GitTargetHost}:{runtime.Options.GitTargetPort}"
+            : $"Git   代理未启动（端口 {runtime.Options.GitPort} 可能被占用）");
+    }
+
+    if (runtime.Options.EnableInspection)
+    {
+        Console.WriteLine($"自动巡检：每 {runtime.Options.InspectionIntervalSeconds} 秒");
+    }
+
+    if (runtime.Options.EnableConnectProxy)
+    {
+        Console.WriteLine(runtime.ConnectServer.IsListening
+            ? $"CONNECT 正向代理：http://localhost:{runtime.Options.ConnectProxyPort}（浏览器系统代理）"
+            : $"CONNECT 正向代理未启动（端口 {runtime.Options.ConnectProxyPort} 可能被占用）");
+    }
+
+    Console.WriteLine($"CA 证书：{runtime.Certs.CaCertPath}");
+    Console.WriteLine("按 Ctrl+C 停止...");
+
+    var stop = new TaskCompletionSource();
+    Console.CancelKeyPress += (_, eventArgs) =>
+    {
+        eventArgs.Cancel = true;
+        stop.TrySetResult();
+    };
+
+    // Linux/macOS 下 systemd、终端挂断会发 SIGTERM/SIGHUP；只监听 Ctrl+C 会被强杀，
+    // 补注册这两个信号走同一套优雅退出流程。
+    using var sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => stop.TrySetResult());
+    using var sigHup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => stop.TrySetResult());
+
+    await stop.Task;
+    await runtime.StopProxyAsync();
+    return 0;
+}
+
+static void PrintHelp()
+{
+    Console.WriteLine("""
+        Tongtu CLI
+
+        用法：
+          tongtu-cli --selftest                 解析并复验所有探测域名
+          tongtu-cli --inspect                  执行一次自动巡检
+          tongtu-cli --serve                    启动本地 MITM 反向代理 + SSH/Git 转发 + 自动巡检
+          tongtu-cli --apply-hosts              写入 hosts（需管理员/root）
+          tongtu-cli --restore-hosts            还原 hosts
+          tongtu-cli --install-ca               安装自签 CA 到当前用户信任区
+
+        可选参数：
+          --config <path>           指定配置文件
+          --http-port <port>        覆盖 HTTP 监听端口（默认 80）
+          --https-port <port>       覆盖 HTTPS 监听端口（默认 443）
+          --ssh-port <port>         覆盖 SSH 监听端口（默认 22）
+          --enable-ssh443           在 HTTPS 端口按首包分流 SSH（ssh.github.com:443）
+          --ssh443-port <port>      指定 443 分流监听端口并启用（默认跟随 --https-port）
+          --https-backend-port <p>  开启分流时 Kestrel HTTPS 后端端口（默认 18443）
+          --sniff-timeout <ms>      首包判定超时毫秒（默认 1000）
+          --git-port <port>         覆盖 Git 监听端口并启用 Git 转发（默认 9418）
+          --disable-ssh             关闭 SSH 转发
+          --enable-git              启用 Git 协议转发
+          --inspect-interval <sec>  巡检间隔秒数（最小 30）
+          --enable-connect          启用 HTTP CONNECT 正向代理（默认 38457）
+          --connect-port <port>     指定 CONNECT 正向代理端口并启用
+        """);
+}
+
+static string? GetValue(string[] args, string name)
+{
+    for (var i = 0; i < args.Length - 1; i++)
+    {
+        if (args[i] == name)
+        {
+            return args[i + 1];
+        }
+    }
+
+    return null;
+}
+
+static int? TryGetInt(string[] args, string name)
+{
+    var value = GetValue(args, name);
+    return int.TryParse(value, out var parsed) ? parsed : null;
+}

@@ -1,0 +1,110 @@
+using System.Net;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Http;
+using Microsoft.AspNetCore.Http;
+using Yarp.ReverseProxy.Forwarder;
+
+namespace Tongtu.Core.Proxy;
+
+/// <summary>
+/// 接收本地反向代理请求，按域名配置转发到上游。
+/// 仅处理 RouteRules 中声明过的域名，避免成为开放代理。
+/// </summary>
+public sealed class ReverseProxyMiddleware
+{
+    private readonly IHttpForwarder forwarder;
+    private readonly ProxyHttpClientFactory clients;
+    private readonly DomainRuleTable rules;
+    private readonly LogBus log;
+
+    public ReverseProxyMiddleware(
+        IHttpForwarder forwarder,
+        ProxyHttpClientFactory clients,
+        DomainRuleTable rules,
+        LogBus log)
+    {
+        this.forwarder = forwarder;
+        this.clients = clients;
+        this.rules = rules;
+        this.log = log;
+    }
+
+    public async Task InvokeAsync(HttpContext context)
+    {
+        if (context.Request.Path == "/__tongtu/health")
+        {
+            context.Response.ContentType = "application/json;charset=utf-8";
+            await context.Response.WriteAsync(
+                $$"""{"status":"ok","host":"{{context.Request.Host.Value}}","path":"{{context.Request.Path}}"}""");
+            return;
+        }
+
+        var host = context.Request.Host.Host;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "缺少 Host 请求头");
+            return;
+        }
+
+        Tongtu.Core.Traffic.TrafficMeter.Shared.RequestHandled();
+
+        if (!rules.TryGet(host, out var config) || config is null)
+        {
+            await WriteErrorAsync(context, StatusCodes.Status404NotFound, $"域名 {host} 未在 RouteRules 中配置");
+            return;
+        }
+
+        if (config.Preset is not null)
+        {
+            context.Response.StatusCode = config.Preset.Status;
+            context.Response.ContentType = config.Preset.Mime;
+            if (config.Preset.Body is not null)
+            {
+                await context.Response.WriteAsync(config.Preset.Body);
+            }
+
+            return;
+        }
+
+        var scheme = context.Request.Scheme;
+        var baseUri = new Uri($"{scheme}://{host}/");
+        var destination = baseUri;
+        if (!string.IsNullOrWhiteSpace(config.RedirectTo)
+            && Uri.TryCreate(baseUri, config.RedirectTo, out var configuredDestination))
+        {
+            destination = configuredDestination;
+        }
+
+        // 去掉本地监听端口，避免把 github.com:8443 之类的端口带到上游
+        context.Request.Host = new HostString(host);
+
+        var invoker = clients.Get(host, config);
+        var requestConfig = new ForwarderRequestConfig
+        {
+            ActivityTimeout = TimeSpan.FromSeconds(config.TimeoutSeconds is > 0 ? config.TimeoutSeconds.Value : 100),
+            Version = HttpVersion.Version11,
+        };
+
+        log.Detail($"{context.Request.Method} {scheme}://{host}{context.Request.Path}{context.Request.QueryString} -> {destination}");
+
+        var error = await forwarder.SendAsync(context, destination.ToString(), invoker, requestConfig, HttpTransformer.Default);
+        if (error != ForwarderError.None && !context.Response.HasStarted)
+        {
+            var feature = context.Features.Get<IForwarderErrorFeature>();
+            await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"代理失败：{error} {feature?.Exception?.Message}");
+        }
+    }
+
+    private static async Task WriteErrorAsync(HttpContext context, int statusCode, string message)
+    {
+        if (context.Response.HasStarted)
+        {
+            return;
+        }
+
+        context.Response.StatusCode = statusCode;
+        context.Response.ContentType = "text/plain;charset=utf-8";
+        await context.Response.WriteAsync(message);
+    }
+}

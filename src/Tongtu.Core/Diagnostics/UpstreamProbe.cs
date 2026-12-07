@@ -1,0 +1,177 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.DomainResolve;
+using Tongtu.Core.Http;
+
+namespace Tongtu.Core.Diagnostics;
+
+public sealed record ProbeResult(
+    string Host,
+    string Address,
+    int? ConnectMs,
+    bool TlsOk,
+    string? Subject,
+    string? Error,
+    // HttpMs：TCP 建连完成到读到 HTTP 状态行的耗时；ConnectMs 仍只表达 TCP 延迟，
+    // 这样界面上的延迟口径保持不变，而「正常」同时意味着数据面已验证。
+    int? HttpMs = null,
+    // ScoreMs：延迟 + 稳定性惩罚。选路按它排序，界面仍显示 ConnectMs。
+    int? ScoreMs = null);
+
+/// <summary>
+/// 探测抽象，便于巡检使用替身做无网络测试。
+/// </summary>
+public interface IUpstreamProbe
+{
+    Task<IReadOnlyList<ProbeResult>> ProbeAsync(string host, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// 对具体域名做 TCP + TLS(含 SNI 伪装) + HTTP 数据面三级复验，用于 CLI 自检与 UI 测速。
+/// v3（2026-12-06）：只验 TCP + TLS 不够。实测 57.155.223.240 这类节点能过握手，
+/// 但 HTTP 请求要么被 RST 要么石沉大海，选路一旦命中它就必然 502。
+/// 因此补一级 HTTP 预验，并把「握手过了但数据面不通」的 IP 直接拉黑。
+/// 候选改为并行，多加一级验证反而比原来串行 6 个候选更快。
+/// </summary>
+public sealed class UpstreamProbe : IUpstreamProbe
+{
+    /// <summary>单个候选从建连到拿到 HTTP 状态行的总预算。</summary>
+    private static readonly TimeSpan TotalProbeTimeout = TimeSpan.FromSeconds(12);
+
+    /// <summary>TLS 已通后，等 HTTP 状态行的预算。半死节点在这里必然超时。</summary>
+    private static readonly TimeSpan HttpResponseTimeout = TimeSpan.FromSeconds(5);
+
+    private static readonly byte[] HttpPrefix = "HTTP/"u8.ToArray();
+
+    private readonly DomainRuleTable rules;
+    private readonly DomainResolver resolver;
+    private readonly IpReliability reliability;
+
+    public UpstreamProbe(DomainRuleTable rules, DomainResolver resolver, IpReliability? reliability = null)
+    {
+        this.rules = rules;
+        this.resolver = resolver;
+        this.reliability = reliability ?? new IpReliability();
+    }
+
+    public async Task<IReadOnlyList<ProbeResult>> ProbeAsync(string host, CancellationToken cancellationToken)
+    {
+        var config = rules.TryGet(host, out var matched) && matched is not null
+            ? matched
+            : new RouteRule { SendSni = true };
+
+        var addresses = await resolver.ResolveAsync(host, 443, config, cancellationToken);
+        var targets = addresses.Take(6).ToArray();
+        if (targets.Length == 0)
+        {
+            return Array.Empty<ProbeResult>();
+        }
+
+        // 并行探测：串行 6 个候选最坏要 6 × 12 秒，加一级 HTTP 预验后必须并行才不会拖慢巡检。
+        var probed = await Task.WhenAll(targets.Select(target => ProbeOneAsync(host, config, target, cancellationToken)))
+            .ConfigureAwait(false);
+
+        // 按「延迟 + 稳定性惩罚」升序返回，调用方直接取第一个即可
+        return probed
+            .OrderBy(item => item.ScoreMs ?? int.MaxValue)
+            .ToArray();
+    }
+
+    private async Task<ProbeResult> ProbeOneAsync(
+        string host,
+        RouteRule config,
+        ResolvedAddress candidate,
+        CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(TotalProbeTimeout);
+
+            using var socket = new Socket(candidate.Address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true,
+            };
+            await socket.ConnectAsync(new IPEndPoint(candidate.Address, 443), timeoutSource.Token)
+                .ConfigureAwait(false);
+            var connectMs = (int)stopwatch.ElapsedMilliseconds;
+
+            using var network = new NetworkStream(socket, ownsSocket: false);
+            using var ssl = new SslStream(network, leaveInnerStreamOpen: false);
+            await ssl.AuthenticateAsClientAsync(
+                new SslClientAuthenticationOptions
+                {
+                    TargetHost = UpstreamConnector.GetTargetHost(host, config, candidate.Address),
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
+                        SslCertificateValidator.Validate(host, config, certificate, errors),
+                },
+                timeoutSource.Token).ConfigureAwait(false);
+
+            // 数据面预验：握手成功不等于能转发。这里必须真的发一个请求、读到状态行。
+            await VerifyHttpAsync(ssl, host, timeoutSource.Token).ConfigureAwait(false);
+            var httpMs = (int)stopwatch.ElapsedMilliseconds;
+
+            await resolver.MarkValidatedAsync(host, candidate.Address, connectMs).ConfigureAwait(false);
+            reliability.Record(candidate.Address, success: true);
+            var score = reliability.Score(candidate.Address, connectMs);
+            return new ProbeResult(host, candidate.Address.ToString(), connectMs, true, ssl.RemoteCertificate?.Subject, null, httpMs, score);
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            // 巡检被整体取消，不是这个 IP 的问题，不要拉黑它
+            return new ProbeResult(host, candidate.Address.ToString(), null, false, null, "巡检已取消：" + ex.Message);
+        }
+        catch (Exception ex)
+        {
+            // 包括「TLS 通了但 HTTP 不通」的半死节点，一并拉黑一分钟，避免选路继续命中
+            resolver.Failures.MarkFailed(candidate.Address);
+            reliability.Record(candidate.Address, success: false);
+            return new ProbeResult(host, candidate.Address.ToString(), null, false, null, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 建 TLS 后发一个最小 GET，只读到状态行为止。任何有效 HTTP 响应（含 301/403/404）都算数据面可用。
+    /// </summary>
+    private static async Task VerifyHttpAsync(SslStream ssl, string host, CancellationToken cancellationToken)
+    {
+        var request = string.Concat(
+            "GET / HTTP/1.1\r\n",
+            "Host: ", host, "\r\n",
+            "User-Agent: Tongtu-Next-Probe/1.0\r\n",
+            "Accept: */*\r\n",
+            "Connection: close\r\n\r\n");
+        await ssl.WriteAsync(Encoding.ASCII.GetBytes(request), cancellationToken).ConfigureAwait(false);
+        await ssl.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        var head = new byte[HttpPrefix.Length];
+        var read = 0;
+        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        readTimeout.CancelAfter(HttpResponseTimeout);
+        while (read < head.Length)
+        {
+            var count = await ssl.ReadAsync(head.AsMemory(read), readTimeout.Token).ConfigureAwait(false);
+            if (count == 0)
+            {
+                break;
+            }
+
+            read += count;
+        }
+
+        if (read < HttpPrefix.Length || !head.AsSpan(0, HttpPrefix.Length).SequenceEqual(HttpPrefix))
+        {
+            throw new IOException(
+                read == 0
+                    ? "TLS 握手成功，但 HTTP 数据面 5 秒内没有任何响应（半死节点）"
+                    : "TLS 握手成功，但返回的不是 HTTP 响应（疑似中间盒注入）");
+        }
+    }
+}
