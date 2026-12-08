@@ -25,6 +25,44 @@ public sealed class DomainResolver
     private static readonly TimeSpan SnapshotTtl = TimeSpan.FromHours(24);
     private static readonly TimeSpan ValidatedEntryTtl = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// 内置 GitHub 边缘地址池，按域名族分组；每条实测都能对该族域名返回有效 HTTP 响应。
+    /// 只在两处启用：DoH 与传统 DNS 双双没有结果（常见于 DoH 被阻断），
+    /// 或可用候选只剩一个（单点抖动即整域名失败）。每个地址仍要过 TCP 连通性与数据面复验，
+    /// 坏地址不会因为“写在表里”就被采信。
+    /// </summary>
+    private static readonly IPAddress[] SeedsWeb =
+    [
+        IPAddress.Parse("20.205.243.166"), IPAddress.Parse("20.247.166.64"),
+        IPAddress.Parse("140.82.112.3"), IPAddress.Parse("140.82.113.3"), IPAddress.Parse("140.82.114.3"),
+    ];
+
+    private static readonly IPAddress[] SeedsApi =
+    [
+        IPAddress.Parse("20.205.243.168"), IPAddress.Parse("140.82.112.5"), IPAddress.Parse("140.82.113.5"),
+    ];
+
+    private static readonly IPAddress[] SeedsCodeload =
+    [
+        IPAddress.Parse("20.205.243.165"), IPAddress.Parse("140.82.113.9"),
+    ];
+
+    private static readonly IPAddress[] SeedsRaw =
+    [
+        IPAddress.Parse("185.199.108.133"), IPAddress.Parse("185.199.109.133"),
+        IPAddress.Parse("185.199.110.133"), IPAddress.Parse("185.199.111.133"),
+    ];
+
+    private static readonly IPAddress[] SeedsPages =
+    [
+        IPAddress.Parse("185.199.108.153"), IPAddress.Parse("185.199.111.153"),
+    ];
+
+    private static readonly IPAddress[] SeedsAssets =
+    [
+        IPAddress.Parse("185.199.108.215"), IPAddress.Parse("185.199.111.215"),
+    ];
+
     private readonly DohDnsClient doh;
     private readonly PlainDnsClient plain;
     private readonly LogBus log;
@@ -116,8 +154,25 @@ public sealed class DomainResolver
         candidates = healthy.Count > 0 ? healthy : candidates;
         if (candidates.Count == 0)
         {
-            log.ConnectFail($"{host} 没有解析到任何可用 IP");
-            return CacheNegative(key);
+            // DoH 与传统 DNS 都没给出结果：GitHub 域名先并入内置边缘池再判失败。
+            // 实测把 DoH 指向失效地址后整站 0/10，而同一网络下这些边缘地址仍可用。
+            var seedAddresses = SeedAddresses(host);
+            if (seedAddresses.Length > 0)
+            {
+                candidates = seedAddresses
+                    .Where(address => !IsUnusable(address) && !Failures.IsFailed(address))
+                    .ToList();
+                if (candidates.Count > 0)
+                {
+                    log.Info($"{host}:{port} 解析无结果，改用内置边缘地址池 {candidates.Count} 个");
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                log.ConnectFail($"{host} 没有解析到任何可用 IP");
+                return CacheNegative(key);
+            }
         }
 
         // CNAME 目标地址与原地址一起参与候选：污染地址可能“只通 TCP”，
@@ -138,6 +193,34 @@ public sealed class DomainResolver
             .OrderBy(item => item.LatencyMs)
             .Take(6)
             .ToArray();
+
+        // 候选不足（0 个或只剩单点）：GitHub 域名补内置边缘池。
+        // 单点候选是真实存在的风险：codeload 常见只剩 1 个地址，该地址抖动就让 clone 整站失败。
+        if (reachable.Length < 2 && SeedAddresses(host) is { Length: > 0 } seeds)
+        {
+            var attempted = new HashSet<IPAddress>(candidates);
+            foreach (var item in measurements)
+            {
+                attempted.Add(item.Address);
+            }
+
+            var extra = seeds
+                .Where(address => !IsUnusable(address) && !Failures.IsFailed(address) && !attempted.Contains(address))
+                .ToArray();
+            if (extra.Length > 0)
+            {
+                var usableBefore = reachable.Length;
+                var extraMeasurements = await MeasureAsync(extra, port, cancellationToken);
+                measurements = measurements.Concat(extraMeasurements).ToArray();
+                reachable = measurements
+                    .Where(item => item.LatencyMs.HasValue)
+                    .OrderBy(item => item.LatencyMs)
+                    .Take(6)
+                    .ToArray();
+                log.Info(
+                    $"{host}:{port} 可用候选仅 {usableBefore} 个，并入内置边缘地址池 {extra.Length} 个，新增可用 {extraMeasurements.Count(item => item.LatencyMs.HasValue)} 个");
+            }
+        }
 
         if (reachable.Length == 0)
         {
@@ -404,7 +487,22 @@ public sealed class DomainResolver
 
             var tempPath = snapshotPath + ".tmp";
             await File.WriteAllTextAsync(tempPath, json);
-            File.Move(tempPath, snapshotPath, true);
+
+            // 界面版与 CLI 同时跑时会抢同一个文件：Move 在该进程恰好持有句柄的瞬间报
+            // “cannot access the file”，日志里就是 5 次 WARN。短重试即可跨过这个窗口，
+            // 失败也不影响加速（快照只是下次启动的加速提示）。
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(tempPath, snapshotPath, true);
+                    break;
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -423,6 +521,45 @@ public sealed class DomainResolver
         var empty = Array.Empty<ResolvedAddress>();
         cache[key] = new CacheItem(DateTimeOffset.UtcNow, NegativeTtl, empty);
         return empty;
+    }
+
+    /// <summary>按域名族返回内置边缘地址；非 GitHub 域名返回空数组，避免把 GitHub IP 塞给无关站点。</summary>
+    private static IPAddress[] SeedAddresses(string host)
+    {
+        if (string.IsNullOrEmpty(host))
+        {
+            return [];
+        }
+
+        if (host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return SeedsApi;
+        }
+
+        if (host.Equals("codeload.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return SeedsCodeload;
+        }
+
+        if (host.Equals("github.githubassets.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return SeedsAssets;
+        }
+
+        if (host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return SeedsRaw;
+        }
+
+        if (host.EndsWith(".github.io", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("github.io", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("githubstatus.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return SeedsPages;
+        }
+
+        // github.com / gist.github.com / github.blog / github.community 等共用 GitHub 主站边缘
+        return host.Contains("github", StringComparison.OrdinalIgnoreCase) ? SeedsWeb : [];
     }
 
     /// <summary>
