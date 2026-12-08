@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
@@ -11,11 +12,15 @@ namespace Tongtu.Core.Http;
 /// </summary>
 public static class SslCertificateValidator
 {
+    /// <summary>同一域名每分钟最多报一次“名称豁免放行”，避免边缘节点持续返回错名证书时刷日志。</summary>
+    private static readonly ConcurrentDictionary<string, long> LastRelaxedWarn = new(StringComparer.OrdinalIgnoreCase);
+
     public static bool Validate(
         string host,
         RouteRule config,
         X509Certificate? certificate,
-        SslPolicyErrors errors)
+        SslPolicyErrors errors,
+        Action<string>? onRelaxedName = null)
     {
         if (errors == SslPolicyErrors.None)
         {
@@ -30,6 +35,7 @@ public static class SslCertificateValidator
 
         if (config.RelaxNameCheck)
         {
+            WarnRelaxed(host, certificate, onRelaxedName);
             return true;
         }
 
@@ -47,6 +53,27 @@ public static class SslCertificateValidator
     }
 
     private readonly record struct CertificateName(string Value, bool IsIp);
+
+    private static void WarnRelaxed(string host, X509Certificate? certificate, Action<string>? onRelaxedName)
+    {
+        if (onRelaxedName is null)
+        {
+            return;
+        }
+
+        var key = NormalizeHost(host);
+        var now = Environment.TickCount64;
+        var last = LastRelaxedWarn.GetOrAdd(key, 0);
+        if (now - last < 60_000 || !LastRelaxedWarn.TryUpdate(key, now, last))
+        {
+            return;
+        }
+
+        var subject = certificate is X509Certificate2 x509
+            ? x509.Subject
+            : certificate?.Subject ?? "未知";
+        onRelaxedName($"上游证书名称不匹配已按配置放行：{host}（证书主体 {subject}）");
+    }
 
     private static IEnumerable<CertificateName> ReadNames(X509Certificate? certificate)
     {

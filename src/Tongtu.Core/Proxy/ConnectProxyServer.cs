@@ -459,7 +459,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                        SslCertificateValidator.Validate(upstreamHost, upstreamConfig, certificate, errors),
+                        SslCertificateValidator.Validate(upstreamHost, upstreamConfig, certificate, errors, message => log.Warn(message)),
                 },
                 upstreamSource.Token);
 
@@ -800,7 +800,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 TargetHost = targetHost,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                    SslCertificateValidator.Validate(host, config, certificate, errors),
+                    SslCertificateValidator.Validate(host, config, certificate, errors, message => log.Warn(message)),
             },
             cancellationToken);
         return await ValidateGetResponseAsync(ssl, host, cancellationToken);

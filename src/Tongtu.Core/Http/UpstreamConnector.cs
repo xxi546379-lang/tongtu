@@ -22,11 +22,13 @@ public sealed class UpstreamConnector
 
     private readonly DomainResolver resolver;
     private readonly TimeSpan connectTimeout;
+    private readonly Action<string>? warn;
 
-    public UpstreamConnector(DomainResolver resolver, int connectTimeoutMs)
+    public UpstreamConnector(DomainResolver resolver, int connectTimeoutMs, Action<string>? warn = null)
     {
         this.resolver = resolver;
         connectTimeout = TimeSpan.FromMilliseconds(connectTimeoutMs);
+        this.warn = warn;
     }
 
     public async Task<Stream> ConnectAsync(
@@ -226,7 +228,7 @@ public sealed class UpstreamConnector
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                         RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                            SslCertificateValidator.Validate(host, config, certificate, errors),
+                            SslCertificateValidator.Validate(host, config, certificate, errors, warn),
                     },
                     timeoutSource.Token).ConfigureAwait(false);
 

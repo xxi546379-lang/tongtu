@@ -2,6 +2,7 @@ using System.Net;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Http;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http;
 using Yarp.ReverseProxy.Forwarder;
 
@@ -61,6 +62,26 @@ public sealed class ReverseProxyMiddleware
         {
             await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "缺少 Host 请求头");
             return;
+        }
+
+        // 证书是按 ClientHello 的 SNI 签发的，转发却按 Host 走：两者不一致时，
+        // 客户端看到的证书属于 A 域名，内容却来自 B 域名，属于主体误导。
+        // 未发 SNI（按 IP 连接）时 Kestrel 给空值，跳过这项检查。
+        var sni = context.Features.Get<ITlsHandshakeFeature>()?.HostName;
+        if (!string.IsNullOrWhiteSpace(sni))
+        {
+            var sniHost = sni.Trim().TrimEnd('.').ToLowerInvariant();
+            var hostName = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (!string.Equals(sniHost, hostName, StringComparison.Ordinal))
+            {
+                log.Warn($"SNI 与 Host 不一致，已拒绝转发：SNI={sni} Host={host}");
+                context.Response.Headers.Connection = "close";
+                await WriteErrorAsync(
+                    context,
+                    StatusCodes.Status421MisdirectedRequest,
+                    $"证书域名（SNI）{sniHost} 与请求 Host {hostName} 不一致；请按实际域名重新发起连接。");
+                return;
+            }
         }
 
         Tongtu.Core.Traffic.TrafficMeter.Shared.RequestHandled();

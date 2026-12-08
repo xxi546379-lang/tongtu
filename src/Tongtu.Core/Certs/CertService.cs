@@ -21,6 +21,13 @@ public sealed class CertService : IDisposable
     private static readonly TimeSpan EvictedCertDisposeDelay = TimeSpan.FromMinutes(2);
 
     /// <summary>
+    /// 待释放证书的上限：每个叶证书要占十几个 CNG 私钥句柄，
+    /// 域名高频轮换（如扫描器压 *.github.com 子域）时两分钟窗口能堆到上万句柄。
+    /// 超过这个数就提前回收最老的，只影响早已结束的握手。
+    /// </summary>
+    private const int MaxPendingDisposals = 128;
+
+    /// <summary>
     /// RFC 6960 §4.2.2.2.1 的 id-pkix-ocsp-nocheck：声明「本证书无需检查吊销状态」。
     /// 私有 CA 没有 CRL/OCSP 端点，不写这个扩展时 Windows Schannel 会直接拒绝握手
     /// （CRYPT_E_NO_REVOCATION_CHECK），curl、部分 .NET 客户端和老版本 git 都会连不上。
@@ -270,6 +277,19 @@ public sealed class CertService : IDisposable
                 cache.Remove(last.Value.Domain);
                 // 延迟释放：可能仍有握手在使用旧证书
                 pendingDisposals.Enqueue((DateTimeOffset.UtcNow.Add(EvictedCertDisposeDelay), last.Value.Certificate));
+                if (pendingDisposals.Count > MaxPendingDisposals && pendingDisposals.TryDequeue(out var oldest))
+                {
+                    // 队列按到期时间先进先出，淘汰最老的一份；提前释放只影响早已结束的握手。
+                    try
+                    {
+                        oldest.Certificate.Dispose();
+                    }
+                    catch (Exception)
+                    {
+                        // 释放失败不影响主流程
+                    }
+                }
+
                 LogEvicted(last.Value.Domain);
             }
 

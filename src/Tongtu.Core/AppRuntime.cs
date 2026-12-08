@@ -103,7 +103,7 @@ public sealed class AppRuntime : IAsyncDisposable
 
         doh = new DohDnsClient(options.DohServers);
         Resolver = new DomainResolver(doh, new PlainDnsClient(options.FallbackDns), Log, Paths.IpCachePath);
-        var connector = new UpstreamConnector(Resolver, options.ConnectTimeoutMs);
+        var connector = new UpstreamConnector(Resolver, options.ConnectTimeoutMs, message => Log.Warn(message));
         Certs = new CertService(
             Paths.CertDir,
             Log,
