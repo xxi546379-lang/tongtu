@@ -38,65 +38,86 @@ public sealed class UpstreamConnector
         bool useTls,
         CancellationToken cancellationToken)
     {
-        var addresses = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
         var failures = new ConcurrentBag<Exception>();
-        if (addresses.Count == 0)
+        var addresses = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
+        var stream = await RaceAsync(addresses).ConfigureAwait(false);
+        if (stream is not null)
         {
-            throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP", failures.ToArray());
+            return stream;
         }
 
-        // 不 dispose：取消后仍在跑的 Attempt 还要读它的 Token，提前 dispose 会变成 ObjectDisposedException 噪音
-        var raceSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var pending = new List<Task<Stream?>>(addresses.Count);
-        for (var index = 0; index < addresses.Count; index++)
+        // 首轮候选全灭常见于命中了已过期的 IP 快照/缓存（上游换 IP、节点失效）。
+        // 清缓存后再解析一轮，避免冷启动或换 IP 后的第一个请求直接 502。
+        resolver.Clear();
+        var refreshed = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
+        stream = await RaceAsync(refreshed).ConfigureAwait(false);
+        if (stream is not null)
         {
-            pending.Add(AttemptAsync(addresses[index], index));
-        }
-
-        try
-        {
-            while (pending.Count > 0)
-            {
-                var completed = await Task.WhenAny(pending).ConfigureAwait(false);
-                pending.Remove(completed);
-                var stream = await completed.ConfigureAwait(false);
-                if (stream is not null)
-                {
-                    raceSource.Cancel();
-                    DisposeLateWinners(pending);
-                    return stream;
-                }
-            }
-        }
-        finally
-        {
-            raceSource.Cancel();
-            if (pending.Count > 0)
-            {
-                DisposeLateWinners(pending);
-            }
-
-            // 等落败的连接真正退出，再释放 CTS。CreateLinkedTokenSource 会在父 token 上注册回调，
-            // 不 Dispose 就永远摘不掉——每建一次连留一条回调，长时间运行就是持续增长的回调链。
-            // 落败方此时都已收到取消，正常在几十毫秒内收敛，加 2 秒兜底防止个别卡死的拖住返回。
-            if (pending.Count > 0)
-            {
-                try
-                {
-                    await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // 落败连接抛什么异常都与本次请求无关
-                }
-            }
-
-            raceSource.Dispose();
+            return stream;
         }
 
         throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP", failures.ToArray());
 
-        async Task<Stream?> AttemptAsync(ResolvedAddress candidate, int index)
+        async Task<Stream?> RaceAsync(IReadOnlyList<ResolvedAddress> candidates)
+        {
+            if (candidates.Count == 0)
+            {
+                return null;
+            }
+
+            // 不 dispose：取消后仍在跑的 Attempt 还要读它的 Token，提前 dispose 会变成 ObjectDisposedException 噪音
+            var raceSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var pending = new List<Task<Stream?>>(candidates.Count);
+            for (var index = 0; index < candidates.Count; index++)
+            {
+                pending.Add(AttemptAsync(candidates[index], index, raceSource));
+            }
+
+            try
+            {
+                while (pending.Count > 0)
+                {
+                    var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+                    pending.Remove(completed);
+                    var winner = await completed.ConfigureAwait(false);
+                    if (winner is not null)
+                    {
+                        raceSource.Cancel();
+                        DisposeLateWinners(pending);
+                        return winner;
+                    }
+                }
+            }
+            finally
+            {
+                raceSource.Cancel();
+                if (pending.Count > 0)
+                {
+                    DisposeLateWinners(pending);
+                }
+
+                // 等落败的连接真正退出，再释放 CTS。CreateLinkedTokenSource 会在父 token 上注册回调，
+                // 不 Dispose 就永远摘不掉——每建一次连留一条回调，长时间运行就是持续增长的回调链。
+                // 落败方此时都已收到取消，正常在几十毫秒内收敛，加 2 秒兜底防止个别卡死的拖住返回。
+                if (pending.Count > 0)
+                {
+                    try
+                    {
+                        await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 落败连接抛什么异常都与本次请求无关
+                    }
+                }
+
+                raceSource.Dispose();
+            }
+
+            return null;
+        }
+
+        async Task<Stream?> AttemptAsync(ResolvedAddress candidate, int index, CancellationTokenSource raceSource)
         {
             try
             {

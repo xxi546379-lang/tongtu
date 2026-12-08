@@ -67,9 +67,10 @@ public sealed class ReverseProxyMiddleware
         // 尾点写法（github.com.）与大小写都是合法等价形式：SNI 已归一化，
         // Host 也必须归一化后再查规则，否则证书签发成功但转发阶段 404。
         host = host.Trim().TrimEnd('.').ToLowerInvariant();
-        if (host.Length == 0)
+        // DNS 主机名上限 253 字符；超长 Host 多为扫描/畸形请求，直接 400，不进入规则匹配。
+        if (host.Length is 0 or > 253)
         {
-            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "Host 请求头为空");
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "Host 请求头为空或长度非法");
             return;
         }
 

@@ -21,9 +21,23 @@ public sealed class RuleMatchingTests
         Assert.True(table.TryGet("gist.github.com", out var wildcard));
         Assert.Equal("wildcard", wildcard!.CustomSni);
 
-        // * 匹配多级子域（v3 起允许跨点），但绝不能抢在更具体的规则前面。
-        Assert.True(table.TryGet("a.b.github.com", out var nested));
-        Assert.Equal("wildcard", nested!.CustomSni);
+        // v4：通配只覆盖一个标签，多级子域不能被 *.github.com 或 * 接管。
+        Assert.False(table.TryGet("a.b.github.com", out _));
+    }
+
+    [Fact]
+    public void DomainRuleTable_MatchesExplicitMultiLabelHost()
+    {
+        var table = new DomainRuleTable(new Dictionary<string, RouteRule>
+        {
+            ["*.github.com"] = new(),
+            ["a.b.github.com"] = new(),
+        });
+
+        // 一级子域走通配；多级子域只有在显式登记时才命中。
+        Assert.True(table.TryGet("education.github.com", out _));
+        Assert.True(table.TryGet("a.b.github.com", out _));
+        Assert.False(table.TryGet("a.b.c.github.com", out _));
     }
 
     [Fact]
@@ -46,6 +60,7 @@ public sealed class RuleMatchingTests
         Assert.True(glob.Matches("API.GitHub.com"));
         Assert.False(glob.Matches("github.com.evil.com"));
         Assert.False(glob.Matches("xgithub.com"));
+        Assert.False(glob.Matches("a.b.github.com"));
     }
 
     [Fact]

@@ -211,7 +211,10 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     return;
                 }
 
-                if (!TryParseAuthority(parts[1], out var host, out var port) || port is not (443 or 80))
+                // 只放行本产品实际承载的端口：80/443 网页、22 SSH、9418 git 协议；
+                // 其他端口一律拒绝，避免正向代理被当成任意端口扫描/穿透工具。
+                if (!TryParseAuthority(parts[1], out var host, out var port)
+                    || port is not (443 or 80 or 22 or 9418))
                 {
                     await WriteStatusAsync(stream, "400 Bad Request", cancellationToken);
                     return;

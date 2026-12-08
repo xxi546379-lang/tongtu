@@ -118,7 +118,15 @@ public sealed class DomainResolver
         var key = $"{host}:{port}";
         if (cache.TryGetValue(key, out var cached) && DateTimeOffset.UtcNow - cached.Created < cached.Ttl)
         {
-            return cached.Addresses;
+            // 缓存里的地址如果全部被拉黑（上游换 IP/节点失效），不能再原样返回，
+            // 否则整个 30 秒 TTL 内每个请求都拿同一批死地址，表现为持续 502。
+            if (cached.Addresses.Length == 0
+                || cached.Addresses.Any(item => !Failures.IsFailed(item.Address)))
+            {
+                return cached.Addresses;
+            }
+
+            log.Detail($"{host}:{port} 缓存地址全部被标记失败，重新解析");
         }
 
         if (port == 443 && TryGetSnapshot(host, out var snapshotAddresses))
