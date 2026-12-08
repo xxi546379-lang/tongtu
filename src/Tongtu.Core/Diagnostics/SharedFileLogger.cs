@@ -31,7 +31,15 @@ public sealed class SharedFileLogger
         }
 
         var day = DateOnly.FromDateTime(entry.Time.LocalDateTime);
-        string path;
+        var line = new StringBuilder()
+            .Append(entry.Time.LocalDateTime.ToString("HH:mm:ss.fff"))
+            .Append(" [").Append(entry.Level).Append("] ")
+            .Append(entry.Message)
+            .AppendLine()
+            .ToString();
+
+        // 追加也必须留在锁内：AppendAllText 每次独立开句柄，锁外并发追加会出现
+        // 半行交错或直接丢条目。计算路径和写盘共用同一把锁，代价可忽略。
         lock (gate)
         {
             if (currentDay != day)
@@ -42,27 +50,21 @@ public sealed class SharedFileLogger
                 faultPath = Path.Combine(directory, $"fault-{day:yyyyMMdd}.log");
             }
 
-            path = entry.Category switch
+            var path = entry.Category switch
             {
                 LogCategory.Connect => connectPath!,
                 LogCategory.Fault => faultPath!,
                 _ => runPath!,
             };
-        }
 
-        try
-        {
-            var line = new StringBuilder()
-                .Append(entry.Time.LocalDateTime.ToString("HH:mm:ss.fff"))
-                .Append(" [").Append(entry.Level).Append("] ")
-                .Append(entry.Message)
-                .AppendLine()
-                .ToString();
-            File.AppendAllText(path, line, Encoding.UTF8);
-        }
-        catch (Exception)
-        {
-            // 日志写不进去不能影响主流程
+            try
+            {
+                File.AppendAllText(path, line, Encoding.UTF8);
+            }
+            catch (Exception)
+            {
+                // 日志写不进去不能影响主流程
+            }
         }
     }
 }

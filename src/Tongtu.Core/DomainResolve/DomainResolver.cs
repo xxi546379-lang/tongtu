@@ -104,6 +104,10 @@ public sealed class DomainResolver
         RouteRule config,
         CancellationToken cancellationToken)
     {
+        // DNS 里带尾点写法（github.com.）是合法等价域名，不归一化会让缓存键、
+        // 快照键、规则匹配各走一套，等于同一个地址被反复重新解析。
+        host = host.TrimEnd('.');
+
         if (IPAddress.TryParse(host, out var literal))
         {
             return [new ResolvedAddress(literal, 0)];
@@ -503,17 +507,34 @@ public sealed class DomainResolver
             // 界面版与 CLI 同时跑时会抢同一个文件：Move 在该进程恰好持有句柄的瞬间报
             // “cannot access the file”，日志里就是 5 次 WARN。短重试即可跨过这个窗口，
             // 失败也不影响加速（快照只是下次启动的加速提示）。
-            for (var attempt = 0; ; attempt++)
+            try
             {
+                for (var attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, snapshotPath, true);
+                        break;
+                    }
+                    catch (IOException) when (attempt < 3)
+                    {
+                        await Task.Delay(50).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (IOException ex)
+            {
+                // 重试耗尽：把 .tmp 清掉再报，别让临时文件在数据目录里越积越多
                 try
                 {
-                    File.Move(tempPath, snapshotPath, true);
-                    break;
+                    File.Delete(tempPath);
                 }
-                catch (IOException) when (attempt < 3)
+                catch (Exception)
                 {
-                    await Task.Delay(50).ConfigureAwait(false);
+                    // 删不掉就留着，下次写入会覆盖同名临时文件
                 }
+
+                log.Warn($"IP 快照落盘失败（重试耗尽）：{ex.Message}");
             }
         }
         catch (Exception ex)
@@ -570,8 +591,21 @@ public sealed class DomainResolver
             return SeedsPages;
         }
 
-        // github.com / gist.github.com / github.blog / github.community 等共用 GitHub 主站边缘
-        return host.Contains("github", StringComparison.OrdinalIgnoreCase) ? SeedsWeb : [];
+        // github.com / gist.github.com / github.blog / github.community 等共用 GitHub 主站边缘。
+        // 不能再用 Contains("github")：notgithub.example.com、mygithub.test 这类会被误判成
+        // GitHub 域名，把主站边缘地址灌给不相干的目标。这里按「全等或后缀」判断。
+        if (host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("github.blog", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".github.blog", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("github.community", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".github.community", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".githubapp.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return SeedsWeb;
+        }
+
+        return [];
     }
 
     /// <summary>

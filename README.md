@@ -48,6 +48,7 @@ dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --serve
 - 更新源（`UpdateFeedUrl`）默认未配置，暂不进行自动更新检查。
 - 非 Windows 平台的界面、托盘、常驻自启能力尚未适配。
 - 部分被污染网络下，个别域名可能出现证书复验失败，多为解析到污染 IP 导致。
+- 走 Windows Schannel 且强制吊销检查的客户端（典型是 `curl.exe`）访问被接管域名时会报 `CRYPT_E_NO_REVOCATION_CHECK`（0x80092012）。私有 CA 不带 CRL/OCSP，属预期行为：`curl` 加 `--ssl-no-revoke` 即可；Git（OpenSSL）、`Invoke-WebRequest`、浏览器不受影响。
 
 ## 协议
 
