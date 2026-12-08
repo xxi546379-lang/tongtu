@@ -59,8 +59,16 @@ internal static class Program
 
         if (previous is not null)
         {
-            StartupNotice = Describe(previous);
-            LogFile.AppendFault(StartupNotice);
+            // 上一次没走正常退出。分两种情况：
+            // 1) 确实崩了（有本次 minidump）或跑了一段时间才死 —— 值得弹提示并写故障日志；
+            // 2) 起来几十秒就被外部结束（升级覆盖、任务管理器结束、脚本重启）——
+            //    每次重启都弹一次「异常结束」只会变成噪音，用户会当成程序坏了。这里静默。
+            var crashed = HasNativeCrashEvidence(paths.Root, previous);
+            if (crashed || previous.Ran >= TimeSpan.FromSeconds(30))
+            {
+                StartupNotice = Describe(previous);
+                LogFile.AppendFault(StartupNotice);
+            }
         }
 
         // 界面程序没有控制台，未处理异常会让进程静默消失（ExitCode 0xE0434352）。
@@ -182,6 +190,33 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr handle);
+
+    /// <summary>上一次运行期间是否留下了原生崩溃 minidump，用来区分「真崩」和「被外部正常结束」。</summary>
+    private static bool HasNativeCrashEvidence(string dataRoot, PreviousSession previous)
+    {
+        var dir = Path.Combine(dataRoot, "dumps");
+        if (!Directory.Exists(dir))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(dir, "*.dmp"))
+            {
+                if (File.GetLastWriteTimeUtc(file) >= previous.StartedAt.UtcDateTime)
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // 权限或句柄问题不能挡住启动
+        }
+
+        return false;
+    }
 
     private static string Describe(PreviousSession previous)
     {
