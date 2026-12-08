@@ -64,6 +64,15 @@ public sealed class ReverseProxyMiddleware
             return;
         }
 
+        // 尾点写法（github.com.）与大小写都是合法等价形式：SNI 已归一化，
+        // Host 也必须归一化后再查规则，否则证书签发成功但转发阶段 404。
+        host = host.Trim().TrimEnd('.').ToLowerInvariant();
+        if (host.Length == 0)
+        {
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "Host 请求头为空");
+            return;
+        }
+
         // 证书是按 ClientHello 的 SNI 签发的，转发却按 Host 走：两者不一致时，
         // 客户端看到的证书属于 A 域名，内容却来自 B 域名，属于主体误导。
         // 未发 SNI（按 IP 连接）时 Kestrel 给空值，跳过这项检查。

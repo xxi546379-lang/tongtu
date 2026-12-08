@@ -197,10 +197,17 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
                 var lines = header.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
                 var parts = lines.FirstOrDefault()?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts is null || parts.Length < 3 ||
+                if (parts is null || parts.Length == 0 ||
                     !parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
                 {
                     await WriteStatusAsync(stream, "405 Method Not Allowed", cancellationToken);
+                    return;
+                }
+
+                // CONNECT 方法正确但缺少目标/版本属于畸形请求，应回 400 而不是 405。
+                if (parts.Length < 3)
+                {
+                    await WriteStatusAsync(stream, "400 Bad Request", cancellationToken);
                     return;
                 }
 
