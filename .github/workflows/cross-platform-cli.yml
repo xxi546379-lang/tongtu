@@ -34,6 +34,9 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
+      - name: 单元测试
+        run: dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release --nologo
+
       - name: 发布自包含 CLI
         run: >
           dotnet publish src/Tongtu.Cli/Tongtu.Cli.csproj

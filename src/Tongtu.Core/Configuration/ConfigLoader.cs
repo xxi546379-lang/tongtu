@@ -23,7 +23,7 @@ public static class ConfigLoader
         {
             var explicitOptions = TryLoad(path);
             var fallback = explicitOptions ?? CreateDefault();
-            Normalize(fallback);
+            NormalizeOptions(fallback);
             fallback.LoadedFrom = explicitOptions is null ? null : path;
             return fallback;
         }
@@ -65,7 +65,7 @@ public static class ConfigLoader
             TryWrite(paths.ConfigPath, options);
         }
 
-        Normalize(options);
+        NormalizeOptions(options);
         options.LoadedFrom = loadedFrom;
         return options;
     }
@@ -78,7 +78,7 @@ public static class ConfigLoader
         var target = string.IsNullOrWhiteSpace(path) ? new DataPaths().ConfigPath : path;
         try
         {
-            Normalize(options);
+            NormalizeOptions(options);
             var dir = Path.GetDirectoryName(target);
             if (!string.IsNullOrEmpty(dir))
             {
@@ -157,7 +157,7 @@ public static class ConfigLoader
         }
     }
 
-    private static void Normalize(TongtuOptions options)
+    public static void NormalizeOptions(TongtuOptions options)
     {
         // JSON 里显式写 null 时反序列化结果是 null，直接取 Count/Length 会空引用。
         if (options.RouteRules is null || options.RouteRules.Count == 0)

@@ -15,4 +15,9 @@
     <PackageReference Include="DnsClient" Version="1.7.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 内部纯逻辑（SNI 解析、域名匹配、配置归一化）由单元测试直接覆盖。 -->
+    <InternalsVisibleTo Include="Tongtu.Tests" />
+  </ItemGroup>
+
 </Project>

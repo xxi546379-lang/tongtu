@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using Tongtu.Core.Configuration;
@@ -31,24 +33,85 @@ public static class SslCertificateValidator
             return true;
         }
 
-        var names = ReadDnsNames(certificate);
-        return names.Any(name => IsMatch(name, host));
+        var normalizedHost = NormalizeHost(host);
+        if (normalizedHost.Length == 0)
+        {
+            return false;
+        }
+
+        // IP 字面量只能靠 SAN 里的 IP 条目校验，DNS 通配符规则对它无意义。
+        var wantIp = IPAddress.TryParse(normalizedHost, out _);
+        return ReadNames(certificate)
+            .Where(name => name.IsIp == wantIp)
+            .Any(name => IsMatch(name.Value, normalizedHost));
     }
 
-    private static IEnumerable<string> ReadDnsNames(X509Certificate? certificate)
+    private readonly record struct CertificateName(string Value, bool IsIp);
+
+    private static IEnumerable<CertificateName> ReadNames(X509Certificate? certificate)
     {
         if (certificate is not X509Certificate2 x509)
         {
-            return Array.Empty<string>();
+            return Array.Empty<CertificateName>();
         }
 
         var extension = x509.Extensions.OfType<X509SubjectAlternativeNameExtension>().FirstOrDefault();
-        return extension?.EnumerateDnsNames() ?? Array.Empty<string>();
+        if (extension is null)
+        {
+            return Array.Empty<CertificateName>();
+        }
+
+        var names = extension.EnumerateDnsNames()
+            .Select(name => new CertificateName(name, IsIp: false))
+            .ToList();
+        names.AddRange(extension.EnumerateIPAddresses()
+            .Select(address => new CertificateName(NormalizeHost(address.ToString()), IsIp: true)));
+        return names;
     }
 
-    private static bool IsMatch(string dnsName, string host)
+    /// <summary>
+    /// 统一主机名口径：去空白、去末尾点（FQDN 写法）、IDN 转 A-label、转小写。
+    /// 少任何一步都会把合法连接判成名称不匹配（GitHub 部分边缘回证书带尾点、
+    /// 用户手输中文域名时 SNI/DNS 解析结果是 punycode）。
+    /// </summary>
+    internal static string NormalizeHost(string? host)
     {
-        if (string.Equals(dnsName, host, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return string.Empty;
+        }
+
+        var value = host.Trim().TrimEnd('.');
+        if (value.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (IPAddress.TryParse(value, out var address))
+        {
+            return address.ToString();
+        }
+
+        try
+        {
+            return new IdnMapping().GetAscii(value).TrimEnd('.').ToLowerInvariant();
+        }
+        catch (ArgumentException)
+        {
+            // 含非法字符（空格、控制符）的输入保持原样，交给匹配逻辑判否。
+            return value.ToLowerInvariant();
+        }
+    }
+
+    internal static bool IsMatch(string dnsName, string host)
+    {
+        var name = NormalizeHost(dnsName);
+        if (name.Length == 0 || host.Length == 0)
+        {
+            return false;
+        }
+
+        if (string.Equals(name, host, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -57,12 +120,12 @@ public static class SslCertificateValidator
         // 早期实现是 StartsWith('*') + EndsWith(suffix)，会放过三种越级匹配：
         // "*"（空后缀 → 任意主机通过）、"*github.com"（前缀拼接域名）、
         // "*.github.com" 对 a.b.github.com（跨两级子域）。
-        if (dnsName.Length < 3 || !dnsName.StartsWith("*.", StringComparison.Ordinal))
+        if (name.Length < 3 || !name.StartsWith("*.", StringComparison.Ordinal))
         {
             return false;
         }
 
-        var suffix = dnsName[1..];
+        var suffix = name[1..];
         if (!host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) || host.Length <= suffix.Length)
         {
             return false;

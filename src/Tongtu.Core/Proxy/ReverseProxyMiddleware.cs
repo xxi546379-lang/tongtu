@@ -17,21 +17,37 @@ public sealed class ReverseProxyMiddleware
     private readonly ProxyHttpClientFactory clients;
     private readonly DomainRuleTable rules;
     private readonly LogBus log;
+    private readonly TongtuOptions options;
 
     public ReverseProxyMiddleware(
         IHttpForwarder forwarder,
         ProxyHttpClientFactory clients,
         DomainRuleTable rules,
-        LogBus log)
+        LogBus log,
+        TongtuOptions options)
     {
         this.forwarder = forwarder;
         this.clients = clients;
         this.rules = rules;
         this.log = log;
+        this.options = options;
     }
 
     public async Task InvokeAsync(HttpContext context)
     {
+        // 系统代理把 CONNECT 指到 HTTP 反代端口时，YARP 没法处理隧道，只会回 502，
+        // 现象是「代理坏了」。这里直接给出该用哪个端口的提示。
+        if (HttpMethods.IsConnect(context.Request.Method))
+        {
+            log.Warn($"收到 CONNECT（端口 {context.Connection.LocalPort}）：CONNECT 请指向正向代理端口 {options.ConnectProxyPort}");
+            context.Response.Headers.Connection = "close";
+            await WriteErrorAsync(
+                context,
+                StatusCodes.Status400BadRequest,
+                $"CONNECT 请求请指向正向代理端口 {options.ConnectProxyPort}；" +
+                $"当前端口 {context.Connection.LocalPort} 只处理普通 HTTP 反向代理。");
+            return;
+        }
         if (context.Request.Path == "/__tongtu/health")
         {
             context.Response.ContentType = "application/json;charset=utf-8";

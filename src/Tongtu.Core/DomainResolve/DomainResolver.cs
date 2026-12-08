@@ -557,7 +557,7 @@ public sealed class DomainResolver
     }
 
     /// <summary>按域名族返回内置边缘地址；非 GitHub 域名返回空数组，避免把 GitHub IP 塞给无关站点。</summary>
-    private static IPAddress[] SeedAddresses(string host)
+    internal static IPAddress[] SeedAddresses(string host)
     {
         if (string.IsNullOrEmpty(host))
         {

@@ -527,6 +527,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
             runtime.Options.EnableConnectProxy = value;
 
+            // 系统代理模式下浏览器把「所有站点」都交给本机代理；ConnectAllowUnlisted 仍是 false 时，
+            // 清单外域名一律 403，用户看到的现象就是「开了代理全站断网」。
+            // 开关与放行必须同步，否则这个功能在默认配置下不可用。
+            if (value && !runtime.Options.ConnectAllowUnlisted)
+            {
+                runtime.Options.ConnectAllowUnlisted = true;
+                ConfigLoader.Save(runtime.Options);
+                runtime.Log.Info("正向代理已放行清单外域名：系统代理下非 GitHub 站点将经本机直连转发");
+            }
+
             // 流量页的说明文字跟着模式走：hosts 直连时流量不经过本程序，一直是 0，
             // 不写清楚用户会以为统计坏了
             Raise(nameof(TrafficHintText));

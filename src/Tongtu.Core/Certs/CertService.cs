@@ -308,7 +308,7 @@ public sealed class CertService : IDisposable
             return "localhost";
         }
 
-        return domain.Trim().TrimEnd('.');
+        return domain.Trim().TrimEnd('.').ToLowerInvariant();
     }
 
     private static bool IsLocalhost(string domain)

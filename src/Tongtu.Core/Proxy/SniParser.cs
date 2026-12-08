@@ -119,9 +119,16 @@ internal static class SniParser
 
             if (nameType == HostNameType)
             {
-                host = Encoding.ASCII.GetString(extension.Slice(p, nameLength)).TrimEnd('.');
-                // 只接受看起来像域名的值，避免把畸形字节当成主机名去解析
-                return host.Length is > 0 and <= 255 && host.Contains('.');
+                var candidate = Encoding.ASCII.GetString(extension.Slice(p, nameLength)).TrimEnd('.');
+                // 只接受合法域名字符集：畸形客户端会发空格、控制字符、高位字节，
+                // 这些值一旦进入规则匹配/日志/转发，会在下游解析出难以复现的错误。
+                if (!IsValidHostName(candidate))
+                {
+                    return false;
+                }
+
+                host = candidate;
+                return true;
             }
 
             p += nameLength;
@@ -129,4 +136,43 @@ internal static class SniParser
 
         return false;
     }
+
+    /// <summary>
+    /// 域名合法性校验：只允许 LDH（字母/数字/连字符/点），标签非空且不以连字符开头或结尾。
+    /// punycode（xn--）天然落在字符集内，无需特殊处理。
+    /// </summary>
+    internal static bool IsValidHostName(string? host)
+    {
+        if (string.IsNullOrEmpty(host) || host.Length > 253 || !host.Contains('.'))
+        {
+            return false;
+        }
+
+        var labelStart = 0;
+        for (var i = 0; i < host.Length; i++)
+        {
+            var ch = host[i];
+            if (ch == '.')
+            {
+                if (!IsValidLabel(host.AsSpan(labelStart, i - labelStart)))
+                {
+                    return false;
+                }
+
+                labelStart = i + 1;
+                continue;
+            }
+
+            var valid = ch is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-';
+            if (!valid)
+            {
+                return false;
+            }
+        }
+
+        return IsValidLabel(host.AsSpan(labelStart));
+    }
+
+    private static bool IsValidLabel(ReadOnlySpan<char> label)
+        => label.Length is > 0 and <= 63 && label[0] != '-' && label[^1] != '-';
 }

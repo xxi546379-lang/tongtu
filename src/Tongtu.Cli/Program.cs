@@ -31,6 +31,38 @@ if (args.Contains("--runtime-id"))
 
 var options = ConfigLoader.Load(GetValue(args, "--config"));
 
+// 参数先做范围校验再覆盖：ConfigLoader 的钳制只作用于配置文件，
+// 「--http-port 70000」这类取值会绕过钳制一路走到绑定阶段才抛 SocketException，
+// 报错完全指不向参数本身，表现为「程序有 bug」而不是「参数写错」。
+var portFlags = new[]
+{
+    "--http-port", "--https-port", "--ssh-port", "--git-port",
+    "--connect-port", "--https-backend-port", "--ssh443-port",
+};
+foreach (var flag in portFlags)
+{
+    var raw = GetValue(args, flag);
+    if (raw is not null && (!int.TryParse(raw, out var port) || port is < 1 or > 65535))
+    {
+        Console.WriteLine($"参数 {flag} 取值非法：{raw}（端口范围 1..65535）。用 --help 查看用法。");
+        return 2;
+    }
+}
+
+if (GetValue(args, "--sniff-timeout") is { } sniffRaw
+    && (!int.TryParse(sniffRaw, out var sniff) || sniff is < 100 or > 10_000))
+{
+    Console.WriteLine($"参数 --sniff-timeout 取值非法：{sniffRaw}（范围 100..10000 毫秒）。");
+    return 2;
+}
+
+if (GetValue(args, "--inspect-interval") is { } intervalRaw
+    && (!int.TryParse(intervalRaw, out var interval) || interval < 30))
+{
+    Console.WriteLine($"参数 --inspect-interval 取值非法：{intervalRaw}（最小 30 秒）。");
+    return 2;
+}
+
 // 只检查更新、不启动代理：给发布方和排障用，也方便自动化验证更新源是否可用。
 // 退出码：0 有新版本，1 已是最新，2 检查失败。
 // 注意：只要带了 --check-update 就进分支；缺省值/空值交给 CheckAsync 判为「未配置更新源」，
@@ -170,11 +202,14 @@ if (TryGetInt(args, "--connect-port") is { } connectPort)
 {
     options.ConnectProxyPort = connectPort;
     options.EnableConnectProxy = true;
+    options.ConnectAllowUnlisted = true;
 }
 
 if (args.Contains("--enable-connect"))
 {
     options.EnableConnectProxy = true;
+    // 同界面开关：系统代理会把所有站点交给本机代理，不放行清单外域名就是全站 403。
+    options.ConnectAllowUnlisted = true;
 }
 
 if (args.Contains("--disable-ssh"))
@@ -192,6 +227,10 @@ if (args.Contains("--help") || args.Contains("-h") || args.Length == 0)
     PrintHelp();
     return 0;
 }
+
+// 命令行覆盖发生在 ConfigLoader.Normalize 之后，这里再归一化一次，
+// 否则 --sniff-timeout 50 / --inspect-interval 5 会绕过钳制（端口已在上方直接拒绝）。
+ConfigLoader.NormalizeOptions(options);
 
 await using var runtime = new AppRuntime(options);
 // CLI 的只读命令（--selftest/--inspect/--install-ca）不能因为退出就“顺手还原” hosts：
@@ -444,7 +483,7 @@ static void PrintHelp()
           --disable-ssh             关闭 SSH 转发
           --enable-git              启用 Git 协议转发
           --inspect-interval <sec>  巡检间隔秒数（最小 30）
-          --enable-connect          启用 HTTP CONNECT 正向代理（默认 38457）
+          --enable-connect          启用 HTTP CONNECT 正向代理（默认 38457，同时放行清单外域名）
           --connect-port <port>     指定 CONNECT 正向代理端口并启用
         """);
 }

@@ -106,6 +106,7 @@ public sealed class ProxyServer : IAsyncDisposable
         });
 
         builder.Services.AddHttpForwarder();
+        builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(rules);
         builder.Services.AddSingleton(clients);
         builder.Services.AddSingleton(log);

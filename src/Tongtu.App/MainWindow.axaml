@@ -553,6 +553,7 @@
                     <StackPanel Grid.Column="0" Spacing="2">
                       <TextBlock Text="正向代理 CONNECT" FontSize="13" />
                       <TextBlock Text="浏览器代理指向本机端口，不依赖 hosts 与证书" Classes="micro" />
+                      <TextBlock Text="开启后清单外站点也经本机直连，整机代理可用" Classes="micro" />
                     </StackPanel>
                     <ToggleSwitch Grid.Column="1" IsChecked="{Binding ConnectEnabled, Mode=TwoWay}"
                                   OnContent="" OffContent="" VerticalAlignment="Center" />
