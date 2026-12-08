@@ -154,6 +154,11 @@ public sealed class AppRuntime : IAsyncDisposable
         {
             LastCertMessage = Certs.EnsureTrusted();
             Log.Info($"证书检查：{LastCertMessage}");
+            // 自净发生在构造阶段，那时文件日志通道可能还没接上，这里补打一次结果
+            if (Certs.LastStoreCleanupMessage is { } cleanup)
+            {
+                Log.Info(cleanup);
+            }
         }
         catch (Exception ex)
         {

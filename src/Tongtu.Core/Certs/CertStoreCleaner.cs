@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.Tasks;
@@ -109,6 +110,108 @@ public static class CertStoreCleaner
 
         Report(log, removed, victims.Count, "历史根 CA 证书", "当前用户根证书存储");
         return removed;
+    }
+
+    /// <summary>
+    /// 删除「本机」中间 CA 存储里的本项目历史证书，保留当前在用的那几张。
+    ///
+    /// 为什么单独处理：早期以管理员身份安装时，中间 CA 被写进了机器级存储。
+    /// 当前用户删除机器级证书会被拒绝，`GetLocalMachineThumbprints` 又把这些同名证书
+    /// 从用户级清理里排除，结果就是历史残留永远清不掉——多套同名中间 CA 会让链构建
+    /// 选错签发者（历史事故：所有 HTTPS 握手一起挂）。提权时顺手清掉，否则只告警。
+    /// </summary>
+    public static int CleanMachineIntermediateStore(LogBus? log, params string?[] keepThumbprints)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        if (!IsElevated())
+        {
+            var stale = CountMatching(StoreLocation.LocalMachine, StoreName.CertificateAuthority, keepThumbprints);
+            if (stale > 0)
+            {
+                log?.Warn($"本机信任区还有 {stale} 张历史中间 CA 证书，需以管理员身份运行 --clean-certs 才能清理");
+            }
+
+            return 0;
+        }
+
+        var keep = ToSet(keepThumbprints);
+        try
+        {
+            using var store = new X509Store(StoreName.CertificateAuthority, StoreLocation.LocalMachine);
+            store.Open(OpenFlags.ReadWrite);
+            var victims = store.Certificates
+                .Where(certificate => MatchesSubject(certificate.Subject) && !keep.Contains(certificate.Thumbprint))
+                .ToList();
+
+            var removed = 0;
+            foreach (var victim in victims)
+            {
+                var thumbprint = victim.Thumbprint;
+                try
+                {
+                    store.Remove(victim);
+                }
+                catch (CryptographicException)
+                {
+                    // 个别系统连提权写入也拒绝，回查判定即可
+                }
+                finally
+                {
+                    victim.Dispose();
+                }
+
+                if (!Contains(StoreName.CertificateAuthority, thumbprint, StoreLocation.LocalMachine))
+                {
+                    removed++;
+                }
+            }
+
+            Report(log, removed, victims.Count, "历史中间 CA 证书", "本机 CA 存储");
+            return removed;
+        }
+        catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            log?.Warn($"清理本机中间 CA 存储失败：{ex.Message}");
+            return 0;
+        }
+    }
+
+    private static int CountMatching(StoreLocation location, StoreName name, string?[] keepThumbprints)
+    {
+        var keep = ToSet(keepThumbprints);
+        try
+        {
+            using var store = new X509Store(name, location);
+            store.Open(OpenFlags.ReadOnly);
+            return store.Certificates.Count(certificate => MatchesSubject(certificate.Subject) && !keep.Contains(certificate.Thumbprint));
+        }
+        catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return 0;
+        }
+    }
+
+    private static bool IsElevated()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return new System.Security.Principal.WindowsPrincipal(identity)
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool DeleteWithCertutil(string storeName, string thumbprint)
@@ -261,10 +364,13 @@ public static class CertStoreCleaner
 
     /// <summary>删除后回查：只有当前用户存储里确实找不到这张证书，才算清理成功。</summary>
     private static bool Contains(StoreName storeName, string thumbprint)
+        => Contains(storeName, thumbprint, StoreLocation.CurrentUser);
+
+    private static bool Contains(StoreName storeName, string thumbprint, StoreLocation location)
     {
         try
         {
-            using var store = new X509Store(storeName, StoreLocation.CurrentUser);
+            using var store = new X509Store(storeName, location);
             store.Open(OpenFlags.ReadOnly);
             return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Count > 0;
         }

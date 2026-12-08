@@ -235,6 +235,23 @@ if (args.Contains("--restore-hosts"))
     }
 }
 
+if (args.Contains("--clean-certs"))
+{
+    try
+    {
+        var removed = runtime.Certs.PurgeStaleStoreCertificates();
+        Console.WriteLine(removed > 0
+            ? $"已清理 {removed} 张历史中间证书（保留当前在用的那套）"
+            : "没有需要清理的历史中间证书");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"清理证书失败：{ex.Message}");
+        return 1;
+    }
+}
+
 if (args.Contains("--install-ca"))
 {
     try
@@ -395,6 +412,7 @@ static void PrintHelp()
           tongtu-cli --apply-hosts              写入 hosts（需管理员/root）
           tongtu-cli --restore-hosts            还原 hosts
           tongtu-cli --install-ca               安装自签 CA 到当前用户信任区
+          tongtu-cli --clean-certs              清理信任区里本项目的历史中间证书
 
         可选参数：
           --config <path>           指定配置文件

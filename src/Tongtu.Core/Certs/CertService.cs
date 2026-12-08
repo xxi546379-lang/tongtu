@@ -67,6 +67,9 @@ public sealed class CertService : IDisposable
         }
     }
 
+    /// <summary>最近一次信任区自净的结果说明；构造阶段日志通道可能还没接上，由启动流程统一补打。</summary>
+    public string? LastStoreCleanupMessage { get; private set; }
+
     public CertService(
         string certDir,
         LogBus log,
@@ -124,11 +127,40 @@ public sealed class CertService : IDisposable
             // 访问 Value 会触发首次创建，确保保留的是本次真正要用的那一套
             var keepRoot = root.Value.Thumbprint;
             var keepIntermediate = intermediate.Value.Thumbprint;
-            CertStoreCleaner.CleanIntermediateStore(log, keepRoot, keepIntermediate);
+            var removed = CertStoreCleaner.CleanIntermediateStore(log, keepRoot, keepIntermediate);
+            removed += CertStoreCleaner.CleanMachineIntermediateStore(log, keepRoot, keepIntermediate);
+            // 结果必须落地：否则「有没有自净、清了几张」在日志里完全不可见，
+            // 残留的第二套中间证书会一直躺着，直到链构建选错签发者。
+            LastStoreCleanupMessage = removed > 0
+                ? $"证书库自净：清理 {removed} 张历史中间 CA 证书"
+                : "证书库自净：无历史中间 CA 残留";
+            log.Info(LastStoreCleanupMessage);
         }
         catch (Exception ex)
         {
             log.Warn($"证书库自净跳过：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 手动清理信任区里本项目的历史证书（不避让其他实例），只处理可直接写入的中间 CA 存储。
+    /// 用于历史残留已经堆起来、又因为「其他实例在运行」而一直被自净跳过的情况。
+    /// </summary>
+    public int PurgeStaleStoreCertificates()
+    {
+        try
+        {
+            var keepRoot = root.Value.Thumbprint;
+            var keepIntermediate = intermediate.Value.Thumbprint;
+            var removed = CertStoreCleaner.CleanIntermediateStore(log, keepRoot, keepIntermediate);
+            // 机器级存储里的历史证书当前用户删不掉，提权时才处理（安装器早期版本会写进去）
+            removed += CertStoreCleaner.CleanMachineIntermediateStore(log, keepRoot, keepIntermediate);
+            return removed;
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"清理历史中间证书失败：{ex.Message}");
+            return 0;
         }
     }
 
