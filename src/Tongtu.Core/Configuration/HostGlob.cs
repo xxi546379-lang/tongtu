@@ -3,8 +3,12 @@ using System.Text.RegularExpressions;
 namespace Tongtu.Core.Configuration;
 
 /// <summary>
-/// 主机名通配表达式：<c>*</c> 匹配除点号外的 0 到多个字符。
+/// 主机名通配表达式：<c>*</c> 匹配 0 到多个字符（含点号，即多级子域）。
 /// 排序时精确域名优先于通配域名，段数越多越靠前。
+/// v3（2026-12-08）：原先 <c>*</c> 匹配 <c>[^.]*</c>，只能覆盖一级子域，
+/// <c>education.github.com</c>、<c>central.github.com</c> 这类两级子域命中不到
+/// <c>*.github.com</c> 规则，落回默认规则后被上游默认证书（*.actions.githubusercontent.com）
+/// 卡死成 502。改为允许匹配点号。
 /// </summary>
 public sealed class HostGlob : IComparable<HostGlob>
 {
@@ -14,7 +18,7 @@ public sealed class HostGlob : IComparable<HostGlob>
     public HostGlob(string pattern)
     {
         this.pattern = pattern ?? string.Empty;
-        var escaped = Regex.Escape(this.pattern).Replace(@"\*", "[^.]*");
+        var escaped = Regex.Escape(this.pattern).Replace(@"\*", ".*");
         matcher = new Regex($"^{escaped}$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     }
 

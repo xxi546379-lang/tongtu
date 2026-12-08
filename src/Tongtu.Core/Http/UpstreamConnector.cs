@@ -148,6 +148,59 @@ public sealed class UpstreamConnector
         bool useTls,
         CancellationToken token)
     {
+        var targetHost = GetTargetHost(host, config, address);
+        if (!useTls)
+        {
+            return await ConnectPlainAsync(address, port, token).ConfigureAwait(false);
+        }
+
+        try
+        {
+            return await ConnectTlsAsync(address, port, host, config, targetHost, token).ConfigureAwait(false);
+        }
+        catch (AuthenticationException) when (!string.Equals(targetHost, host, StringComparison.OrdinalIgnoreCase))
+        {
+            // 无 SNI 连边缘节点时，节点可能回落到兄弟站点的默认证书（实测 education.github.com
+            // 拿到的是 *.actions.githubusercontent.com），名称校验必然失败。带原域名 SNI 重试一次。
+            return await ConnectTlsAsync(address, port, host, config, host, token).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<Stream> ConnectPlainAsync(IPAddress address, int port, CancellationToken token)
+    {
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeoutSource.CancelAfter(connectTimeout);
+
+        Socket? socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+        };
+
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(address, port), timeoutSource.Token).ConfigureAwait(false);
+            var network = new NetworkStream(socket, ownsSocket: true);
+            socket = null;
+            return network;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{address}:{port} 连接超时");
+        }
+        finally
+        {
+            socket?.Dispose();
+        }
+    }
+
+    private async Task<Stream> ConnectTlsAsync(
+        IPAddress address,
+        int port,
+        string host,
+        RouteRule config,
+        string targetHost,
+        CancellationToken token)
+    {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeoutSource.CancelAfter(connectTimeout);
 
@@ -163,18 +216,13 @@ public sealed class UpstreamConnector
             var network = new NetworkStream(socket, ownsSocket: true);
             socket = null;
 
-            if (!useTls)
-            {
-                return network;
-            }
-
             var ssl = new SslStream(network, leaveInnerStreamOpen: false);
             try
             {
                 await ssl.AuthenticateAsClientAsync(
                     new SslClientAuthenticationOptions
                     {
-                        TargetHost = GetTargetHost(host, config, address),
+                        TargetHost = targetHost,
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                         RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
@@ -199,7 +247,6 @@ public sealed class UpstreamConnector
             socket?.Dispose();
         }
     }
-
     public static string GetTargetHost(string host, RouteRule config, IPAddress address)
     {
         var value = config.ResolveSni().Render(host, address);
