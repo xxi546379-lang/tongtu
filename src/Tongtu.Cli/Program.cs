@@ -9,6 +9,20 @@ using Tongtu.Core.DomainResolve;
 
 Console.OutputEncoding = Encoding.UTF8;
 
+// 需要取值的开关如果落在最后一个参数（后面什么都没跟），旧逻辑会静默当成「没传」，
+// 用户以为改了端口其实没改。这里直接报错，避免把配置误判当成功。
+// --check-update 不在其中：它后面不跟参数是合法用法（表示用配置里的更新源）。
+var valueFlags = new HashSet<string>(StringComparer.Ordinal)
+{
+    "--config", "--resolve", "--http-port", "--https-port", "--ssh-port", "--git-port",
+    "--connect-port", "--inspect-interval", "--sniff-timeout", "--https-backend-port", "--ssh443-port",
+};
+if (args.Length > 0 && valueFlags.Contains(args[^1]))
+{
+    Console.WriteLine($"参数 {args[^1]} 缺少取值（例如 {args[^1]} <值>）。用 --help 查看用法。");
+    return 2;
+}
+
 if (args.Contains("--runtime-id"))
 {
     Console.WriteLine(PlatformDetector.CurrentRuntimeId);
@@ -437,7 +451,9 @@ static void PrintHelp()
 
 static string? GetValue(string[] args, string name)
 {
-    for (var i = 0; i < args.Length - 1; i++)
+    // 从后往前找：同名开关重复出现时以最后一个为准（命令行惯例，也方便覆盖别名脚本里的旧值）。
+    // 旧写法从前取第一个，叠加配置后会出现「明明传了新端口，实际仍用旧端口」的错觉。
+    for (var i = args.Length - 2; i >= 0; i--)
     {
         if (args[i] == name)
         {
