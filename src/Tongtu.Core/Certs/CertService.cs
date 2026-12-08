@@ -29,6 +29,7 @@ public sealed class CertService : IDisposable
 
     private readonly LogBus log;
     private readonly DomainRuleTable? rules;
+    private readonly string certDir;
     private readonly bool allowLocalhost;
     private readonly int cacheCapacity;
     private readonly Lazy<X509Certificate2> root;
@@ -80,6 +81,7 @@ public sealed class CertService : IDisposable
     {
         this.log = log;
         this.rules = rules;
+        this.certDir = certDir;
         this.cacheCapacity = cacheCapacity <= 0 ? 256 : cacheCapacity;
         this.allowLocalhost = allowLocalhost;
         Directory.CreateDirectory(certDir);
@@ -514,15 +516,31 @@ public sealed class CertService : IDisposable
             {
                 // 已经弹过一次框，不再回退 CryptoAPI，否则会二次弹窗。
                 log.Warn("根 CA 安装等待系统弹窗确认，20 秒内未确认");
-                return "根 CA 等待确认：请在系统“安全警告”里点“是”，或稍后点“安装证书”重试";
+                return PendingConfirmationMessage;
             }
 
             // certutil 不可用（缺失或非零退出）时才回退 CryptoAPI，界面里最多弹一次确认框。
-            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
-            store.Open(OpenFlags.ReadWrite);
-            store.Add(publicCert);
-            log.Info("根 CA 已通过 CryptoAPI 安装到当前用户根证书存储");
-            return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
+            try
+            {
+                using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+                store.Open(OpenFlags.ReadWrite);
+                store.Add(publicCert);
+
+                // CryptoAPI 写入同样可能被确认框取消成静默 no-op，回查一遍再报结果。
+                if (WaitUntilTrusted(publicCert.Thumbprint))
+                {
+                    log.Info("根 CA 已通过 CryptoAPI 安装到当前用户根证书存储");
+                    return "根 CA 已安装到当前用户“受信任的根证书颁发机构”（Firefox 需单独导入）";
+                }
+
+                log.Warn("CryptoAPI 写入根存储后回查不到证书");
+                return PendingConfirmationMessage;
+            }
+            catch (Exception ex)
+            {
+                log.Warn($"通过 CryptoAPI 写入根存储失败：{ex.Message}");
+                return $"根 CA 安装失败：{ex.Message}；请点「安装证书」重试，或以管理员身份运行";
+            }
         }
 
         if (OperatingSystem.IsMacOS())
@@ -531,6 +549,69 @@ public sealed class CertService : IDisposable
         }
 
         return $"请手动执行：sudo cp \"{CaCertPath}\" /usr/local/share/ca-certificates/tongtu.crt && sudo update-ca-certificates";
+    }
+
+    /// <summary>根 CA 已进信任区后，再按指纹清掉同名的历史根。</summary>
+    private const string PendingConfirmationMessage =
+        "根 CA 等待确认：请在系统“安全警告”里点“是”，或稍后点“安装证书”重试";
+
+    /// <summary>上次自动装根 CA 卡在系统确认框时留下的标记文件，用来免掉每次启动的 20 秒空等。</summary>
+    private string PendingInstallMarker => Path.Combine(certDir, "ca-install-pending.txt");
+
+    private bool IsInstallPending()
+    {
+        try
+        {
+            if (!File.Exists(PendingInstallMarker))
+            {
+                return false;
+            }
+
+            var parts = File.ReadAllText(PendingInstallMarker).Trim().Split('|');
+            if (parts.Length != 2 || !long.TryParse(parts[1], out var ticks))
+            {
+                return false;
+            }
+
+            // 换过一套 CA（数据目录被清过）就不再沿用旧标记。
+            if (!string.Equals(parts[0], GetCaCertificate().Thumbprint, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var marked = new DateTime(ticks, DateTimeKind.Utc);
+            return DateTime.UtcNow - marked < TimeSpan.FromHours(24);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private void MarkInstallPending()
+    {
+        try
+        {
+            File.WriteAllText(
+                PendingInstallMarker,
+                $"{GetCaCertificate().Thumbprint}|{DateTime.UtcNow.Ticks}");
+        }
+        catch (Exception ex)
+        {
+            log.Detail($"写入根 CA 待确认标记失败：{ex.Message}");
+        }
+    }
+
+    private void ClearInstallPending()
+    {
+        try
+        {
+            File.Delete(PendingInstallMarker);
+        }
+        catch (Exception)
+        {
+            // 标记删不掉只会导致下次少弹一次框，不影响信任判定。
+        }
     }
 
     /// <summary>
@@ -548,16 +629,31 @@ public sealed class CertService : IDisposable
         var alreadyTrusted = IsCaInstalled();
         if (!alreadyTrusted)
         {
-            InstallCa();
+            // 上一次启动时确认框没人点（无头启动、用户拒绝），这里已经知道结果，
+            // 再起一次 certutil 只会让启动再白等 20 秒并弹一次框。
+            if (IsInstallPending())
+            {
+                return PendingConfirmationMessage;
+            }
+
+            var message = InstallCa();
+            // 系统确认框没人点“是”（无头/常驻/用户取消）时，证书根本没进信任区。
+            // 这里必须回查真实结果，否则会向用户谎报“已安装”，浏览器随后仍报证书错误。
+            if (!IsCaInstalled())
+            {
+                MarkInstallPending();
+                log.Warn("根 CA 未进入受信任根存储，HTTPS 将被判定为不受信任");
+                return message;
+            }
+
+            ClearInstallPending();
         }
 
         // 别的实例可能正在用另一套数据目录的根证书。把它当历史残留清掉，
         // 对方正在服务的 HTTPS 会立即变成“不受信任”。有实例在跑时这轮不动证书。
         if (OtherInstanceRunning())
         {
-            return alreadyTrusted
-                ? "根 CA 已受信任（检测到其他实例在运行，跳过历史根证书清理）"
-                : "根 CA 已自动安装到当前用户根存储（检测到其他实例，跳过历史根证书清理）";
+            return "根 CA 已受信任（检测到其他实例在运行，跳过历史根证书清理）";
         }
 
         // 只保留本次正在使用的根证书，其余同名历史根全部清掉（多一张就多一份可签发任意 HTTPS 的能力）
@@ -568,7 +664,7 @@ public sealed class CertService : IDisposable
             return $"根 CA 已受信任，并清理 {removed} 张历史根证书";
         }
 
-        return alreadyTrusted ? "根 CA 已受信任" : "根 CA 已自动安装到当前用户根存储";
+        return "根 CA 已受信任";
     }
 
     /// <summary>
