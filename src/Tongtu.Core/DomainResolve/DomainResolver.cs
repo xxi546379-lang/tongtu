@@ -71,6 +71,9 @@ public sealed class DomainResolver
     private readonly ConcurrentDictionary<string, IpCacheEntry[]> snapshot = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> refreshing = new();
     private readonly SemaphoreSlim snapshotWriteLock = new(1, 1);
+
+    /// <summary>同域名快照条目的「读改写」互斥；落盘锁只管文件，管不住内存里的覆盖。</summary>
+    private readonly object snapshotMergeGate = new();
     private readonly Lazy<Task> snapshotLoader;
 
     public IpFailureCache Failures { get; } = new();
@@ -320,15 +323,21 @@ public sealed class DomainResolver
         }
 
         await EnsureSnapshotLoadedAsync();
-        var existing = snapshot.TryGetValue(host, out var entries) ? entries : Array.Empty<IpCacheEntry>();
-        // 只保留最近验证过的条目：巡检每次都会把该域名所有可用候选重新验一遍并逐条写入，
-        // 不过滤时间窗的话，早已失效的历史 IP 会永远留在快照里，下次启动继续被选中。
-        var cutoff = DateTimeOffset.UtcNow - ValidatedEntryTtl;
-        var list = existing
-            .Where(entry => entry.Validated && entry.Address != address.ToString() && entry.At > cutoff)
-            .ToList();
-        list.Add(new IpCacheEntry(address.ToString(), Math.Max(0, latencyMs), DateTimeOffset.UtcNow, Validated: true));
-        snapshot[host] = list.OrderBy(entry => entry.Ms).Take(6).ToArray();
+        // 同一域名可能被巡检复验与首字节成功两条路径并发写入，必须把
+        // 「读旧数组 → 合并 → 写回」整段串行化，否则后写会把先写的已验证 IP 覆盖掉。
+        lock (snapshotMergeGate)
+        {
+            var existing = snapshot.TryGetValue(host, out var entries) ? entries : Array.Empty<IpCacheEntry>();
+            // 只保留最近验证过的条目：巡检每次都会把该域名所有可用候选重新验一遍并逐条写入，
+            // 不过滤时间窗的话，早已失效的历史 IP 会永远留在快照里，下次启动继续被选中。
+            var cutoff = DateTimeOffset.UtcNow - ValidatedEntryTtl;
+            var list = existing
+                .Where(entry => entry.Validated && entry.Address != address.ToString() && entry.At > cutoff)
+                .ToList();
+            list.Add(new IpCacheEntry(address.ToString(), Math.Max(0, latencyMs), DateTimeOffset.UtcNow, Validated: true));
+            snapshot[host] = list.OrderBy(entry => entry.Ms).Take(6).ToArray();
+        }
+
         await PersistSnapshotAsync();
     }
 
@@ -344,21 +353,24 @@ public sealed class DomainResolver
         }
 
         await EnsureSnapshotLoadedAsync();
-        if (!snapshot.TryGetValue(host, out var entries))
+        lock (snapshotMergeGate)
         {
-            return;
-        }
+            if (!snapshot.TryGetValue(host, out var entries))
+            {
+                return;
+            }
 
-        var remaining = entries
-            .Where(entry => entry.Address != address.ToString())
-            .ToArray();
-        if (remaining.Length == 0)
-        {
-            snapshot.TryRemove(host, out _);
-        }
-        else
-        {
-            snapshot[host] = remaining;
+            var remaining = entries
+                .Where(entry => entry.Address != address.ToString())
+                .ToArray();
+            if (remaining.Length == 0)
+            {
+                snapshot.TryRemove(host, out _);
+            }
+            else
+            {
+                snapshot[host] = remaining;
+            }
         }
 
         await PersistSnapshotAsync();

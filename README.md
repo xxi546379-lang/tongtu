@@ -7,7 +7,7 @@ GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、
 - SNI 策略：可关闭 SNI、按主机名发送或使用自定义表达式。
 - 解析链路：DoH 优先，plain DNS 与固定 IP 回退，失败 IP 进入缓存排除。
 - 本地 MITM：为命中域名签发本地证书，支持证书缓存与 localhost 放行。
-- 正向代理：HTTP CONNECT 代理端口，可配合系统代理使用。
+- 正向代理：HTTP CONNECT 代理端口，可配合系统代理使用。默认只放行加速清单内的域名（`ConnectAllowUnlisted=false`），清单外站点在 CONNECT 阶段直接 403；确实需要全站代理时把它置为 `true`。
 - 转发：SSH 原始 TCP、Git 协议（9418，GitHub 已关闭该协议，默认关闭）、443 首包分流。
 - 巡检：定期探测核心域名可用性，自动修复 hosts 条目。
 - 日志：运行、连接失败、故障、原生崩溃 minidump 分类落盘。

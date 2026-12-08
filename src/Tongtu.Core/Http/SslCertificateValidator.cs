@@ -53,6 +53,22 @@ public static class SslCertificateValidator
             return true;
         }
 
-        return dnsName.StartsWith('*') && host.EndsWith(dnsName[1..], StringComparison.OrdinalIgnoreCase);
+        // RFC 6125：通配符只允许 "*." 形式，且只覆盖一个标签。
+        // 早期实现是 StartsWith('*') + EndsWith(suffix)，会放过三种越级匹配：
+        // "*"（空后缀 → 任意主机通过）、"*github.com"（前缀拼接域名）、
+        // "*.github.com" 对 a.b.github.com（跨两级子域）。
+        if (dnsName.Length < 3 || !dnsName.StartsWith("*.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var suffix = dnsName[1..];
+        if (!host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) || host.Length <= suffix.Length)
+        {
+            return false;
+        }
+
+        // 去掉后缀后剩下的必须刚好是一个标签，不能再含点
+        return !host[..^suffix.Length].Contains('.');
     }
 }

@@ -413,6 +413,9 @@ static void PrintHelp()
           tongtu-cli --restore-hosts            还原 hosts
           tongtu-cli --install-ca               安装自签 CA 到当前用户信任区
           tongtu-cli --clean-certs              清理信任区里本项目的历史中间证书
+          tongtu-cli --resolve <域名>           三路解析对比（DoH / 传统 DNS / 系统 DNS）
+          tongtu-cli --check-update [url]       检查更新清单，可加 --download-update 下载校验
+          tongtu-cli --runtime-id               输出运行时标识
 
         可选参数：
           --config <path>           指定配置文件

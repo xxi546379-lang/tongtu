@@ -755,31 +755,55 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         timeoutSource.CancelAfter(PreflightTimeout);
         try
         {
+            if (port == 443)
+            {
+                var targetHost = UpstreamConnector.GetTargetHost(host, config, address);
+                try
+                {
+                    return await ProbeTlsAsync(host, port, config, address, targetHost, timeoutSource.Token);
+                }
+                catch (System.Security.Authentication.AuthenticationException)
+                    when (!string.Equals(targetHost, host, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 伪装 SNI 时节点可能回兄弟站点的默认证书，而回调按原始域名比对 SAN，
+                    // 口径错位会把可用节点误判为不可用。补一次原始域名 SNI 复验。
+                    return await ProbeTlsAsync(host, port, config, address, host, timeoutSource.Token);
+                }
+            }
+
             using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
             await socket.ConnectAsync(new IPEndPoint(address, port), timeoutSource.Token);
             using var network = new NetworkStream(socket, ownsSocket: false);
-
-            if (port == 443)
-            {
-                using var ssl = new SslStream(network, leaveInnerStreamOpen: false);
-                await ssl.AuthenticateAsClientAsync(
-                    new SslClientAuthenticationOptions
-                    {
-                        TargetHost = UpstreamConnector.GetTargetHost(host, config, address),
-                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                        RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                            SslCertificateValidator.Validate(host, config, certificate, errors),
-                    },
-                    timeoutSource.Token);
-                return await ValidateGetResponseAsync(ssl, host, timeoutSource.Token);
-            }
-
             return await ValidateGetResponseAsync(network, host, timeoutSource.Token);
         }
         catch (Exception)
         {
             return false;
         }
+    }
+
+    private async Task<bool> ProbeTlsAsync(
+        string host,
+        int port,
+        RouteRule config,
+        IPAddress address,
+        string targetHost,
+        CancellationToken cancellationToken)
+    {
+        using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        await socket.ConnectAsync(new IPEndPoint(address, port), cancellationToken);
+        using var network = new NetworkStream(socket, ownsSocket: false);
+        using var ssl = new SslStream(network, leaveInnerStreamOpen: false);
+        await ssl.AuthenticateAsClientAsync(
+            new SslClientAuthenticationOptions
+            {
+                TargetHost = targetHost,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
+                    SslCertificateValidator.Validate(host, config, certificate, errors),
+            },
+            cancellationToken);
+        return await ValidateGetResponseAsync(ssl, host, cancellationToken);
     }
 
     private static async Task<bool> ValidateGetResponseAsync(Stream stream, string host, CancellationToken cancellationToken)

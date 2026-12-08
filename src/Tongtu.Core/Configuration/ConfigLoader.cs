@@ -133,6 +133,10 @@ public static class ConfigLoader
         }
     }
 
+    /// <summary>端口越界时回落到默认值，而不是带着非法端口去绑定。</summary>
+    private static int ClampPort(int value, int fallback)
+        => value is >= 1 and <= 65535 ? value : fallback;
+
     private static TongtuOptions? TryLoad(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
@@ -189,6 +193,24 @@ public static class ConfigLoader
         if (options.ConnectProxyPort <= 0)
         {
             options.ConnectProxyPort = 38457;
+        }
+
+        // 端口与超时统一在这里钳制：CLI 的参数解析只做 int.TryParse，
+        // -1 / 70000 / 0 会一路传到绑定阶段才炸，报错信息完全不指向参数本身。
+        options.HttpPort = ClampPort(options.HttpPort, 80);
+        options.HttpsPort = ClampPort(options.HttpsPort, 443);
+        options.SshPort = ClampPort(options.SshPort, 22);
+        options.SshTargetPort = ClampPort(options.SshTargetPort, 22);
+        options.GitPort = ClampPort(options.GitPort, 9418);
+        options.GitTargetPort = ClampPort(options.GitTargetPort, 9418);
+        options.SshOver443Port = ClampPort(options.SshOver443Port, 443);
+        options.HttpsBackendPort = ClampPort(options.HttpsBackendPort, 18443);
+        options.SshOver443UpstreamPort = ClampPort(options.SshOver443UpstreamPort, 443);
+        options.ConnectProxyPort = ClampPort(options.ConnectProxyPort, 38457);
+
+        if (options.ProtocolSniffTimeoutMs is < 100 or > 10_000)
+        {
+            options.ProtocolSniffTimeoutMs = 1000;
         }
 
         if (options.InspectionIntervalSeconds < 30)

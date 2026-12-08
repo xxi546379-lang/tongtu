@@ -28,17 +28,44 @@ public static class CertStoreCleaner
     /// </summary>
     private static readonly string[] SubjectMarkers = ["Tongtu", "FastGithub.Next"];
 
-    private static bool MatchesSubject(string subject)
+    private static bool MatchesCertificate(X509Certificate2 certificate)
     {
+        // 只按 Subject 子串匹配太宽：任何名字里带 "Tongtu" 的第三方证书都会被删，而删除不可逆。
+        // 收紧为「确实是一张 CA 证书」且「CN 以本项目品牌名开头」。
+        if (!IsCaCertificate(certificate))
+        {
+            return false;
+        }
+
+        string commonName;
+        try
+        {
+            commonName = certificate.GetNameInfo(X509NameType.SimpleName, forIssuer: false) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(commonName))
+            {
+                commonName = certificate.Subject;
+            }
+        }
+        catch (CryptographicException)
+        {
+            commonName = certificate.Subject;
+        }
+
         foreach (var marker in SubjectMarkers)
         {
-            if (subject.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            if (commonName.StartsWith(marker, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private static bool IsCaCertificate(X509Certificate2 certificate)
+    {
+        var constraints = certificate.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+        return constraints is { CertificateAuthority: true };
     }
 
     /// <summary>
@@ -83,7 +110,7 @@ public static class CertStoreCleaner
             store.Open(OpenFlags.ReadOnly);
             foreach (var certificate in store.Certificates)
             {
-                if (MatchesSubject(certificate.Subject)
+                if (MatchesCertificate(certificate)
                     && !keep.Contains(certificate.Thumbprint)
                     && !machineOwned.Contains(certificate.Thumbprint))
                 {
@@ -144,7 +171,7 @@ public static class CertStoreCleaner
             using var store = new X509Store(StoreName.CertificateAuthority, StoreLocation.LocalMachine);
             store.Open(OpenFlags.ReadWrite);
             var victims = store.Certificates
-                .Where(certificate => MatchesSubject(certificate.Subject) && !keep.Contains(certificate.Thumbprint))
+                .Where(certificate => MatchesCertificate(certificate) && !keep.Contains(certificate.Thumbprint))
                 .ToList();
 
             var removed = 0;
@@ -187,7 +214,7 @@ public static class CertStoreCleaner
         {
             using var store = new X509Store(name, location);
             store.Open(OpenFlags.ReadOnly);
-            return store.Certificates.Count(certificate => MatchesSubject(certificate.Subject) && !keep.Contains(certificate.Thumbprint));
+            return store.Certificates.Count(certificate => MatchesCertificate(certificate) && !keep.Contains(certificate.Thumbprint));
         }
         catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
@@ -274,7 +301,7 @@ public static class CertStoreCleaner
             var victims = new List<X509Certificate2>();
             foreach (var certificate in store.Certificates)
             {
-                if (MatchesSubject(certificate.Subject)
+                if (MatchesCertificate(certificate)
                     && !keep.Contains(certificate.Thumbprint)
                     && !machineOwned.Contains(certificate.Thumbprint))
                 {
