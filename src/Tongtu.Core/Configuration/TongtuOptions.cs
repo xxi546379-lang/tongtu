@@ -157,6 +157,9 @@ public sealed class TongtuOptions
     /// <summary>自定义 hosts 文件路径，仅用于测试或特殊环境。</summary>
     public string? HostsPath { get; set; }
 
+    /// <summary>界面主题：false=深色（默认），true=浅色。只影响界面，与代理运行无关。</summary>
+    public bool LightTheme { get; set; }
+
     /// <summary>是否记录运行日志（启动、端口、巡检、更新等常规过程）。</summary>
     public bool LogRuntime { get; set; } = true;
 

@@ -40,6 +40,8 @@ public partial class MainWindow : Window
         // 曲线数据由 ViewModel 每秒推一次，直接喂给自绘控件，避免额外的绑定开销
         viewModel.TrafficUpdated += OnTrafficUpdated;
         viewModel.ThemeChanged += OnThemeChanged;
+        // 构造期就把持久化的主题应用上，避免先闪一下深色再切浅色。
+        OnThemeChanged(viewModel.IsLightTheme);
 
         Opened += OnOpened;
 

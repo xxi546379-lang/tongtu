@@ -213,6 +213,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             if (SetField(ref isLightTheme, value))
             {
+                runtime.Options.LightTheme = value;
+                if (!ConfigLoader.Save(runtime.Options))
+                {
+                    runtime.Log.Warn("主题偏好写入配置文件失败：下次启动会回到深色");
+                }
+
                 ThemeChanged?.Invoke(value);
             }
         }
@@ -327,6 +333,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
 
             runtime.Options.EnableInspection = value;
+            // 巡检开关同样要落盘，否则关掉后下次启动又自动巡检
+            if (!ConfigLoader.Save(runtime.Options))
+            {
+                runtime.Log.Warn("自动巡检开关写入配置失败：重启后可能回到上次状态");
+            }
+
             if (value)
             {
                 if (runtime.Server.IsRunning)
@@ -537,8 +549,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (value && !runtime.Options.ConnectAllowUnlisted)
             {
                 runtime.Options.ConnectAllowUnlisted = true;
-                ConfigLoader.Save(runtime.Options);
                 runtime.Log.Info("正向代理已放行清单外域名：系统代理下非 GitHub 站点将经本机直连转发");
+            }
+
+            // 开、关都要落盘：原来只在“开启且需要放行”时保存，
+            // 关闭后配置里仍是 true，下次启动会自动又开起来。
+            if (!ConfigLoader.Save(runtime.Options))
+            {
+                runtime.Log.Warn("正向代理开关写入配置失败：重启后可能回到上次状态");
             }
 
             // 流量页的说明文字跟着模式走：hosts 直连时流量不经过本程序，一直是 0，
@@ -612,6 +630,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public MainViewModel()
     {
         runtime = AppRuntime.Create();
+        // 主题偏好随配置持久化：上次选了浅色，重启后仍是浅色。
+        isLightTheme = runtime.Options.LightTheme;
         // 文件订阅必须早于启动自检：自愈阶段的 WARN/ERROR 也要落盘，
         // 否则崩溃后第一次启动的证据只留在内存快照，打包诊断包时看不到。
         runtime.Log.Written += LogFile.Append;
