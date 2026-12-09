@@ -1,0 +1,42 @@
+Tongtu 0.3.0 — 第三方组件许可声明
+====================================
+
+本产品自包含分发，内含以下第三方组件及其运行时。各组件版权归其权利人所有，
+许可条款如下；完整许可文本可通过对应链接查阅。
+
+一、直接引用的 NuGet 组件
+-------------------------
+
+| 组件 | 版本 | 许可 | 许可链接 / 源码 |
+|---|---|---|---|
+| Avalonia（Avalonia / Avalonia.Desktop / Avalonia.Themes.Fluent） | 11.2.3 | MIT | https://github.com/AvaloniaUI/Avalonia |
+| Yarp.ReverseProxy | 2.2.0 | MIT | https://github.com/microsoft/reverse-proxy |
+| DnsClient | 1.7.0 | Apache-2.0 | https://github.com/MichaCo/DnsClient.NET |
+
+二、传递依赖（经 Avalonia.Skia 引入）
+------------------------------------
+
+| 组件 | 版本 | 许可 | 许可链接 / 源码 |
+|---|---|---|---|
+| SkiaSharp | 2.88.9 | MIT | https://github.com/mono/SkiaSharp |
+| HarfBuzzSharp | 7.3.0.3 | MIT | https://github.com/harfbuzz/harfbuzzsharp |
+
+三、运行时
+----------
+
+| 组件 | 许可 | 说明 |
+|---|---|---|
+| .NET 8 运行时（Microsoft） | MIT | 自包含包内捆绑的 .NET 运行时与基础类库，版权归 Microsoft Corporation |
+
+四、许可要点
+------------
+
+- MIT 许可：https://licenses.nuget.org/MIT
+  特此授权，免费向任何获得本软件副本的人授予使用、复制、修改、合并、发布、
+  分发、再许可和销售的权利，条件是在所有副本或实质部分中保留上述版权与
+  许可声明。本软件按“现状”提供，不提供任何明示或默示担保。
+
+- Apache-2.0 许可：https://www.apache.org/licenses/LICENSE-2.0
+  适用 DnsClient；再分发时保留其版权、商标与免责声明，修改部分需注明。
+
+- 本项目自身源码与二进制归档均随附 MIT 许可文本（见 LICENSE）。

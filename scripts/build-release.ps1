@@ -32,6 +32,13 @@ $pkgDir  = Join-Path $outDir "pkg"
 $projCli    = Join-Path $root "src\Tongtu.Cli\Tongtu.Cli.csproj"
 $projApp    = Join-Path $root "src\Tongtu.App\Tongtu.App.csproj"
 $projRes    = Join-Path $root "src\Tongtu.Resident\Tongtu.Resident.csproj"
+$licenseFile = Join-Path $root "LICENSE"
+$noticesFile = Join-Path $root "THIRD-PARTY-NOTICES.txt"
+
+function Copy-LegalDocs([string]$dir) {
+    Copy-Item $licenseFile $dir
+    Copy-Item $noticesFile $dir
+}
 
 if (-not $Version) {
     $props = Get-Content (Join-Path $root "Directory.Build.props") -Raw
@@ -69,6 +76,7 @@ function Publish-Cli([string]$rid) {
     Write-Host "[publish] CLI $rid"
     dotnet publish $projCli -r $rid @publishCommon -o $dest
     if ($LASTEXITCODE -ne 0) { throw "CLI $rid 发布失败" }
+    Copy-LegalDocs $dest
 }
 
 # 1. 各 RID CLI
@@ -107,6 +115,7 @@ Copy-Item (Join-Path $staging "win-x64\gui\Tongtu.exe") $winX64Stage
 Copy-Item (Join-Path $staging "win-x64\Tongtu.Cli.exe") $winX64Stage
 Copy-Item (Join-Path $staging "win-x64\resident\Tongtu.Resident.exe") $winX64Stage
 Copy-Item (Join-Path $staging "win-x64\appsettings.json") $winX64Stage
+Copy-LegalDocs $winX64Stage
 $zipWinX64 = "tongtu-$Version-win-x64.zip"
 Compress-Archive -Path (Join-Path $winX64Stage "*") -DestinationPath (Join-Path $outDir $zipWinX64) -CompressionLevel Optimal
 Add-Archive $zipWinX64 "A" "win-x64" "windows 桌面/CLI/常驻"
@@ -117,6 +126,7 @@ foreach ($rid in @("win-x86", "win-arm64")) {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item (Join-Path $staging "$rid\Tongtu.Cli.exe") $stage
     Copy-Item (Join-Path $staging "$rid\appsettings.json") $stage
+    Copy-LegalDocs $stage
     $zip = "tongtu-cli-$Version-$rid.zip"
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $outDir $zip) -CompressionLevel Optimal
     Add-Archive $zip "A" $rid "CLI"
@@ -128,6 +138,7 @@ foreach ($rid in @("linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item (Join-Path $staging "$rid\Tongtu.Cli") $stage
     Copy-Item (Join-Path $staging "$rid\appsettings.json") $stage
+    Copy-LegalDocs $stage
     $tgz = "tongtu-cli-$Version-$rid.tar.gz"
     tar -C $stage -czf (Join-Path $outDir $tgz) .
     Add-Archive $tgz "A" $rid "CLI"
@@ -145,6 +156,7 @@ function Add-RuntimePayload([string]$baseDir, [string]$rid) {
     $exeName = if ($rid.StartsWith("win")) { "Tongtu.Cli.exe" } else { "Tongtu.Cli" }
     Copy-Item (Join-Path $staging "$rid\$exeName") $runtDir
     Copy-Item (Join-Path $staging "$rid\appsettings.json") $runtDir
+    Copy-LegalDocs $runtDir
 }
 
 # 4.1 已验证通用包
@@ -154,6 +166,7 @@ Copy-Item (Join-Path $staging "win-x64\gui\Tongtu.exe") $verified
 Copy-Item (Join-Path $staging "win-x64\Tongtu.Cli.exe") $verified
 Copy-Item (Join-Path $staging "win-x64\resident\Tongtu.Resident.exe") $verified
 Copy-Item (Join-Path $staging "win-x64\appsettings.json") $verified
+Copy-LegalDocs $verified
 foreach ($rid in $verifiedRuntimeRids) { Add-RuntimePayload $verified $rid }
 
 $verifiedManifest = [ordered]@{

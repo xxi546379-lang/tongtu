@@ -94,6 +94,8 @@ pwsh scripts/build-release.ps1
 
 > Alpine（musl）原生部署：基础 Alpine 镜像需先 `apk add --no-cache libstdc++ libgcc`，或直接使用 `mcr.microsoft.com/dotnet/runtime-deps:8.0-alpine` 一类已带原生 C++ 依赖的环境；缺依赖时二进制报 `__cxa_pure_virtual` / `std::exception` 等符号重定位失败（exit 127）。
 
+> 许可声明：所有归档根目录（以及通用包内各 `runtimes/<RID>/` 载荷目录）均随附 `LICENSE`（MIT）与 `THIRD-PARTY-NOTICES.txt`（第三方组件名称、版本、许可清单）。
+
 ## 安全与风险说明
 
 - 程序会在当前用户信任区安装一个**本地私有根 CA**，仅用于本地 MITM 解密；不向其他机器或第三方导出密钥。

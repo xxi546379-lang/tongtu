@@ -63,6 +63,10 @@ $body = @'
 - `SHA256SUMS.txt`：全部归档的 SHA256 清单（`sha256sum -c` / `Get-FileHash` 比对）。
 - `release-manifest.json`：机器可读清单（方案、RID、形态、状态、大小、SHA256）。
 
+## 许可声明
+
+各归档根目录（通用包各 `runtimes/<RID>/` 载荷目录）随附 `LICENSE`（MIT）与 `THIRD-PARTY-NOTICES.txt`（Avalonia / Yarp / DnsClient / SkiaSharp / HarfBuzzSharp / .NET 运行时许可清单）。
+
 > 状态口径：**已实测**＝本轮在对应环境跑通自检与服务冒烟；**历史**＝过往轮次真机/模拟通过，本轮仅编译与二进制格式核验；**仅编译**＝尚未在目标系统运行。
 '@
 $body = $body.Replace("VER", $version)
