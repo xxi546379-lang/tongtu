@@ -218,6 +218,21 @@ public static class ConfigLoader
             options.InspectionIntervalSeconds = 30;
         }
 
+        if (options.LogKeepDays is < 1 or > 90)
+        {
+            options.LogKeepDays = 7;
+        }
+
+        if (options.CertCacheCapacity < 1)
+        {
+            options.CertCacheCapacity = 256;
+        }
+
+        if (options.BundleCleanupHours < 0)
+        {
+            options.BundleCleanupHours = 0;
+        }
+
         if (string.IsNullOrWhiteSpace(options.SshTargetHost))
         {
             options.SshTargetHost = "github.com";

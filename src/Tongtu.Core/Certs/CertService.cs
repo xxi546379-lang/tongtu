@@ -524,7 +524,7 @@ public sealed class CertService : IDisposable
             }
 
             // 写用户根存储由系统强制确认：certutil 同样会拉起“安全警告”对话框，
-            // 有人在电脑前时等用户点“是”（最长 20 秒）；常驻/无头场景超时即返回提示。
+            // 有人在电脑前时等用户点“是”（最长 8 秒）；常驻/无头场景超时即返回提示。
             var outcome = InstallWithCertutil(CaCertPath, TimeSpan.FromSeconds(8));
             if (outcome == CertutilOutcome.Succeeded && WaitUntilTrusted(publicCert.Thumbprint))
             {
@@ -535,7 +535,7 @@ public sealed class CertService : IDisposable
             if (outcome == CertutilOutcome.AwaitingConfirmation)
             {
                 // 已经弹过一次框，不再回退 CryptoAPI，否则会二次弹窗。
-                log.Warn("根 CA 安装等待系统弹窗确认，20 秒内未确认");
+                log.Warn("根 CA 安装等待系统弹窗确认，8 秒内未确认");
                 return PendingConfirmationMessage;
             }
 
@@ -597,7 +597,7 @@ public sealed class CertService : IDisposable
     private const string PendingConfirmationMessage =
         "根 CA 等待确认：请在系统“安全警告”里点“是”，或稍后点“安装证书”重试";
 
-    /// <summary>上次自动装根 CA 卡在系统确认框时留下的标记文件，用来免掉每次启动的 20 秒空等。</summary>
+    /// <summary>上次自动装根 CA 卡在系统确认框时留下的标记文件，用来免掉每次启动的 8 秒空等。</summary>
     private string PendingInstallMarker => Path.Combine(certDir, "ca-install-pending.txt");
 
     private bool IsInstallPending()
@@ -672,7 +672,7 @@ public sealed class CertService : IDisposable
         if (!alreadyTrusted)
         {
             // 上一次启动时确认框没人点（无头启动、用户拒绝），这里已经知道结果，
-            // 再起一次 certutil 只会让启动再白等 20 秒并弹一次框。
+            // 再起一次 certutil 只会让启动再白等 8 秒并弹一次框。
             if (IsInstallPending())
             {
                 return PendingConfirmationMessage;

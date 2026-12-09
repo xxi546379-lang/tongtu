@@ -1076,7 +1076,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return null;
     }
 
-    private static bool TryParseAuthority(string authority, out string host, out int port)
+    internal static bool TryParseAuthority(string authority, out string host, out int port)
     {
         host = string.Empty;
         port = 0;
@@ -1090,6 +1090,11 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             host = authority[1..end];
+            if (!IPAddress.TryParse(host, out _))
+            {
+                return false;
+            }
+
             return int.TryParse(authority[(end + 2)..], out port) && port is > 0 and <= 65535;
         }
 
@@ -1100,7 +1105,56 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
 
         host = authority[..colon].TrimEnd('.');
+        if (!IsValidConnectHost(host))
+        {
+            return false;
+        }
+
         return int.TryParse(authority[(colon + 1)..], out port) && port is > 0 and <= 65535;
+    }
+
+    /// <summary>
+    /// CONNECT 目标主机：IP 字面量或合法 LDH 域名（允许单标签主机名）。
+    /// 非法字符（空格、控制符、标点、高位字节）在进入规则匹配/转发前直接拒绝，
+    /// 避免畸形目标被当成直连探测后返回误导性的 502。
+    /// </summary>
+    private static bool IsValidConnectHost(string host)
+    {
+        if (string.IsNullOrEmpty(host) || host.Length > 253)
+        {
+            return false;
+        }
+
+        if (IPAddress.TryParse(host, out _))
+        {
+            return true;
+        }
+
+        if (SniParser.IsValidHostName(host))
+        {
+            return true;
+        }
+
+        // 单标签主机名（如 localhost）不含点，逐标签校验字符集即可。
+        return IsValidLdhLabel(host);
+    }
+
+    private static bool IsValidLdhLabel(ReadOnlySpan<char> label)
+    {
+        if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-')
+        {
+            return false;
+        }
+
+        foreach (var ch in label)
+        {
+            if (ch is not ((>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static Task WriteStatusAsync(NetworkStream stream, string status, CancellationToken cancellationToken)

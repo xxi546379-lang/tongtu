@@ -48,6 +48,23 @@ public sealed class ConfigNormalizationTests
     }
 
     [Fact]
+    public void NormalizeOptions_ClampsCacheRetentionAndBundleThreshold()
+    {
+        var options = new TongtuOptions
+        {
+            LogKeepDays = 999,
+            CertCacheCapacity = -8,
+            BundleCleanupHours = -4,
+        };
+
+        ConfigLoader.NormalizeOptions(options);
+
+        Assert.Equal(7, options.LogKeepDays);
+        Assert.Equal(256, options.CertCacheCapacity);
+        Assert.Equal(0, options.BundleCleanupHours);
+    }
+
+    [Fact]
     public void NormalizeOptions_KeepsValidValues()
     {
         var options = new TongtuOptions { HttpPort = 8080, ProtocolSniffTimeoutMs = 500 };
