@@ -283,7 +283,10 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
                     if (upstreamFirst is not null)
                     {
-                        _ = resolver.MarkValidatedAsync(host, target, 0);
+                        // 不能用“隧道首字节有回包”当作 IP 已验证：污染节点会先转发 ServerHello 再切断，
+                        // 这种半截数据会把不可用 IP 反复写进快照（实测 github.com CONNECT 连续 3 次
+                        // 全落到同一个污染 IP，git clone 全部 "server closed abruptly"）。
+                        // 快照只接受预验阶段 TLS 握手 + GET 实体校验通过的地址。
                         await DiscardAsync(stream, clientFirst.Length, cancellationToken);
                         await stream.WriteAsync(upstreamFirst, cancellationToken);
                         var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true);
@@ -309,7 +312,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     // 否则会把可用 IP 判死，后续连接连 MITM 都进不去。首字节超时仍按 IP 失败处理。
                     if (failure is null)
                     {
-                        MarkFailed(host, cacheKey, target);
+                        MarkFailed(host, cacheKey, target, port);
                     }
                     else
                     {
@@ -497,7 +500,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            MarkFailed(host, cacheKey, target);
+            MarkFailed(host, cacheKey, target, port);
             log.Warn($"CONNECT MITM 上游握手失败 {target}：{ex.Message}");
             return false;
         }
@@ -667,7 +670,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             catch (Exception ex)
             {
                 upstream.Dispose();
-                MarkFailed(host, cacheKey, target);
+                MarkFailed(host, cacheKey, target, port);
                 log.ConnectFail($"CONNECT 连接 {target}:{port} 失败：{ex.Message}");
             }
         }
@@ -690,7 +693,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         {
             if (cached.Expires > DateTimeOffset.UtcNow
                 && (excluded is null || !excluded.Contains(cached.Address))
-                && (ignoreFailures || !resolver.Failures.IsFailed(cached.Address)))
+                && (ignoreFailures || !resolver.Failures.IsFailed(cached.Address, port)))
             {
                 return cached.Address;
             }
@@ -700,13 +703,13 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
         var candidates = addresses
             .Where(item => excluded is null || !excluded.Contains(item.Address))
-            .Where(item => ignoreFailures || !resolver.Failures.IsFailed(item.Address))
+            .Where(item => ignoreFailures || !resolver.Failures.IsFailed(item.Address, port))
             .Where(item => item.LatencyMs.HasValue)
             .OrderBy(item => item.LatencyMs)
             .Take(6)
             .Concat(addresses
                 .Where(item => excluded is null || !excluded.Contains(item.Address))
-                .Where(item => ignoreFailures || !resolver.Failures.IsFailed(item.Address))
+                .Where(item => ignoreFailures || !resolver.Failures.IsFailed(item.Address, port))
                 .Where(item => !item.LatencyMs.HasValue)
                 .Take(2))
             .DistinctBy(item => item.Address)
@@ -742,7 +745,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             var (candidate, ok) = await completed;
             if (ok)
             {
-                resolver.Failures.MarkSuccess(candidate.Address);
+                resolver.Failures.MarkSuccess(candidate.Address, port);
+                // 443 的预验是真握手 + GET 实体读回，属于强证据，才允许写进 IP 快照；
+                // 80 的明文预验结果不写快照（快照只服务 443 的 TLS 选路）。
+                if (port == 443)
+                {
+                    _ = resolver.MarkValidatedAsync(host, candidate.Address, candidate.LatencyMs ?? 0);
+                }
+
                 validationSource.Cancel();
                 validatedTargets[key] = new CachedTarget(candidate.Address, DateTimeOffset.UtcNow.Add(TargetCacheTtl));
                 return candidate.Address;
@@ -952,10 +962,18 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
     }
 
-    private void MarkFailed(string host, string cacheKey, IPAddress address)
+    private void MarkFailed(string host, string cacheKey, IPAddress address, int port)
     {
         validatedTargets.TryRemove(cacheKey, out _);
-        _ = resolver.RemoveValidatedAsync(host, address);
+        // IP 快照只保存 443 的 TLS 验证结果；22/9418 的失败不能顺手把 443 的已验证地址删掉。
+        if (port == 443)
+        {
+            _ = resolver.RemoveValidatedAsync(host, address);
+        }
+        else
+        {
+            resolver.Failures.MarkFailed(address, port: port);
+        }
     }
 
     private static async Task<string?> ReadHeaderAsync(NetworkStream stream, CancellationToken cancellationToken)

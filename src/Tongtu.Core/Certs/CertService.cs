@@ -542,9 +542,31 @@ public sealed class CertService : IDisposable
             // certutil 不可用（缺失或非零退出）时才回退 CryptoAPI，界面里最多弹一次确认框。
             try
             {
-                using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
-                store.Open(OpenFlags.ReadWrite);
-                store.Add(publicCert);
+                // X509Store.Add 写根存储会被系统“安全警告”模态框挡住，调用线程一直阻塞。
+                // 无头/常驻/命令行 serve 场景没人点“是”时，启动就会永久卡在这里（实测进程活着但不监听）。
+                // 因此把写入放到后台线程，最多等 8 秒；超时按“等待确认”返回，让服务先起来。
+                // 克隆一份再交给后台线程，避免方法返回后 publicCert 被释放时写入方踩到已释放对象。
+                var certBytes = publicCert.Export(X509ContentType.Cert);
+                var addTask = Task.Run(() =>
+                {
+                    try
+                    {
+                        using var certForStore = new X509Certificate2(certBytes);
+                        using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+                        store.Open(OpenFlags.ReadWrite);
+                        store.Add(certForStore);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Warn($"CryptoAPI 后台写入根存储异常：{ex.Message}");
+                    }
+                });
+
+                if (!addTask.Wait(TimeSpan.FromSeconds(8)))
+                {
+                    log.Warn("根 CA 写入被系统确认框阻塞超过 8 秒，本次先按等待确认处理，服务继续启动");
+                    return PendingConfirmationMessage;
+                }
 
                 // CryptoAPI 写入同样可能被确认框取消成静默 no-op，回查一遍再报结果。
                 if (WaitUntilTrusted(publicCert.Thumbprint))

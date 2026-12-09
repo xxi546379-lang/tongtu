@@ -121,7 +121,7 @@ public sealed class DomainResolver
             // 缓存里的地址如果全部被拉黑（上游换 IP/节点失效），不能再原样返回，
             // 否则整个 30 秒 TTL 内每个请求都拿同一批死地址，表现为持续 502。
             if (cached.Addresses.Length == 0
-                || cached.Addresses.Any(item => !Failures.IsFailed(item.Address)))
+                || cached.Addresses.Any(item => !Failures.IsFailed(item.Address, port)))
             {
                 return cached.Addresses;
             }
@@ -165,17 +165,19 @@ public sealed class DomainResolver
             .Where(address => !IsUnusable(address))
             .Distinct()
             .ToList();
-        var healthy = candidates.Where(address => !Failures.IsFailed(address)).ToList();
+        var healthy = candidates.Where(address => !Failures.IsFailed(address, port)).ToList();
         candidates = healthy.Count > 0 ? healthy : candidates;
         if (candidates.Count == 0)
         {
             // DoH 与传统 DNS 都没给出结果：GitHub 域名先并入内置边缘池再判失败。
             // 实测把 DoH 指向失效地址后整站 0/10，而同一网络下这些边缘地址仍可用。
-            var seedAddresses = SeedAddresses(host);
+            // 边缘池是 HTTPS 边缘地址，只对 443/80 有效；22/9418 这类协议端口不能拿它兜底，
+            // 否则会把一批正常 HTTPS IP 当成该端口的候选并整批拉黑。
+            var seedAddresses = port is 443 or 80 ? SeedAddresses(host) : Array.Empty<IPAddress>();
             if (seedAddresses.Length > 0)
             {
                 candidates = seedAddresses
-                    .Where(address => !IsUnusable(address) && !Failures.IsFailed(address))
+                    .Where(address => !IsUnusable(address) && !Failures.IsFailed(address, port))
                     .ToList();
                 if (candidates.Count > 0)
                 {
@@ -193,7 +195,7 @@ public sealed class DomainResolver
         // CNAME 目标地址与原地址一起参与候选：污染地址可能“只通 TCP”，
         // 若只在 TCP 全失败时回退，会把可用别名地址挡在 TLS/证书复验之外。
         // 仅跟随一层，别名查询与 TCP 初筛并行，避免增加串行等待。
-        var aliasCandidatesTask = ResolveAliasCandidatesAsync(host, candidates, cancellationToken);
+        var aliasCandidatesTask = ResolveAliasCandidatesAsync(host, candidates, port, cancellationToken);
         var measurements = await MeasureAsync(candidates, port, cancellationToken);
         var aliasCandidates = await aliasCandidatesTask;
         if (aliasCandidates.Count > 0)
@@ -211,7 +213,7 @@ public sealed class DomainResolver
 
         // 候选不足（0 个或只剩单点）：GitHub 域名补内置边缘池。
         // 单点候选是真实存在的风险：codeload 常见只剩 1 个地址，该地址抖动就让 clone 整站失败。
-        if (reachable.Length < 2 && SeedAddresses(host) is { Length: > 0 } seeds)
+        if (reachable.Length < 2 && (port is 443 or 80) && SeedAddresses(host) is { Length: > 0 } seeds)
         {
             var attempted = new HashSet<IPAddress>(candidates);
             foreach (var item in measurements)
@@ -220,7 +222,7 @@ public sealed class DomainResolver
             }
 
             var extra = seeds
-                .Where(address => !IsUnusable(address) && !Failures.IsFailed(address) && !attempted.Contains(address))
+                .Where(address => !IsUnusable(address) && !Failures.IsFailed(address, port) && !attempted.Contains(address))
                 .ToArray();
             if (extra.Length > 0)
             {
@@ -270,11 +272,11 @@ public sealed class DomainResolver
         {
             if (measurement.LatencyMs.HasValue)
             {
-                Failures.MarkSuccess(measurement.Address);
+                Failures.MarkSuccess(measurement.Address, port);
             }
             else
             {
-                Failures.MarkFailed(measurement.Address);
+                Failures.MarkFailed(measurement.Address, port: port);
             }
         }
 
@@ -293,6 +295,7 @@ public sealed class DomainResolver
     private async Task<IReadOnlyList<IPAddress>> ResolveAliasCandidatesAsync(
         string host,
         IReadOnlyList<IPAddress> originalCandidates,
+        int port,
         CancellationToken cancellationToken)
     {
         var aliases = await doh.ResolveAliasesAsync(host, cancellationToken);
@@ -318,7 +321,7 @@ public sealed class DomainResolver
             .Distinct()
             .Except(originalCandidates)
             .ToList();
-        var healthy = result.Where(address => !Failures.IsFailed(address)).ToList();
+        var healthy = result.Where(address => !Failures.IsFailed(address, port)).ToList();
         return healthy.Count > 0 ? healthy : result;
     }
 
@@ -328,7 +331,7 @@ public sealed class DomainResolver
     /// </summary>
     public async Task MarkValidatedAsync(string host, IPAddress address, int latencyMs)
     {
-        Failures.MarkSuccess(address);
+        Failures.MarkSuccess(address, 443);
         if (snapshotPath is null)
         {
             return;
@@ -358,7 +361,7 @@ public sealed class DomainResolver
     /// </summary>
     public async Task RemoveValidatedAsync(string host, IPAddress address)
     {
-        Failures.MarkFailed(address);
+        Failures.MarkFailed(address, port: 443);
         if (snapshotPath is null)
         {
             return;
@@ -409,7 +412,7 @@ public sealed class DomainResolver
                 continue;
             }
 
-            if (IsUnusable(address) || Failures.IsFailed(address))
+            if (IsUnusable(address) || Failures.IsFailed(address, 443))
             {
                 continue;
             }

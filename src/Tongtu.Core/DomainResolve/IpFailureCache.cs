@@ -5,6 +5,8 @@ namespace Tongtu.Core.DomainResolve;
 
 /// <summary>
 /// 进程内共享的 IP 健康短缓存：失败默认 1 分钟，供解析层与 CONNECT 选路共用。
+/// 失败按「IP + 端口」分桶：某个 IP:9418 连不上，不代表同一 IP 的 443 也不可用；
+/// 只按 IP 记会让 22/9418 这类协议端口的一次失败把 443 的正常节点一起拉黑。
 /// </summary>
 public sealed class IpFailureCache
 {
@@ -13,9 +15,9 @@ public sealed class IpFailureCache
     private readonly ConcurrentDictionary<string, DateTimeOffset> failures = new(StringComparer.OrdinalIgnoreCase);
     private int writes;
 
-    public bool IsFailed(IPAddress address)
+    public bool IsFailed(IPAddress address, int? port = null)
     {
-        var key = address.ToString();
+        var key = KeyOf(address, port);
         if (!failures.TryGetValue(key, out var until))
         {
             return false;
@@ -30,9 +32,9 @@ public sealed class IpFailureCache
         return false;
     }
 
-    public void MarkFailed(IPAddress address, TimeSpan? ttl = null)
+    public void MarkFailed(IPAddress address, TimeSpan? ttl = null, int? port = null)
     {
-        failures[address.ToString()] = DateTimeOffset.UtcNow.Add(ttl ?? DefaultFailureTtl);
+        failures[KeyOf(address, port)] = DateTimeOffset.UtcNow.Add(ttl ?? DefaultFailureTtl);
 
         // 过期条目只有被 IsFailed 命中时才会删，长期运行会累积只增不减。
         // 每写入 256 次顺带扫一遍过期项，成本可忽略。
@@ -45,17 +47,21 @@ public sealed class IpFailureCache
     /// <summary>
     /// 记录一次成功。已有失败记录时不立即清除，避免 TCP 成功覆盖 TLS/数据面预验失败。
     /// </summary>
-    public void MarkSuccess(IPAddress address)
+    public void MarkSuccess(IPAddress address, int? port = null)
     {
-        if (IsFailed(address))
+        var key = KeyOf(address, port);
+        if (IsFailed(address, port))
         {
             return;
         }
 
-        failures.TryRemove(address.ToString(), out _);
+        failures.TryRemove(key, out _);
     }
 
     public void Clear() => failures.Clear();
+
+    private static string KeyOf(IPAddress address, int? port)
+        => port is null ? address.ToString() : $"{address}#{port}";
 
     private void PruneExpired()
     {

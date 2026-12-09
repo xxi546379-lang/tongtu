@@ -131,7 +131,7 @@ public sealed class UpstreamProbe : IUpstreamProbe
         catch (Exception ex)
         {
             // 包括「TLS 通了但 HTTP 不通」的半死节点，一并拉黑一分钟，避免选路继续命中
-            resolver.Failures.MarkFailed(candidate.Address);
+            resolver.Failures.MarkFailed(candidate.Address, port: 443);
             reliability.Record(candidate.Address, success: false);
             return new ProbeResult(host, candidate.Address.ToString(), null, false, null, ex.Message);
         }

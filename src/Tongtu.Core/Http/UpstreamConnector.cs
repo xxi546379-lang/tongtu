@@ -138,7 +138,7 @@ public sealed class UpstreamConnector
                 failures.Add(ex);
                 // 把连不上的候选拉黑一分钟：否则下次解析仍会把它排进来，
                 // 每次请求都白等一个 connectTimeout（10 秒）才轮到下一个 IP。
-                resolver.Failures.MarkFailed(candidate.Address);
+                resolver.Failures.MarkFailed(candidate.Address, port: port);
                 return null;
             }
         }

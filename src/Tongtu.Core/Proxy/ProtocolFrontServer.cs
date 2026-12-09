@@ -429,7 +429,7 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
 
                 var upstreamStream = upstream.GetStream();
                 await upstreamStream.WriteAsync(prefix, cancellationToken);
-                resolver.Failures.MarkSuccess(candidate.Address);
+                resolver.Failures.MarkSuccess(candidate.Address, options.HttpsPort);
                 await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken);
                 return;
             }
@@ -439,7 +439,7 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                resolver.Failures.MarkFailed(candidate.Address);
+                resolver.Failures.MarkFailed(candidate.Address, port: options.HttpsPort);
                 WarnThrottled(
                     $"{remoteIp}|sni-connect",
                     $"SNI 直通 {host} -> {candidate.Address}:{options.HttpsPort} 失败：{ex.Message}");
