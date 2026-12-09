@@ -18,7 +18,7 @@ GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、
 - 运行时：.NET 8（RollForward 兼容更高版本运行时）。
 - 界面版 / 托盘常驻版：仅 Windows。
 - 命令行版与核心库：可在 Windows、Linux、macOS 构建运行。
-- 已真机验证：win-x64、win-x86(WOW64)、linux-x64；linux-arm64、linux-musl-x64、linux-musl-arm64 为历史轮次真机/模拟通过；win-arm64、osx-x64、osx-arm64 仅编译通过，未做真机验证。
+- 已实测（CI 原生 runner 或实机跑通自检 + 服务冒烟）：win-x64、win-x86(WOW64)、win-arm64、linux-x64、linux-arm64、linux-musl-x64(Alpine 容器)、osx-x64、osx-arm64；linux-musl-arm64 为历史轮次真机/模拟通过，本轮仅编译与格式核验。
 
 ## 开发环境与技术栈
 
@@ -70,18 +70,18 @@ pwsh scripts/build-release.ps1
 |---|---|---|---|
 | `tongtu-<版本>-win-x64.zip` | Windows x64 | 界面版 + CLI + 常驻版 | 已实测 |
 | `tongtu-cli-<版本>-win-x86.zip` | Windows x86（WOW64） | CLI | 已实测 |
-| `tongtu-cli-<版本>-win-arm64.zip` | Windows ARM64 | CLI | 仅编译，未真机验证 |
+| `tongtu-cli-<版本>-win-arm64.zip` | Windows ARM64 | CLI | 已实测（CI 原生 ARM64 runner） |
 | `tongtu-cli-<版本>-linux-x64.tar.gz` | Linux x64（glibc） | CLI | 已实测 |
-| `tongtu-cli-<版本>-linux-arm64.tar.gz` | Linux ARM64（glibc） | CLI | 历史轮次通过，本轮格式核验 |
-| `tongtu-cli-<版本>-linux-musl-x64.tar.gz` | Alpine x64（musl） | CLI | 历史轮次通过，本轮格式核验 |
+| `tongtu-cli-<版本>-linux-arm64.tar.gz` | Linux ARM64（glibc） | CLI | 已实测（CI 原生 ARM64 runner） |
+| `tongtu-cli-<版本>-linux-musl-x64.tar.gz` | Alpine x64（musl） | CLI | 已实测（runtime-deps Alpine 容器） |
 | `tongtu-cli-<版本>-linux-musl-arm64.tar.gz` | Alpine ARM64（musl） | CLI | 历史轮次通过，本轮格式核验 |
-| `tongtu-cli-<版本>-osx-x64.tar.gz` | macOS Intel | CLI | 仅编译，未真机验证 |
-| `tongtu-cli-<版本>-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 仅编译，未真机验证 |
+| `tongtu-cli-<版本>-osx-x64.tar.gz` | macOS Intel | CLI | 已实测（CI 原生 Intel runner） |
+| `tongtu-cli-<版本>-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 已实测（CI Apple Silicon runner） |
 
-### 方案 B：通用包（已验证 / 未验证 两个）
+### 方案 B：通用包（已验证 / 未验证）
 
-- **已验证通用包** `tongtu-<版本>-universal-verified.zip`：Windows 三形态 + 已验证/历史 RID 载荷（`win-x86`、`linux-x64`、`linux-arm64`、`linux-musl-x64`、`linux-musl-arm64`，位于 `runtimes/<RID>/`）。本机稳定运行达到阈值后，自动清理其他架构载荷，只保留本机本体。
-- **未验证通用包** `tongtu-cli-<版本>-unverified-runtimes.zip`：仅未真机验证 RID 的 CLI 载荷（`win-arm64`、`osx-x64`、`osx-arm64`），无 Windows 本体；**仅编译通过、不保证可运行**，仅供对应平台用户自测。
+- **已验证通用包** `tongtu-<版本>-universal-verified.zip`：Windows 三形态 + 已验证/历史 RID 载荷（`win-x86`、`win-arm64`、`linux-x64`、`linux-arm64`、`linux-musl-x64`、`linux-musl-arm64`、`osx-x64`、`osx-arm64`，位于 `runtimes/<RID>/`）。本机稳定运行达到阈值后，自动清理其他架构载荷，只保留本机本体。
+- **未验证通用包** `tongtu-cli-<版本>-unverified-runtimes.zip`：仅放未真机验证 RID 的 CLI 载荷，无 Windows 本体；**仅编译通过、不保证可运行**，仅供对应平台用户自测。本轮所有 RID 均已实测或历史通过，**不产出未验证包**；后续新增未实测架构时再随版本生成。
 
 ### 校验和
 
@@ -91,6 +91,8 @@ pwsh scripts/build-release.ps1
 - Linux / macOS：`sha256sum -c SHA256SUMS.txt`。
 
 > 状态口径：**已实测**＝本轮在对应环境跑通自检与服务冒烟；**历史**＝过往轮次真机/模拟通过，本轮仅编译与二进制格式核验；**仅编译**＝尚未在目标系统运行。
+
+> Alpine（musl）原生部署：基础 Alpine 镜像需先 `apk add --no-cache libstdc++ libgcc`，或直接使用 `mcr.microsoft.com/dotnet/runtime-deps:8.0-alpine` 一类已带原生 C++ 依赖的环境；缺依赖时二进制报 `__cxa_pure_virtual` / `std::exception` 等符号重定位失败（exit 127）。
 
 ## 安全与风险说明
 

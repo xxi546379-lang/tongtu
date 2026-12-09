@@ -44,17 +44,17 @@ $publishCommon = @(
     "-p:DebugType=none", "-p:DebugSymbols=false", "--nologo", "-v", "q"
 )
 
-# 状态口径：verified = 本轮实机跑通；historical = 历史轮次真机/模拟通过，本轮仅编译+格式核验；unverified = 仅编译通过。
+# 状态口径：verified = 本轮 CI 原生 runner / 实机跑通；historical = 历史轮次真机/模拟通过，本轮仅编译+格式核验；unverified = 仅编译通过。
 $ridStatus = [ordered]@{
-    "win-x64"        = "verified"
-    "win-x86"        = "verified"
-    "linux-x64"      = "verified"
-    "linux-arm64"    = "historical"
-    "linux-musl-x64" = "historical"
+    "win-x64"          = "verified"
+    "win-x86"          = "verified"
+    "win-arm64"        = "verified"
+    "linux-x64"        = "verified"
+    "linux-arm64"      = "verified"
+    "linux-musl-x64"   = "verified"
     "linux-musl-arm64" = "historical"
-    "win-arm64"      = "unverified"
-    "osx-x64"        = "unverified"
-    "osx-arm64"      = "unverified"
+    "osx-x64"          = "verified"
+    "osx-arm64"        = "verified"
 }
 
 if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
@@ -135,8 +135,9 @@ foreach ($rid in @("linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm
 
 # 4. 方案 B：通用包（已验证 / 未验证 两个）
 # 已验证包：本轮实机跑通 + 历史轮次真机/模拟通过的 RID 载荷；未验证包：仅编译通过的 RID 载荷，不保证可运行。
-$verifiedRuntimeRids   = @("win-x86", "linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm64")
-$unverifiedRuntimeRids  = @("win-arm64", "osx-x64", "osx-arm64")
+# 本轮无未验证 RID 时，跳过未验证包（不产出空归档）。
+$verifiedRuntimeRids   = @("win-x86", "win-arm64", "linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm64", "osx-x64", "osx-arm64")
+$unverifiedRuntimeRids  = @()
 
 function Add-RuntimePayload([string]$baseDir, [string]$rid) {
     $runtDir = Join-Path $baseDir "runtimes\$rid"
@@ -170,24 +171,26 @@ $zipVerified = "tongtu-$Version-universal-verified.zip"
 Compress-Archive -Path (Join-Path $verified "*") -DestinationPath (Join-Path $outDir $zipVerified) -CompressionLevel Optimal
 Add-Archive $zipVerified "B" "win-x64" "已验证通用包（Windows 三形态 + 已验证/历史 RID CLI 载荷）"
 
-# 4.2 未验证通用包（仅跨 RID 载荷，无 Windows 本体）
-$unverified = Join-Path $pkgDir "universal-unverified"
-New-Item -ItemType Directory -Force -Path $unverified | Out-Null
-foreach ($rid in $unverifiedRuntimeRids) { Add-RuntimePayload $unverified $rid }
+# 4.2 未验证通用包（仅跨 RID 载荷，无 Windows 本体；无未验证 RID 时跳过）
+if ($unverifiedRuntimeRids.Count -gt 0) {
+    $unverified = Join-Path $pkgDir "universal-unverified"
+    New-Item -ItemType Directory -Force -Path $unverified | Out-Null
+    foreach ($rid in $unverifiedRuntimeRids) { Add-RuntimePayload $unverified $rid }
 
-$unverifiedManifest = [ordered]@{
-    package       = "tongtu-universal-unverified"
-    version       = $Version
-    builtAt       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-    otherRuntimes = $unverifiedRuntimeRids
-    runtimeStatus = $ridStatus
-    note          = "仅编译通过、未在目标系统真机运行，不保证可运行；仅供对应平台用户自测。"
+    $unverifiedManifest = [ordered]@{
+        package       = "tongtu-universal-unverified"
+        version       = $Version
+        builtAt       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+        otherRuntimes = $unverifiedRuntimeRids
+        runtimeStatus = $ridStatus
+        note          = "仅编译通过、未在目标系统真机运行，不保证可运行；仅供对应平台用户自测。"
+    }
+    $unverifiedManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $unverified "bundle-manifest.json") -Encoding UTF8
+
+    $zipUnverified = "tongtu-cli-$Version-unverified-runtimes.zip"
+    Compress-Archive -Path (Join-Path $unverified "*") -DestinationPath (Join-Path $outDir $zipUnverified) -CompressionLevel Optimal
+    Add-Archive $zipUnverified "B" "win-arm64" "未验证通用包（仅未真机验证 RID 的 CLI 载荷）"
 }
-$unverifiedManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $unverified "bundle-manifest.json") -Encoding UTF8
-
-$zipUnverified = "tongtu-cli-$Version-unverified-runtimes.zip"
-Compress-Archive -Path (Join-Path $unverified "*") -DestinationPath (Join-Path $outDir $zipUnverified) -CompressionLevel Optimal
-Add-Archive $zipUnverified "B" "win-arm64" "未验证通用包（仅未真机验证 RID 的 CLI 载荷）"
 
 # 5. 校验和清单
 $sumsPath = Join-Path $outDir "SHA256SUMS.txt"

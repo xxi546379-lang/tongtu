@@ -41,18 +41,18 @@ $body = @'
 |---|---|---|---|
 | `tongtu-VER-win-x64.zip` | Windows x64 | 界面版 + CLI + 常驻版 | 已实测 |
 | `tongtu-cli-VER-win-x86.zip` | Windows x86（WOW64） | CLI | 已实测 |
-| `tongtu-cli-VER-win-arm64.zip` | Windows ARM64 | CLI | 仅编译，未真机验证 |
+| `tongtu-cli-VER-win-arm64.zip` | Windows ARM64 | CLI | 已实测（CI 原生 ARM64 runner） |
 | `tongtu-cli-VER-linux-x64.tar.gz` | Linux x64（glibc） | CLI | 已实测 |
-| `tongtu-cli-VER-linux-arm64.tar.gz` | Linux ARM64（glibc） | CLI | 历史轮次通过，本轮格式核验 |
-| `tongtu-cli-VER-linux-musl-x64.tar.gz` | Alpine x64（musl） | CLI | 历史轮次通过，本轮格式核验 |
+| `tongtu-cli-VER-linux-arm64.tar.gz` | Linux ARM64（glibc） | CLI | 已实测（CI 原生 ARM64 runner） |
+| `tongtu-cli-VER-linux-musl-x64.tar.gz` | Alpine x64（musl） | CLI | 已实测（runtime-deps Alpine 容器） |
 | `tongtu-cli-VER-linux-musl-arm64.tar.gz` | Alpine ARM64（musl） | CLI | 历史轮次通过，本轮格式核验 |
-| `tongtu-cli-VER-osx-x64.tar.gz` | macOS Intel | CLI | 仅编译，未真机验证 |
-| `tongtu-cli-VER-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 仅编译，未真机验证 |
+| `tongtu-cli-VER-osx-x64.tar.gz` | macOS Intel | CLI | 已实测（CI 原生 Intel runner） |
+| `tongtu-cli-VER-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 已实测（CI Apple Silicon runner） |
 
-## 方案 B：通用包（已验证 / 未验证 两个）
+## 方案 B：通用包（已验证 / 未验证）
 
-- **已验证通用包** `tongtu-VER-universal-verified.zip`：Windows 三形态 + 已验证/历史 RID 载荷（`win-x86`、`linux-x64`、`linux-arm64`、`linux-musl-x64`、`linux-musl-arm64`）。本机稳定运行达标后自动清理其他架构载荷。
-- **未验证通用包** `tongtu-cli-VER-unverified-runtimes.zip`：仅未真机验证 RID 的 CLI 载荷（`win-arm64`、`osx-x64`、`osx-arm64`），无 Windows 本体；仅编译通过、不保证可运行，仅供对应平台自测。
+- **已验证通用包** `tongtu-VER-universal-verified.zip`：Windows 三形态 + 已验证/历史 RID 载荷（`win-x86`、`win-arm64`、`linux-x64`、`linux-arm64`、`linux-musl-x64`、`linux-musl-arm64`、`osx-x64`、`osx-arm64`）。本机稳定运行达标后自动清理其他架构载荷。
+- **未验证通用包**：本轮所有 RID 均已实测或历史通过，不产出未验证包；后续新增未实测架构时再随版本生成。
 
 ## 自行复刻
 
