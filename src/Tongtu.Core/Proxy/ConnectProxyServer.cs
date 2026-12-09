@@ -46,6 +46,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     private readonly List<TcpListener> listeners = new();
     private readonly List<Task> acceptTasks = new();
     private readonly ConcurrentDictionary<string, CachedTarget> validatedTargets = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 每个 host:port 一把选路闸门：同一时刻只允许一条连接做候选预验。
+    /// 50 条隧道同时进来时，原来是 50 份 × 8 候选的并发 TCP/TLS 探测，
+    /// 直接把上游打进黑洞（实测单条隧道由 0.6s 退化到 6s+ 全灭）。
+    /// 后到的连接等闸门放开后直接命中刚写好的 2 分钟选路缓存。
+    /// </summary>
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> selectionGates = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? cts;
 
     private sealed record CachedTarget(IPAddress Address, DateTimeOffset Expires);
@@ -688,17 +696,66 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         IReadOnlySet<IPAddress>? excluded = null)
     {
         var key = $"{host}:{port}";
-
-        if (validatedTargets.TryGetValue(key, out var cached))
+        if (TryGetCachedTarget(key, port, ignoreFailures, excluded) is { } hit)
         {
-            if (cached.Expires > DateTimeOffset.UtcNow
-                && (excluded is null || !excluded.Contains(cached.Address))
-                && (ignoreFailures || !resolver.Failures.IsFailed(cached.Address, port)))
+            return hit;
+        }
+
+        var gate = selectionGates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // 等闸门期间可能已有别的连接选好并写入缓存，先复查再自己选。
+            if (TryGetCachedTarget(key, port, ignoreFailures, excluded) is { } waited)
             {
-                return cached.Address;
+                return waited;
             }
 
-            validatedTargets.TryRemove(key, out _);
+            return await SelectTargetCoreAsync(
+                host, port, config, addresses, cancellationToken, ignoreFailures, excluded).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private IPAddress? TryGetCachedTarget(
+        string key,
+        int port,
+        bool ignoreFailures,
+        IReadOnlySet<IPAddress>? excluded)
+    {
+        if (!validatedTargets.TryGetValue(key, out var cached))
+        {
+            return null;
+        }
+
+        if (cached.Expires > DateTimeOffset.UtcNow
+            && (excluded is null || !excluded.Contains(cached.Address))
+            && (ignoreFailures || !resolver.Failures.IsFailed(cached.Address, port)))
+        {
+            return cached.Address;
+        }
+
+        validatedTargets.TryRemove(key, out _);
+        return null;
+    }
+
+    private async Task<IPAddress?> SelectTargetCoreAsync(
+        string host,
+        int port,
+        RouteRule config,
+        IReadOnlyList<ResolvedAddress> addresses,
+        CancellationToken cancellationToken,
+        bool ignoreFailures = false,
+        IReadOnlySet<IPAddress>? excluded = null)
+    {
+        var key = $"{host}:{port}";
+
+        if (TryGetCachedTarget(key, port, ignoreFailures, excluded) is { } cached)
+        {
+            return cached;
         }
 
         var candidates = addresses
@@ -756,6 +813,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 validationSource.Cancel();
                 validatedTargets[key] = new CachedTarget(candidate.Address, DateTimeOffset.UtcNow.Add(TargetCacheTtl));
                 return candidate.Address;
+            }
+
+            // 赢家已产生后 validationSource 被取消，其余还在跑的预验必然抛取消并返回 false；
+            // 这种“失败”不是节点问题，不能据此拉黑 IP／删快照，否则每选出一个赢家都会把
+            // 同时参与竞速的其它可用节点误判（并发压测里 50 条隧道下一轮直接全灭）。
+            if (validationSource.IsCancellationRequested)
+            {
+                continue;
             }
 
             _ = resolver.RemoveValidatedAsync(host, candidate.Address);
