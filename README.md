@@ -38,6 +38,39 @@ dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --inspect
 dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --serve
 ```
 
+## 发布产物
+
+两套方案，均由 `scripts/build-release.ps1` 生成到 `dist/`；本体为自包含单文件，目标机器无需安装 .NET 运行时。
+
+### 方案 A：分 RID 精简包（推荐）
+
+按平台下载对应归档，只含本平台本体 + 默认配置，无打包脚本、无调试符号。
+
+| 归档 | 平台 / 架构 | 形态 | 验证状态 |
+|---|---|---|---|
+| `tongtu-<版本>-win-x64.zip` | Windows x64 | 界面版 + CLI + 常驻版 | 已实测 |
+| `tongtu-cli-<版本>-win-x86.zip` | Windows x86（WOW64） | CLI | 已实测 |
+| `tongtu-cli-<版本>-win-arm64.zip` | Windows ARM64 | CLI | 仅编译，未真机验证 |
+| `tongtu-cli-<版本>-linux-x64.tar.gz` | Linux x64（glibc） | CLI | 已实测 |
+| `tongtu-cli-<版本>-linux-arm64.tar.gz` | Linux ARM64（glibc） | CLI | 历史轮次通过，本轮格式核验 |
+| `tongtu-cli-<版本>-linux-musl-x64.tar.gz` | Alpine x64（musl） | CLI | 历史轮次通过，本轮格式核验 |
+| `tongtu-cli-<版本>-linux-musl-arm64.tar.gz` | Alpine ARM64（musl） | CLI | 历史轮次通过，本轮格式核验 |
+| `tongtu-cli-<版本>-osx-x64.tar.gz` | macOS Intel | CLI | 仅编译，未真机验证 |
+| `tongtu-cli-<版本>-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 仅编译，未真机验证 |
+
+### 方案 B：通用包
+
+`tongtu-<版本>-universal.zip`：Windows 三形态 + 全部跨 RID CLI 载荷（`runtimes/<RID>/`）。本机稳定运行达到阈值后，自动清理其他架构载荷，只保留本机本体。
+
+### 校验和
+
+每个归档在 `SHA256SUMS.txt` 内附 SHA256。校验方式：
+
+- Windows：`Get-FileHash <归档> -Algorithm SHA256`，与清单比对。
+- Linux / macOS：`sha256sum -c SHA256SUMS.txt`。
+
+> 状态口径：**已实测**＝本轮在对应环境跑通自检与服务冒烟；**历史**＝过往轮次真机/模拟通过，本轮仅编译与二进制格式核验；**仅编译**＝尚未在目标系统运行。
+
 ## 安全与风险说明
 
 - 程序会在当前用户信任区安装一个**本地私有根 CA**，仅用于本地 MITM 解密；不向其他机器或第三方导出密钥。

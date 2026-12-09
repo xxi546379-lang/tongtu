@@ -6,3 +6,6 @@ TestResults/
 
 # 内部调研、复测记录与界面设计稿，不随仓库发布
 docs/
+
+# 发布构建产物（dist/ 下的安装包、校验和与清单由 scripts/build-release.ps1 生成）
+dist/
