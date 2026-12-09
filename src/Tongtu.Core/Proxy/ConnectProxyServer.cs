@@ -358,6 +358,17 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
                 upstream?.Dispose();
                 upstream = null;
+
+                // 只有 443 且客户端首包是 TLS ClientHello（0x16）才值得终结 TLS。
+                // 明文隧道（CONNECT host:80）或非 443 端口上做 MITM 只会把 HTTP 明文当 TLS 解析，
+                // 白等到握手失败，日志还会误报“客户端需信任根 CA”。
+                var looksLikeTls = port == 443 && clientFirst.Length > 1 && clientFirst[0] == 0x16;
+                if (!looksLikeTls)
+                {
+                    log.ConnectFail($"CONNECT 裸隧道失败且非 TLS 流量不值得回退（首包 0x{clientFirst[0]:X2}）：{host}:{port}");
+                    return;
+                }
+
                 if (!await TryMitmFallbackAsync(
                         client, stream, host, port, config, cacheKey, remote, cancellationToken))
                 {
