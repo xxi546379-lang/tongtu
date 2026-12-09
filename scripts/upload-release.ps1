@@ -68,7 +68,8 @@ $body = @'
 $body = $body.Replace("VER", $version)
 
 # 1. 复用已有 Release 或新建；旧 Release 整体删除后重建（令牌不支持单独删附件）
-$existing = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/tags/$tag" -Headers $headers -Method Get -ErrorAction SilentlyContinue
+$existing = $null
+try { $existing = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/tags/$tag" -Headers $headers -Method Get } catch { }
 if ($existing) {
     Write-Host "删除旧 Release id=$($existing.id)"
     Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/$($existing.id)" -Headers $headers -Method Delete | Out-Null
