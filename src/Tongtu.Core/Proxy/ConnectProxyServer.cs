@@ -484,9 +484,9 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 },
                 upstreamSource.Token);
 
-            // 走 CNAME 父域时，TLS 校验的是父域（如 github.com），验证结果必须记在父域名下；
-            // 否则会把 github 边缘 IP 写进 gist 快照，下次拿它配 gist SNI 仍会被 RST。
-            _ = resolver.MarkValidatedAsync(upstreamHost, target, 0);
+            // 同样不能拿“TLS 握手成功”当 IP 已验证：污染节点/中间盒能转发完整握手甚至 ServerHello，
+            // 之后才掐断数据面（实测 github.com 快照被写进 57.155.223.240，随后每个连接都先撞它）。
+            // MITM 回退只做隧道，拿不到应用层实体，因此不写快照；快照只由预验 GET 成功路径写。
             log.Info($"CONNECT MITM 回退成功 {remote} {host}:{port} -> {target}");
 
             var forward = PumpAsync(tls, upstreamTls, cancellationToken, upload: true);
