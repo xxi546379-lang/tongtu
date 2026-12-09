@@ -48,10 +48,10 @@ jobs:
           dotnet-version: 8.0.x
 
       - name: 记录 runner 架构（取证留痕）
-        shell: bash
+        shell: pwsh
         run: |
-          if [ -f /proc/cpuinfo ]; then uname -m; else sw_vers; uname -m; fi
-          dotnet --info | sed -n '1,12p'
+          "PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE"
+          dotnet --info | Select-String -Pattern 'RID|Architecture'
 
       - name: 单元测试
         run: dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release --nologo
