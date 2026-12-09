@@ -53,13 +53,28 @@ public static class CertStoreCleaner
 
         foreach (var marker in SubjectMarkers)
         {
-            if (commonName.StartsWith(marker, StringComparison.OrdinalIgnoreCase))
+            if (HasMarkerPrefix(commonName, marker))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 品牌名必须出现在开头且后接分隔符（空格、点、连字符、括号等），或整名就是品牌。
+    /// 只做 StartsWith 会把「TongtuVPN Root CA」这类第三方证书当成自家残留删掉，
+    /// 而证书删除不可逆，宁可漏删也不能误删。
+    /// </summary>
+    private static bool HasMarkerPrefix(string name, string marker)
+    {
+        if (!name.StartsWith(marker, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return name.Length == marker.Length || !char.IsLetterOrDigit(name[marker.Length]);
     }
 
     private static bool IsCaCertificate(X509Certificate2 certificate)
