@@ -5,6 +5,7 @@
 .DESCRIPTION
   鉴权复用本机 git 凭据管理器里的 GitHub 令牌，不落盘、不打印；脚本不含任何密钥。
   前提：先跑 scripts/build-release.ps1 生成 dist/ 归档与清单。
+  同一 tag 已存在时：先清空旧附件，再上传新产物（避免旧包与新包并存）。
 
 .EXAMPLE
   pwsh scripts/upload-release.ps1
@@ -24,14 +25,12 @@ if ($props -match "<Version>([^<]+)</Version>") { $version = $Matches[1] } else 
 
 $owner = "xxi546379-lang"
 $repo  = "tongtu"
+$tag   = "v$version"
 
 $cred = "protocol=https`nhost=github.com`n" | git credential fill 2>$null
 $token = (($cred -split "`n") | Where-Object { $_ -like 'password=*' }) -replace 'password=',''
 if (-not $token) { throw "未取到 git 凭据" }
 $headers = @{ Authorization = "Bearer $token"; Accept = "application/vnd.github+json" }
-
-$manifestPath = Join-Path $dist "release-manifest.json"
-$manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 
 $body = @'
 ## 方案 A：分 RID 精简包（推荐）
@@ -50,9 +49,14 @@ $body = @'
 | `tongtu-cli-VER-osx-x64.tar.gz` | macOS Intel | CLI | 仅编译，未真机验证 |
 | `tongtu-cli-VER-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 仅编译，未真机验证 |
 
-## 方案 B：通用包
+## 方案 B：通用包（已验证 / 未验证 两个）
 
-`tongtu-VER-universal.zip`：Windows 三形态 + 全部跨 RID CLI 载荷（`runtimes/<RID>/`）。本机稳定运行达到阈值后，自动清理其他架构载荷，只保留本机本体。
+- **已验证通用包** `tongtu-VER-universal-verified.zip`：Windows 三形态 + 已验证/历史 RID 载荷（`win-x86`、`linux-x64`、`linux-arm64`、`linux-musl-x64`、`linux-musl-arm64`）。本机稳定运行达标后自动清理其他架构载荷。
+- **未验证通用包** `tongtu-cli-VER-unverified-runtimes.zip`：仅未真机验证 RID 的 CLI 载荷（`win-arm64`、`osx-x64`、`osx-arm64`），无 Windows 本体；仅编译通过、不保证可运行，仅供对应平台自测。
+
+## 自行复刻
+
+克隆仓库后按 README「复刻源码并自行打包」：`dotnet restore` → `dotnet build` → `dotnet test` → `pwsh scripts/build-release.ps1`，即可在本机复出方案 A 全部精简包与方案 B 两个通用包。
 
 ## 校验和
 
@@ -63,23 +67,28 @@ $body = @'
 '@
 $body = $body.Replace("VER", $version)
 
+# 1. 复用已有 Release 或新建；旧 Release 整体删除后重建（令牌不支持单独删附件）
+$existing = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/tags/$tag" -Headers $headers -Method Get -ErrorAction SilentlyContinue
+if ($existing) {
+    Write-Host "删除旧 Release id=$($existing.id)"
+    Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/$($existing.id)" -Headers $headers -Method Delete | Out-Null
+    Start-Sleep -Seconds 2
+}
 $payload = @{
-    tag_name   = "v$version"
+    tag_name   = $tag
     name       = "Tongtu $version"
     body       = $body
     draft      = [bool]$Draft
     prerelease = [bool]$Prerelease
 } | ConvertTo-Json -Depth 5
-
-Write-Host "[1/2] 创建 Release v$version"
+Write-Host "[1/2] 创建 Release $tag"
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases" -Headers $headers -Method Post -Body $payload -ContentType "application/json"
 $releaseId = $release.id
-Write-Host "Release id=$releaseId  url=$($release.html_url)"
 
+# 2. 上传附件
 $assets = Get-ChildItem $dist -File | Where-Object {
     $_.Name -match '\.(zip|tar\.gz)$' -or $_.Name -in @("SHA256SUMS.txt", "release-manifest.json")
 }
-
 Write-Host "[2/2] 上传 $($assets.Count) 个附件"
 foreach ($a in $assets) {
     Write-Host "  -> $($a.Name) ($([math]::Round($a.Length/1MB,1)) MB)"
@@ -91,4 +100,9 @@ foreach ($a in $assets) {
     Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -InFile $a.FullName -ContentType $ctype -TimeoutSec 600 | Out-Null
 }
 
+# 3. 同步说明正文（复用已有 Release 时也刷新）
+$patch = @{ body = $body } | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/$releaseId" -Headers $headers -Method Patch -Body $patch -ContentType "application/json" | Out-Null
+
+$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/$releaseId" -Headers $headers
 Write-Host "完成：$($release.html_url)"

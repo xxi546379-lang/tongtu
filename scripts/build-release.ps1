@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   方案 A（分 RID 精简包）：按平台一份归档，只含对应本体 + 默认配置，无脚本/调试符号。
-  方案 B（通用包）：单包含 Windows 三形态 + 全部跨 RID CLI 载荷，本机运行达标后自动瘦身。
+  方案 B（通用包）：拆「已验证」「未验证」两个包；已验证包含 Windows 三形态 + 已验证/历史 RID 载荷，未验证包仅含仅编译通过的 RID 载荷。
 
   产物全部落在 dist/，不进源码树。重新打包直接运行本脚本即可。
 
@@ -59,6 +59,9 @@ $ridStatus = [ordered]@{
 
 if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
 if (Test-Path $pkgDir)  { Remove-Item -Recurse -Force $pkgDir }
+Get-ChildItem $outDir -File -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -match '\.(zip|tar\.gz)$' -or $_.Name -in @("SHA256SUMS.txt", "release-manifest.json")
+} | Remove-Item -Force
 New-Item -ItemType Directory -Force -Path $staging, $outDir, $pkgDir | Out-Null
 
 function Publish-Cli([string]$rid) {
@@ -130,35 +133,61 @@ foreach ($rid in @("linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm
     Add-Archive $tgz "A" $rid "CLI"
 }
 
-# 4. 方案 B：通用包
-$universal = Join-Path $pkgDir "universal"
-New-Item -ItemType Directory -Force -Path $universal | Out-Null
-Copy-Item (Join-Path $staging "win-x64\gui\Tongtu.exe") $universal
-Copy-Item (Join-Path $staging "win-x64\Tongtu.Cli.exe") $universal
-Copy-Item (Join-Path $staging "win-x64\resident\Tongtu.Resident.exe") $universal
-Copy-Item (Join-Path $staging "win-x64\appsettings.json") $universal
+# 4. 方案 B：通用包（已验证 / 未验证 两个）
+# 已验证包：本轮实机跑通 + 历史轮次真机/模拟通过的 RID 载荷；未验证包：仅编译通过的 RID 载荷，不保证可运行。
+$verifiedRuntimeRids   = @("win-x86", "linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm64")
+$unverifiedRuntimeRids  = @("win-arm64", "osx-x64", "osx-arm64")
 
-$crossRids = @("linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm64", "osx-x64", "osx-arm64")
-foreach ($rid in $crossRids) {
-    $runtDir = Join-Path $universal "runtimes\$rid"
+function Add-RuntimePayload([string]$baseDir, [string]$rid) {
+    $runtDir = Join-Path $baseDir "runtimes\$rid"
     New-Item -ItemType Directory -Force -Path $runtDir | Out-Null
-    Copy-Item (Join-Path $staging "$rid\Tongtu.Cli") $runtDir
+    $exeName = if ($rid.StartsWith("win")) { "Tongtu.Cli.exe" } else { "Tongtu.Cli" }
+    Copy-Item (Join-Path $staging "$rid\$exeName") $runtDir
     Copy-Item (Join-Path $staging "$rid\appsettings.json") $runtDir
 }
 
-$manifest = [ordered]@{
-    package       = "tongtu-universal"
+# 4.1 已验证通用包
+$verified = Join-Path $pkgDir "universal-verified"
+New-Item -ItemType Directory -Force -Path $verified | Out-Null
+Copy-Item (Join-Path $staging "win-x64\gui\Tongtu.exe") $verified
+Copy-Item (Join-Path $staging "win-x64\Tongtu.Cli.exe") $verified
+Copy-Item (Join-Path $staging "win-x64\resident\Tongtu.Resident.exe") $verified
+Copy-Item (Join-Path $staging "win-x64\appsettings.json") $verified
+foreach ($rid in $verifiedRuntimeRids) { Add-RuntimePayload $verified $rid }
+
+$verifiedManifest = [ordered]@{
+    package       = "tongtu-universal-verified"
     version       = $Version
     builtAt       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     winRuntimes   = @("win-x64")
-    otherRuntimes = $crossRids
+    otherRuntimes = $verifiedRuntimeRids
     runtimeStatus = $ridStatus
+    note          = "已验证/历史轮次通过的 RID；本机稳定运行达标后自动清理其他架构载荷。"
 }
-$manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $universal "bundle-manifest.json") -Encoding UTF8
+$verifiedManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $verified "bundle-manifest.json") -Encoding UTF8
 
-$zipUniversal = "tongtu-$Version-universal.zip"
-Compress-Archive -Path (Join-Path $universal "*") -DestinationPath (Join-Path $outDir $zipUniversal) -CompressionLevel Optimal
-Add-Archive $zipUniversal "B" "win-x64" "通用包（Windows 三形态 + 跨 RID CLI 载荷）"
+$zipVerified = "tongtu-$Version-universal-verified.zip"
+Compress-Archive -Path (Join-Path $verified "*") -DestinationPath (Join-Path $outDir $zipVerified) -CompressionLevel Optimal
+Add-Archive $zipVerified "B" "win-x64" "已验证通用包（Windows 三形态 + 已验证/历史 RID CLI 载荷）"
+
+# 4.2 未验证通用包（仅跨 RID 载荷，无 Windows 本体）
+$unverified = Join-Path $pkgDir "universal-unverified"
+New-Item -ItemType Directory -Force -Path $unverified | Out-Null
+foreach ($rid in $unverifiedRuntimeRids) { Add-RuntimePayload $unverified $rid }
+
+$unverifiedManifest = [ordered]@{
+    package       = "tongtu-universal-unverified"
+    version       = $Version
+    builtAt       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+    otherRuntimes = $unverifiedRuntimeRids
+    runtimeStatus = $ridStatus
+    note          = "仅编译通过、未在目标系统真机运行，不保证可运行；仅供对应平台用户自测。"
+}
+$unverifiedManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $unverified "bundle-manifest.json") -Encoding UTF8
+
+$zipUnverified = "tongtu-cli-$Version-unverified-runtimes.zip"
+Compress-Archive -Path (Join-Path $unverified "*") -DestinationPath (Join-Path $outDir $zipUnverified) -CompressionLevel Optimal
+Add-Archive $zipUnverified "B" "win-arm64" "未验证通用包（仅未真机验证 RID 的 CLI 载荷）"
 
 # 5. 校验和清单
 $sumsPath = Join-Path $outDir "SHA256SUMS.txt"

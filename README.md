@@ -18,25 +18,45 @@ GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、
 - 运行时：.NET 8（RollForward 兼容更高版本运行时）。
 - 界面版 / 托盘常驻版：仅 Windows。
 - 命令行版与核心库：可在 Windows、Linux、macOS 构建运行。
-- 已真机验证：win-x64、win-x86(WOW64)、linux-x64、linux-arm64、linux-musl-x64、linux-musl-arm64；win-arm64、osx-x64、osx-arm64 仅编译通过，未做真机验证。
+- 已真机验证：win-x64、win-x86(WOW64)、linux-x64；linux-arm64、linux-musl-x64、linux-musl-arm64 为历史轮次真机/模拟通过；win-arm64、osx-x64、osx-arm64 仅编译通过，未做真机验证。
 
-## 构建与冒烟
+## 开发环境与技术栈
+
+- **开发机**：Windows 11 x64（NT 10.0.26300，AMD64）。
+- **SDK**：.NET SDK 10.0.404；项目目标框架 `net8.0`（`RollForward=LatestMajor`，兼容更高运行时）。
+- **语言**：C#（LangVersion latest，`Nullable enable`，`ImplicitUsings enable`）。
+- **解决方案结构**：
+  - `Tongtu.Core`：代理核心库，依赖 ASP.NET Core 共享框架（`Microsoft.AspNetCore.App`）、[Yarp.ReverseProxy 2.2.0](https://github.com/microsoft/reverse-proxy)、[DnsClient 1.7.0](https://github.com/MichaCo/DnsClient.NET)。
+  - `Tongtu.App`：Avalonia 11.2.3 桌面界面（Desktop + Fluent 主题）。
+  - `Tongtu.Resident`：.NET 8 Windows 平台 WinForms 托盘常驻。
+  - `Tongtu.Cli`：纯控制台命令行。
+  - `Tongtu.Tests`：xUnit 单元测试。
+- **构建工具链**：`dotnet` CLI；发布打包为 PowerShell 脚本（`scripts/`），无第三方打包框架。
+
+## 复刻源码并自行打包
+
+任何人可完整克隆仓库、本地构建、自测并重新出方案 A 精简包：
 
 ```bash
+# 1. 克隆
+git clone https://github.com/xxi546379-lang/tongtu.git
+cd tongtu
+
+# 2. 还原 + 构建
+dotnet restore
 dotnet build Tongtu.sln -c Release
 
-# 单元测试：证书名校验、SNI 解析、规则匹配、配置归一化、IP 失败缓存
+# 3. 单元测试：证书名校验、SNI 解析、规则匹配、配置归一化、IP 失败缓存、CONNECT 目标校验
 dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release
 
-# 自检：解析并复验所有探测域名
+# 4. 自检：解析并复验所有探测域名
 dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --selftest
 
-# 执行一次自动巡检
-dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --inspect
-
-# 启动本地代理（另需 --apply-hosts 写入 hosts，或配置系统代理走 CONNECT 端口）
-dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --serve
+# 5. 自行出全部发布归档（方案 A 精简包 + 方案 B 双通用包），产物落在 dist/
+pwsh scripts/build-release.ps1
 ```
+
+> 不打包时直接源码运行：`dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --serve`（另需 `--apply-hosts` 写入 hosts，或配置系统代理走 CONNECT 端口）。
 
 ## 发布产物
 
@@ -58,9 +78,10 @@ dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --serve
 | `tongtu-cli-<版本>-osx-x64.tar.gz` | macOS Intel | CLI | 仅编译，未真机验证 |
 | `tongtu-cli-<版本>-osx-arm64.tar.gz` | macOS Apple Silicon | CLI | 仅编译，未真机验证 |
 
-### 方案 B：通用包
+### 方案 B：通用包（已验证 / 未验证 两个）
 
-`tongtu-<版本>-universal.zip`：Windows 三形态 + 全部跨 RID CLI 载荷（`runtimes/<RID>/`）。本机稳定运行达到阈值后，自动清理其他架构载荷，只保留本机本体。
+- **已验证通用包** `tongtu-<版本>-universal-verified.zip`：Windows 三形态 + 已验证/历史 RID 载荷（`win-x86`、`linux-x64`、`linux-arm64`、`linux-musl-x64`、`linux-musl-arm64`，位于 `runtimes/<RID>/`）。本机稳定运行达到阈值后，自动清理其他架构载荷，只保留本机本体。
+- **未验证通用包** `tongtu-cli-<版本>-unverified-runtimes.zip`：仅未真机验证 RID 的 CLI 载荷（`win-arm64`、`osx-x64`、`osx-arm64`），无 Windows 本体；**仅编译通过、不保证可运行**，仅供对应平台用户自测。
 
 ### 校验和
 
