@@ -186,7 +186,7 @@
             <Border Grid.Column="2" Classes="card" Padding="18">
               <StackPanel Spacing="10" VerticalAlignment="Center">
                 <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Grid.Column="0" Text="最近巡检" Classes="h2" />
+                  <TextBlock Grid.Column="0" Text="运行状态" Classes="h2" />
                   <TextBlock Grid.Column="1" Text="{Binding InspectionTimeText}" Classes="micro" />
                 </Grid>
                 <TextBlock Text="{Binding StatusText}" Classes="muted" TextWrapping="Wrap" />

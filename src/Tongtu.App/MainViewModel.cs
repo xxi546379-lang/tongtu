@@ -55,7 +55,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool isHostsApplied;
     private bool showLog;
     private bool sessionOwned;
-    private string updateText = "上次检查：尚未检查";
+    private string updateText = "更新检查：尚未检查";
     private string updateFeedInput = string.Empty;
 
     // 日志记录选项（设置页可改，改完立即写回配置文件并生效，不需要重启）
@@ -1657,7 +1657,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 ? $"{report.ElapsedMs / 1000.0:F1}s"
                 : $"{report.ElapsedMs}ms";
             StatusText = $"巡检完成 {report.Time:HH:mm:ss}：{report.Success}/{report.Total} 通过 · 耗时 {elapsed}{suffix}";
-            InspectionTimeText = $"{report.Time:HH:mm:ss} · {report.Success}/{report.Total}";
+            InspectionTimeText = $"巡检 {report.Time:HH:mm} · {report.Success}/{report.Total}";
             RefreshRuntimeState();
         });
     }
@@ -1760,7 +1760,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         sb.AppendLine($"系统：{Environment.OSVersion.VersionString} / {RuntimeInformation.OSArchitecture}");
         sb.AppendLine($"权限：{(IsElevated() ? "管理员" : "普通用户")}");
         sb.AppendLine($"运行：{UptimeText} · {ModeText}");
-        sb.AppendLine($"端口：HTTP {HttpPortText} / HTTPS {HttpsPortText} / CONNECT {runtime.Options.ConnectProxyPort}");
+        // 端口一行写“此刻实际在监听什么”，而不是配置里的数字：
+        // CONNECT 关掉后仍打印 38457，用户会以为代理开着却没生效。
+        var connect = runtime.ConnectServer.IsListening
+            ? $"CONNECT {runtime.Options.ConnectProxyPort}"
+            : "CONNECT 关闭";
+        sb.AppendLine($"端口：HTTP {HttpPortText} / HTTPS {HttpsPortText} / {connect}");
         sb.AppendLine($"证书：{CertText}");
         sb.AppendLine($"健康分：{HealthScoreText} · 中位 {AverageLatencyValue} ms · {LatencySpreadText}");
         if (!LogFile.IsAvailable)
