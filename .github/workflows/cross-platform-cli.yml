@@ -97,3 +97,31 @@ jobs:
           $ok = (Test-NetConnection -ComputerName 127.0.0.1 -Port 18080).TcpTestSucceeded
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           if (-not $ok) { throw "HTTP 端口 18080 未监听" }
+
+  # musl（Alpine）二进制在 Alpine 容器内自检；x64 runner 无 ARM 仿真，musl-arm64 不在此腿覆盖。
+  musl-alpine-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [linux-musl-x64]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: 发布自包含 CLI（musl）
+        run: >
+          dotnet publish src/Tongtu.Cli/Tongtu.Cli.csproj
+          -c Release -r ${{ matrix.rid }} --self-contained true
+          -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true
+          -o out --nologo -v q
+
+      - name: Alpine 容器内自检（DNS + TCP + TLS + SNI）
+        run: |
+          docker run --rm -v "$PWD/out:/app:ro" alpine:3.20 /app/Tongtu.Cli --selftest
