@@ -40,7 +40,7 @@ dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --serve
 
 ## 发布产物
 
-两套方案，均由 `scripts/build-release.ps1` 生成到 `dist/`；本体为自包含单文件，目标机器无需安装 .NET 运行时。
+两套方案，均由 `scripts/build-release.ps1` 生成到 `dist/`，再由 `scripts/upload-release.ps1` 挂载到 Release；本体为自包含单文件，目标机器无需安装 .NET 运行时。
 
 ### 方案 A：分 RID 精简包（推荐）
 
