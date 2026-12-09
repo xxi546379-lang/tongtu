@@ -525,7 +525,7 @@ public sealed class CertService : IDisposable
 
             // 写用户根存储由系统强制确认：certutil 同样会拉起“安全警告”对话框，
             // 有人在电脑前时等用户点“是”（最长 20 秒）；常驻/无头场景超时即返回提示。
-            var outcome = InstallWithCertutil(CaCertPath, TimeSpan.FromSeconds(20));
+            var outcome = InstallWithCertutil(CaCertPath, TimeSpan.FromSeconds(8));
             if (outcome == CertutilOutcome.Succeeded && WaitUntilTrusted(publicCert.Thumbprint))
             {
                 log.Info("根 CA 已通过 certutil 安装到当前用户根证书存储");

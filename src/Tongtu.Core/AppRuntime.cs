@@ -209,6 +209,8 @@ public sealed class AppRuntime : IAsyncDisposable
     /// </summary>
     private void PrepareListenPorts()
     {
+        ResolveOwnPortCollisions();
+
         var httpsPort = Options.HttpsPort;
         if (!PortGuard.IsFree(httpsPort))
         {
@@ -453,6 +455,41 @@ public sealed class AppRuntime : IAsyncDisposable
             });
 
         Log.Info($"后台预热完成：{done}/{targets.Length}");
+    }
+
+    /// <summary>
+    /// 自身几套监听端口配成同一个值时，后起的监听必然绑不上：
+    /// 实测 config.json 把 HttpPort 与 HttpsPort 都写 18091，HTTP 先绑成功，
+    /// HTTPS 再绑直接抛 Kestrel 的 "address already in use" 退出，
+    /// 用户只会看到一行英文报错。这里按「只换自己监听端口」的原则提前错开。
+    /// </summary>
+    private void ResolveOwnPortCollisions()
+    {
+        if (Options.HttpPort == Options.HttpsPort)
+        {
+            var http = PortGuard.PickFree(PortGuard.FallbackHttpPorts, Options.HttpsPort);
+            if (http > 0)
+            {
+                Log.Warn($"HTTP 与 HTTPS 端口都配置为 {Options.HttpsPort}，HTTP 改用 {http}（不影响 HTTPS 接管）");
+                Options.HttpPort = http;
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"HTTP 与 HTTPS 端口都配置为 {Options.HttpsPort}，且备用 HTTP 端口（{string.Join(" / ", PortGuard.FallbackHttpPorts)}）均不可用");
+            }
+        }
+
+        if (Options.EnableConnectProxy
+            && (Options.ConnectProxyPort == Options.HttpsPort || Options.ConnectProxyPort == Options.HttpPort))
+        {
+            var proxy = PortGuard.PickFree([48457, 48458, 38457, 38458], Options.HttpsPort);
+            if (proxy > 0)
+            {
+                Log.Warn($"CONNECT 代理端口 {Options.ConnectProxyPort} 与 HTTP/HTTPS 相同，改用 {proxy}");
+                Options.ConnectProxyPort = proxy;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
