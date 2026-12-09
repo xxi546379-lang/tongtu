@@ -6,8 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
-# 三系统 CLI 冒烟：出站 TLS 探测 + 短时服务端口自检。
-# GUI / 托盘 / 常驻版仍是 Windows 专属，不在本工作流范围。
+# 各 OS×架构原生 runner 上构建 + 单元测试 + 自检 + 短时服务冒烟。
+# fail-closed：任一腿自检/冒烟失败即 CI 变红，对应架构不进入「已验证」清单。
+# GUI / 托盘 / 常驻版仍是 Windows x64 专属，不在本工作流范围。
 jobs:
   cli-smoke:
     strategy:
@@ -17,9 +18,21 @@ jobs:
           - os: ubuntu-latest
             rid: linux-x64
             ext: ""
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            ext: ""
           - os: windows-latest
             rid: win-x64
             ext: ".exe"
+          - os: windows-latest
+            rid: win-x86
+            ext: ".exe"
+          - os: windows-11-arm
+            rid: win-arm64
+            ext: ".exe"
+          - os: macos-15-intel
+            rid: osx-x64
+            ext: ""
           - os: macos-latest
             rid: osx-arm64
             ext: ""
@@ -34,6 +47,12 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
+      - name: 记录 runner 架构（取证留痕）
+        shell: bash
+        run: |
+          if [ -f /proc/cpuinfo ]; then uname -m; else sw_vers; uname -m; fi
+          dotnet --info | sed -n '1,12p'
+
       - name: 单元测试
         run: dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release --nologo
 
@@ -44,8 +63,8 @@ jobs:
           -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true
           -o out --nologo -v q
 
-      - name: 发布 Windows 界面版 / 常驻版（仅 Windows）
-        if: runner.os == 'Windows'
+      - name: 发布 Windows 界面版 / 常驻版（仅 win-x64）
+        if: matrix.rid == 'win-x64'
         run: |
           dotnet publish src/Tongtu.App/Tongtu.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out-app --nologo -v q
           dotnet publish src/Tongtu.Resident/Tongtu.Resident.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out-res --nologo -v q
