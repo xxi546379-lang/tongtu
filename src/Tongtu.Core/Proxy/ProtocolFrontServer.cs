@@ -197,6 +197,16 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
                 var sniff = await SniffAsync(stream, cancellationToken);
                 if (sniff.Prefix.Length == 0)
                 {
+                    // 正常的 SSH 客户端连上后不会先说话：它要等服务端先发 banner。
+                    // 这里嗅探超时且一个字节都没收到，只能是“服务端先说”的协议；
+                    // 开了 443 SSH 分流时按 SSH 转发，否则仍是原来的直接关闭。
+                    if (sniff.TimedOut && options.EnableSshOver443)
+                    {
+                        LogDecision(remoteIp, sniff with { Category = "SSH" },
+                            (int)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                        await ForwardSshAsync(client, stream, sniff.Prefix, remoteIp, cancellationToken);
+                    }
+
                     // 客户端建立连接后未发送任何数据就断开
                     return;
                 }
