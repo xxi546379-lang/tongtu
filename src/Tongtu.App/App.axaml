@@ -11,9 +11,9 @@
         <ResourceDictionary x:Key="Dark">
           <SolidColorBrush x:Key="Bg" Color="#12151A" />
           <SolidColorBrush x:Key="Sidebar" Color="#0E1116" />
-          <SolidColorBrush x:Key="Card" Color="#1B1F26" />
-          <SolidColorBrush x:Key="Panel2" Color="#242A33" />
-          <SolidColorBrush x:Key="Hover" Color="#1A1F27" />
+          <SolidColorBrush x:Key="Card" Color="#1D222A" />
+          <SolidColorBrush x:Key="Panel2" Color="#272E38" />
+          <SolidColorBrush x:Key="Hover" Color="#222833" />
           <SolidColorBrush x:Key="BorderBrush" Color="#1AFFFFFF" />
           <SolidColorBrush x:Key="Ink1" Color="#F2F4F7" />
           <SolidColorBrush x:Key="Ink2" Color="#B9C1CC" />
@@ -199,6 +199,9 @@
       <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
       <Setter Property="Opacity" Value="0.88" />
     </Style>
+    <Style Selector="Button.primary:pressed /template/ ContentPresenter">
+      <Setter Property="Opacity" Value="0.78" />
+    </Style>
 
     <Style Selector="Button.ghost">
       <Setter Property="Background" Value="Transparent" />
@@ -279,7 +282,7 @@
     </Style>
     <Style Selector="ListBoxItem">
       <Setter Property="Padding" Value="0" />
-      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="MinHeight" Value="36" />
       <Setter Property="CornerRadius" Value="6" />
     </Style>
     <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
@@ -294,7 +297,7 @@
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
       <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="CornerRadius" Value="10" />
       <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
       <Setter Property="FontSize" Value="11.5" />
       <Setter Property="Padding" Value="12,10" />

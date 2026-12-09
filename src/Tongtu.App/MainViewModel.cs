@@ -36,7 +36,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string sessionText = "0";
     private string requestText = "0";
     private string peakText = "0 B/s";
+    private string uploadPeakText = "0 B/s";
     private double peakDownloadRate;
+    private double peakUploadRate;
     private string statusText = "就绪";
     private string logText = string.Empty;
     private string modeText = "hosts 重定向";
@@ -306,6 +308,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string RequestText { get => requestText; private set => SetField(ref requestText, value); }
 
     public string PeakText { get => peakText; private set => SetField(ref peakText, value); }
+
+    public string UploadPeakText { get => uploadPeakText; private set => SetField(ref uploadPeakText, value); }
 
     /// <summary>
     /// 供诊断窗口复用同一份运行时（配置、缓存、证书），不要另建实例。
@@ -1395,6 +1399,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             peakDownloadRate = downloadRate;
             PeakText = FormatRate(peakDownloadRate);
         }
+        if (uploadRate > peakUploadRate)
+        {
+            peakUploadRate = uploadRate;
+            UploadPeakText = FormatRate(peakUploadRate);
+        }
 
         TrafficUpdated?.Invoke((double[])uploadRates.Clone(), (double[])downloadRates.Clone());
     }
@@ -1408,7 +1417,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         Array.Clear(uploadRates);
         Array.Clear(downloadRates);
         peakDownloadRate = 0;
+        peakUploadRate = 0;
         PeakText = "-";
+        UploadPeakText = "-";
         SampleTraffic();
     }
 

@@ -6,56 +6,56 @@
         Height="660"
         MinWidth="720"
         MinHeight="480"
-        Background="#12141A"
+        Background="{DynamicResource Bg}"
         RequestedThemeVariant="Dark"
         WindowStartupLocation="CenterOwner">
 
   <Window.Styles>
     <Style Selector="TextBlock">
-      <Setter Property="Foreground" Value="#E5E7EB" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
       <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI" />
       <Setter Property="FontSize" Value="12" />
     </Style>
     <Style Selector="TextBlock.muted">
-      <Setter Property="Foreground" Value="#94A3B8" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
     </Style>
     <Style Selector="TextBlock.mono">
       <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
       <Setter Property="FontSize" Value="12" />
-      <Setter Property="Foreground" Value="#CBD5E1" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
     </Style>
     <Style Selector="TextBlock.mark">
       <Setter Property="FontSize" Value="13" />
       <Setter Property="FontWeight" Value="Bold" />
-      <Setter Property="Foreground" Value="#64748B" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
     </Style>
     <Style Selector="TextBlock.mark.ok">
-      <Setter Property="Foreground" Value="#22C55E" />
+      <Setter Property="Foreground" Value="{DynamicResource Up}" />
     </Style>
     <Style Selector="TextBlock.mark.warn">
-      <Setter Property="Foreground" Value="#F59E0B" />
+      <Setter Property="Foreground" Value="{DynamicResource Warn}" />
     </Style>
     <Style Selector="TextBlock.mark.fail">
-      <Setter Property="Foreground" Value="#EF4444" />
+      <Setter Property="Foreground" Value="{DynamicResource Down}" />
     </Style>
     <Style Selector="TextBlock.concl">
-      <Setter Property="Foreground" Value="#94A3B8" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style Selector="TextBlock.concl.ok">
-      <Setter Property="Foreground" Value="#86EFAC" />
+      <Setter Property="Foreground" Value="{DynamicResource Up}" />
     </Style>
     <Style Selector="TextBlock.concl.warn">
-      <Setter Property="Foreground" Value="#FCD34D" />
+      <Setter Property="Foreground" Value="{DynamicResource Warn}" />
     </Style>
     <Style Selector="TextBlock.concl.fail">
-      <Setter Property="Foreground" Value="#FCA5A5" />
+      <Setter Property="Foreground" Value="{DynamicResource Down}" />
     </Style>
     <Style Selector="Button">
-      <Setter Property="Background" Value="#1F2530" />
-      <Setter Property="Foreground" Value="#E5E7EB" />
+      <Setter Property="Background" Value="{DynamicResource Panel2}" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="CornerRadius" Value="8" />
       <Setter Property="Padding" Value="14,7" />
       <Setter Property="Margin" Value="0,0,8,0" />
     </Style>
@@ -74,10 +74,10 @@
       <ItemsControl ItemsSource="{Binding Items}">
         <ItemsControl.ItemTemplate>
           <DataTemplate>
-            <Border Background="#171A22"
-                    BorderBrush="#262B36"
+            <Border Background="{DynamicResource Card}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
-                    CornerRadius="8"
+                    CornerRadius="10"
                     Padding="14,12"
                     Margin="0,0,0,10">
               <StackPanel Spacing="7">
@@ -103,7 +103,7 @@
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
 
-                <Border Background="#0E1117" CornerRadius="6" Padding="10,7">
+                <Border Background="{DynamicResource Panel2}" CornerRadius="8" Padding="10,7">
                   <TextBlock Text="{Binding Conclusion}"
                              Classes="concl"
                              Classes.ok="{Binding IsOk}"
