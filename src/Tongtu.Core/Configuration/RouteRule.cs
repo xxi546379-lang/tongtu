@@ -50,6 +50,9 @@ public sealed record RouteRule
     /// <summary>解析固定 IP 配置；非法或为空返回 null。</summary>
     public IPAddress? ResolveFixedIp()
         => IPAddress.TryParse(FixedIp, out var address) ? address : null;
+
+    /// <summary>规则条目归一化：预置响应状态码与 Mime 落到合法区间/默认值。</summary>
+    internal RouteRule Normalized() => this with { Preset = Preset?.Normalized() };
 }
 
 /// <summary>
@@ -68,4 +71,14 @@ public sealed record PresetResponse
     /// <summary>响应正文；为空不写正文。</summary>
     [JsonPropertyName("ContentValue")]
     public string? Body { get; init; }
+
+    private const string DefaultMime = "text/plain;charset=utf-8";
+
+    /// <summary>归一化：状态码限定 100..599，空白 Mime 回退默认纯文本。</summary>
+    internal PresetResponse Normalized()
+    {
+        var status = Status is >= 100 and <= 599 ? Status : 200;
+        var mime = string.IsNullOrWhiteSpace(Mime) ? DefaultMime : Mime;
+        return this with { Status = status, Mime = mime };
+    }
 }

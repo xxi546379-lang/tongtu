@@ -394,7 +394,7 @@ public sealed class DomainResolver
 
     public void Clear() => cache.Clear();
 
-    private Task EnsureSnapshotLoadedAsync() => snapshotPath is null ? Task.CompletedTask : snapshotLoader.Value;
+    internal Task EnsureSnapshotLoadedAsync() => snapshotPath is null ? Task.CompletedTask : snapshotLoader.Value;
 
     internal bool TryGetSnapshot(string host, out ResolvedAddress[] addresses)
     {
@@ -473,7 +473,19 @@ public sealed class DomainResolver
             var cutoff = DateTimeOffset.UtcNow - SnapshotTtl;
             foreach (var pair in data)
             {
+                if (string.IsNullOrWhiteSpace(pair.Key) || pair.Value is null)
+                {
+                    continue;
+                }
+
                 var entries = pair.Value
+                    .Where(entry => entry is not null)
+                    .Where(entry => IPAddress.TryParse(entry!.Address, out _))
+                    .Select(entry => new IpCacheEntry(
+                        entry!.Address!,
+                        Math.Max(0, entry.Ms),
+                        entry.At,
+                        entry.Validated))
                     .Where(entry => entry.At >= cutoff)
                     .ToArray();
                 if (entries.Length > 0)

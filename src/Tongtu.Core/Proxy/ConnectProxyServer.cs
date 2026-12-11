@@ -713,8 +713,9 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
 
         var gate = selectionGates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        return await WithGateAsync(gate, cancellationToken, SelectBodyAsync).ConfigureAwait(false);
+
+        async Task<IPAddress?> SelectBodyAsync()
         {
             // 等闸门期间可能已有别的连接选好并写入缓存，先复查再自己选。
             if (TryGetCachedTarget(key, port, ignoreFailures, excluded) is { } waited)
@@ -725,9 +726,33 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             return await SelectTargetCoreAsync(
                 host, port, config, addresses, cancellationToken, ignoreFailures, excluded).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 闸门临界区：只有真正拿到信号量才在 finally 里 Release。
+    /// 等待期被取消（StopAsync 触发全局取消）时 <see cref="SemaphoreSlim.WaitAsync(CancellationToken)"/>
+    /// 不会获取计数，此时若仍无条件 Release，计数会超过上限并抛 <see cref="SemaphoreFullException"/>。
+    /// 抽成 internal 静态方法，供单测覆盖取消等待路径。
+    /// </summary>
+    internal static async Task<T?> WithGateAsync<T>(
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken,
+        Func<Task<T?>> body)
+        where T : class
+    {
+        var acquired = false;
+        try
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            acquired = true;
+            return await body().ConfigureAwait(false);
+        }
         finally
         {
-            gate.Release();
+            if (acquired)
+            {
+                gate.Release();
+            }
         }
     }
 

@@ -17,9 +17,12 @@ public sealed class DataPaths
 
     public DataPaths(string? root = null)
     {
-        Root = root
-            ?? Environment.GetEnvironmentVariable("TONGTU_HOME")
-            ?? GetDefaultRoot();
+        var envHome = Environment.GetEnvironmentVariable("TONGTU_HOME");
+        Root = !string.IsNullOrWhiteSpace(root)
+            ? root
+            : !string.IsNullOrWhiteSpace(envHome)
+                ? envHome
+                : GetDefaultRoot();
 
         Directory.CreateDirectory(Root);
         Directory.CreateDirectory(CertDir);

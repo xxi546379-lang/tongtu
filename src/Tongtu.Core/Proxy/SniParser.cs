@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 
 namespace Tongtu.Core.Proxy;
@@ -175,4 +176,65 @@ internal static class SniParser
 
     private static bool IsValidLabel(ReadOnlySpan<char> label)
         => label.Length is > 0 and <= 63 && label[0] != '-' && label[^1] != '-';
+
+    /// <summary>
+    /// HTTP 反代路径的 Host 闸门：IP 字面量或合法 LDH 主机名（允许单标签），
+    /// 与 CONNECT 正向代理的 <c>IsValidConnectHost</c> 口径一致。空格、控制符、
+    /// 下划线、端口、方括号端口等畸形写法在此拒绝，不进规则匹配与转发。
+    /// </summary>
+    internal static bool IsValidHostAuthority(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        var value = host.Trim().TrimEnd('.');
+        if (value.Length is 0 or > 253)
+        {
+            return false;
+        }
+
+        // IPv6 字面量在 Host 头里带方括号；只在成对出现时剥离。
+        if (value.StartsWith('[') && value.EndsWith(']') && value.Length > 2)
+        {
+            value = value[1..^1];
+        }
+
+        if (IPAddress.TryParse(value, out var parsedIp))
+        {
+            // TryParse 会宽松剥掉 host:port 后缀（"[::1]:443" 也能解析），
+            // 必须与规范化结果一致才算 IP 字面量，否则继续走域名校验拒绝。
+            if (string.Equals(parsedIp.ToString(), value, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (IsValidHostName(value))
+        {
+            return true;
+        }
+
+        return IsValidLdhLabel(value.AsSpan());
+    }
+
+    /// <summary>单标签 LDH 校验：字符集仅限字母/数字/连字符，首尾不能是连字符。</summary>
+    private static bool IsValidLdhLabel(ReadOnlySpan<char> label)
+    {
+        if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-')
+        {
+            return false;
+        }
+
+        foreach (var ch in label)
+        {
+            if (ch is not ((>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }

@@ -209,46 +209,55 @@ public sealed class UpdateService : IDisposable
         // 每次都重新下，避免残留的旧包被当成新包安装
         TryDelete(targetPath);
 
-        using var response = await http.GetAsync(package.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-
-        var total = response.Content.Headers.ContentLength ?? package.Size;
-        string? hashError = null;
-
-        await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
-        await using (var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        using (var sha = SHA256.Create())
-        await using (var crypto = new CryptoStream(target, sha, CryptoStreamMode.Write))
+        try
         {
-            var buffer = new byte[81920];
-            long received = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+            using var response = await http.GetAsync(package.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            response.EnsureSuccessStatusCode();
+
+            var total = response.Content.Headers.ContentLength ?? package.Size;
+            string? hashError = null;
+
+            await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
+            await using (var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var sha = SHA256.Create())
+            await using (var crypto = new CryptoStream(target, sha, CryptoStreamMode.Write))
             {
-                await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                received += read;
-                if (total > 0 && progress is not null)
+                var buffer = new byte[81920];
+                long received = 0;
+                int read;
+                while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
                 {
-                    progress.Report(Math.Clamp((double)received / total, 0, 1));
+                    await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                    received += read;
+                    if (total > 0 && progress is not null)
+                    {
+                        progress.Report(Math.Clamp((double)received / total, 0, 1));
+                    }
+                }
+
+                await crypto.FlushFinalBlockAsync(cancellationToken);
+
+                var actual = Convert.ToHexString(sha.Hash ?? []);
+                if (!string.IsNullOrWhiteSpace(package.Sha256) &&
+                    !string.Equals(actual, package.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    // 只记录，删除动作必须放到 using 之外：此处 FileStream 尚未释放，
+                    // 直接删会抛 "file is being used by another process"，脏包留在磁盘上导致后续更新永久失败。
+                    hashError = $"安装包校验失败：期望 {package.Sha256}，实际 {actual}。";
                 }
             }
 
-            await crypto.FlushFinalBlockAsync(cancellationToken);
-
-            var actual = Convert.ToHexString(sha.Hash ?? []);
-            if (!string.IsNullOrWhiteSpace(package.Sha256) &&
-                !string.Equals(actual, package.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (hashError is not null)
             {
-                // 只记录，删除动作必须放到 using 之外：此处 FileStream 尚未释放，
-                // 直接删会抛 "file is being used by another process"，脏包留在磁盘上导致后续更新永久失败。
-                hashError = $"安装包校验失败：期望 {package.Sha256}，实际 {actual}。";
+                TryDelete(targetPath);
+                throw new InvalidDataException(hashError + "已删除下载文件。");
             }
         }
-
-        if (hashError is not null)
+        catch
         {
+            // 中途断网 / 连接中断 / 流读取失败：清理半截文件，避免下次更新把残包当新包校验。
             TryDelete(targetPath);
-            throw new InvalidDataException(hashError + "已删除下载文件。");
+            throw;
         }
 
         progress?.Report(1);

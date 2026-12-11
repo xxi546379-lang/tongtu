@@ -269,10 +269,21 @@ public static class ConfigLoader
         options.DohServers = SanitizeEndpoints(options.DohServers);
         options.FallbackDns = SanitizeEndpoints(options.FallbackDns);
         options.RouteRules = SanitizeRouteRules(options.RouteRules);
+        foreach (var key in options.RouteRules.Keys.ToArray())
+        {
+            if (options.RouteRules[key] is { } rule)
+            {
+                options.RouteRules[key] = rule.Normalized();
+            }
+        }
 
         if (options.ConnectTimeoutMs <= 0)
         {
             options.ConnectTimeoutMs = 10_000;
+        }
+        else if (options.ConnectTimeoutMs > 60_000)
+        {
+            options.ConnectTimeoutMs = 60_000;
         }
 
         if (options.ConnectProxyPort <= 0)
@@ -301,6 +312,10 @@ public static class ConfigLoader
         if (options.InspectionIntervalSeconds < 30)
         {
             options.InspectionIntervalSeconds = 30;
+        }
+        else if (options.InspectionIntervalSeconds > 3600)
+        {
+            options.InspectionIntervalSeconds = 3600;
         }
 
         if (options.LogKeepDays is < 1 or > 90)

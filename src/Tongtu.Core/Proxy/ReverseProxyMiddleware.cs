@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Http;
@@ -53,7 +54,7 @@ public sealed class ReverseProxyMiddleware
         {
             context.Response.ContentType = "application/json;charset=utf-8";
             await context.Response.WriteAsync(
-                $$"""{"status":"ok","host":"{{context.Request.Host.Value}}","path":"{{context.Request.Path}}"}""");
+                BuildHealthPayload(context.Request.Host.Value, context.Request.Path));
             return;
         }
 
@@ -71,6 +72,14 @@ public sealed class ReverseProxyMiddleware
         if (host.Length is 0 or > 253)
         {
             await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "Host 请求头为空或长度非法");
+            return;
+        }
+
+        // 字符集闸门：空格/控制符/下划线/端口等非法写法既匹配不上规则，也会在下面
+        // 拼 Uri 时抛未分类的 UriFormatException 变成 500；这里与 CONNECT 路径同口径拒绝。
+        if (!SniParser.IsValidHostAuthority(host))
+        {
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "Host 请求头包含非法字符");
             return;
         }
 
@@ -117,11 +126,7 @@ public sealed class ReverseProxyMiddleware
         var scheme = context.Request.Scheme;
         var baseUri = new Uri($"{scheme}://{host}/");
         var destination = baseUri;
-        if (!string.IsNullOrWhiteSpace(config.RedirectTo)
-            && Uri.TryCreate(baseUri, config.RedirectTo, out var configuredDestination))
-        {
-            destination = configuredDestination;
-        }
+        _ = TryResolveDestination(baseUri, config.RedirectTo, out destination);
 
         // 去掉本地监听端口，避免把 github.com:8443 之类的端口带到上游
         context.Request.Host = new HostString(host);
@@ -136,11 +141,54 @@ public sealed class ReverseProxyMiddleware
         log.Detail($"{context.Request.Method} {scheme}://{host}{context.Request.Path}{context.Request.QueryString} -> {destination}");
 
         var error = await forwarder.SendAsync(context, destination.ToString(), invoker, requestConfig, HttpTransformer.Default);
-        if (error != ForwarderError.None && !context.Response.HasStarted)
+        if (error != ForwarderError.None)
         {
             var feature = context.Features.Get<IForwarderErrorFeature>();
-            await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"代理失败：{error} {feature?.Exception?.Message}");
+            var requestLine = $"{context.Request.Method} {host}{context.Request.Path}{context.Request.QueryString}";
+            // 失败原因先落连接失败日志：否则只写进 502 响应体，服务端日志里看不出是
+            // 拒绝/重置/超时还是 TLS/目的地不可达，反馈包也拿不到分类。
+            log.ConnectFail(FormatForwardFailure(requestLine, error, feature?.Exception));
+            if (!context.Response.HasStarted)
+            {
+                await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"代理失败：{error} {feature?.Exception?.Message}");
+            }
         }
+    }
+
+    /// <summary>解析规则配置的转发目的地：仅放行 http/https 绝对 URI 或相对引用；其余回退基址。</summary>
+    internal static bool TryResolveDestination(Uri baseUri, string? redirectTo, out Uri destination)
+    {
+        destination = baseUri;
+        if (string.IsNullOrWhiteSpace(redirectTo))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(baseUri, redirectTo, out var candidate))
+        {
+            return false;
+        }
+
+        if (candidate.Scheme != Uri.UriSchemeHttp && candidate.Scheme != Uri.UriSchemeHttps)
+        {
+            return false;
+        }
+
+        destination = candidate;
+        return true;
+    }
+
+    /// <summary>健康检查响应 JSON：Host/Path 由请求头带入，必须经序列化转义，不能插值拼接。</summary>
+    internal static string BuildHealthPayload(string host, string path)
+        => JsonSerializer.Serialize(new { status = "ok", host, path });
+
+    /// <summary>格式化转发失败行：保留 ForwarderError 分类与异常类型/可读消息。</summary>
+    internal static string FormatForwardFailure(string requestLine, ForwarderError error, Exception? exception)
+    {
+        var reason = exception is null
+            ? error.ToString()
+            : $"{error} {exception.GetType().Name}: {exception.Message}";
+        return $"反向代理 {requestLine} 失败：{reason}";
     }
 
     private static async Task WriteErrorAsync(HttpContext context, int statusCode, string message)

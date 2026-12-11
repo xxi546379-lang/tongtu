@@ -427,6 +427,30 @@ public sealed class HostsFileService
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         });
-        process?.WaitForExit(3000);
+
+        if (process is null)
+        {
+            return;
+        }
+
+        // 两路输出并发读完，避免任一路管道写满把子进程堵住；超时未退出直接 Kill，不留挂起进程。
+        var outputTask = process.StandardOutput.ReadToEndAsync();
+        var errorTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(3000))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception)
+            {
+                // 进程已退出或无权结束，忽略
+            }
+
+            return;
+        }
+
+        _ = outputTask.GetAwaiter().GetResult();
+        _ = errorTask.GetAwaiter().GetResult();
     }
 }

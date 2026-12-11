@@ -49,9 +49,14 @@ public static class FeedbackLinks
     public static string? IssueUrl(string? feedbackUrl, string title, string body)
     {
         var url = feedbackUrl?.Trim();
-        if (string.IsNullOrWhiteSpace(url)
-            || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-            || url.Contains('@'))
+        if (string.IsNullOrWhiteSpace(url) || url.Contains('@'))
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+                && !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)))
         {
             return null;
         }

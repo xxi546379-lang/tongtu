@@ -136,13 +136,28 @@ public sealed class UpstreamConnector
             catch (Exception ex)
             {
                 failures.Add(ex);
-                // 把连不上的候选拉黑一分钟：否则下次解析仍会把它排进来，
-                // 每次请求都白等一个 connectTimeout（10 秒）才轮到下一个 IP。
-                resolver.Failures.MarkFailed(candidate.Address, port: port);
+                // 只有网络层不可达才把候选拉黑一分钟：TLS 认证/证书失败说明 IP 可达，
+                // 只是策略/SNI 口径不符，拉黑健康节点会让后续连接整批绕开可用边缘。
+                if (IsNetworkLevelFailure(ex))
+                {
+                    resolver.Failures.MarkFailed(candidate.Address, port: port);
+                }
+
                 return null;
             }
         }
     }
+
+    /// <summary>
+    /// 判定异常是否属于「IP 网络层不可达」。认证/TLS 策略失败与外部主动取消
+    /// 不是节点可达性问题，不进 IP 失败缓存；其余（拒绝/重置/超时/IO/HTTP 层）计入。
+    /// </summary>
+    internal static bool IsNetworkLevelFailure(Exception ex) => ex switch
+    {
+        AuthenticationException => false,
+        OperationCanceledException => false,
+        _ => true,
+    };
 
     /// <summary>输掉竞速但握手晚了一步成功的连接，必须回收，否则句柄泄漏。</summary>
     private static void DisposeLateWinners(List<Task<Stream?>> losers)
