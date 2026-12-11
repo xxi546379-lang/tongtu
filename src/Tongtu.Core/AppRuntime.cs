@@ -98,6 +98,15 @@ public sealed class AppRuntime : IAsyncDisposable
         Options = options;
         Paths = new DataPaths(dataDir ?? options.DataDir);
         Log = new LogBus();
+
+        // 配置加载失败发生在总线构造之前：把暂存的故障记录补记进总线（取走即清，不重复补记）。
+        var configFailure = ConfigLoader.TakeRecentFailure();
+        if (configFailure is not null)
+        {
+            Log.Fault($"配置文件加载失败（{configFailure.Path}），已回落默认值：" +
+                       $"{configFailure.ExceptionTypeName} {configFailure.Message}");
+        }
+
         Rules = new DomainRuleTable(options.RouteRules);
         Reliability = new IpReliability();
 
@@ -508,6 +517,7 @@ public sealed class AppRuntime : IAsyncDisposable
             await StopStepAsync("HTTP/HTTPS 服务", () => Server.DisposeAsync().AsTask());
             await StopStepAsync("客户端连接池", () => { Clients.Dispose(); return Task.CompletedTask; });
             await StopStepAsync("证书服务", () => { Certs.Dispose(); return Task.CompletedTask; });
+            await StopStepAsync("解析器", () => { Resolver.Dispose(); return Task.CompletedTask; });
         }
         finally
         {

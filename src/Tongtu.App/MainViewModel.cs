@@ -1744,7 +1744,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public void OpenFeedback()
     {
-        FeedbackText = BuildFeedbackSummary();
+        // 摘要整段先脱敏：剪贴板复制、邮件草稿、工单链接都读 FeedbackText，
+        // 不能只在「保存诊断包」时才抹身份信息。
+        FeedbackText = LogSanitizer.Redact(BuildFeedbackSummary());
         CanMailFeedback = BuildMailtoUrl() is not null;
         CanOpenIssue = BuildIssueUrl() is not null;
         FeedbackTip = "下面这段就是全部内容。可以自己删掉不想发的部分；先存诊断包，再选一种方式发出去。";

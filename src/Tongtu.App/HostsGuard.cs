@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Tongtu.Core;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Hosts;
 
@@ -150,23 +151,8 @@ internal sealed class HostsGuard
         catch (Exception ex)
         {
             log.Error($"写入界面版状态文件失败：{ex.Message}");
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
             return false;
-        }
-    }
-
-    private static void TryDelete(string? path)
-    {
-        try
-        {
-            if (path is not null && File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
-            // 临时文件删不掉不阻断主流程
         }
     }
 

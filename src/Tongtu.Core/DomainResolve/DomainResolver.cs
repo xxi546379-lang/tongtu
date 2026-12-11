@@ -16,7 +16,7 @@ public sealed record IpCacheEntry(string Address, int Ms, DateTimeOffset At, boo
 /// 域名解析 + 测速 + 分层缓存。
 /// 只把 TCP 连得通的地址当作可用结果；快照命中时先返回历史 IP，再后台刷新。
 /// </summary>
-public sealed class DomainResolver
+public sealed class DomainResolver : IDisposable
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan SnapshotCacheTtl = TimeSpan.FromSeconds(30);
@@ -67,10 +67,11 @@ public sealed class DomainResolver
     private readonly PlainDnsClient plain;
     private readonly LogBus log;
     private readonly string? snapshotPath;
-    private readonly ConcurrentDictionary<string, CacheItem> cache = new();
+    private readonly ConcurrentDictionary<string, CacheItem> cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, IpCacheEntry[]> snapshot = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> refreshing = new();
     private readonly SemaphoreSlim snapshotWriteLock = new(1, 1);
+    private bool disposed;
 
     /// <summary>同域名快照条目的「读改写」互斥；落盘锁只管文件，管不住内存里的覆盖。</summary>
     private readonly object snapshotMergeGate = new();
@@ -393,6 +394,24 @@ public sealed class DomainResolver
     }
 
     public void Clear() => cache.Clear();
+
+    /// <summary>测试用：内存缓存键是否按忽略大小写比较（与快照/失败缓存口径一致）。</summary>
+    internal bool CacheComparerIgnoresCase => cache.Comparer == StringComparer.OrdinalIgnoreCase;
+
+    /// <summary>测试用：内存缓存当前键数。</summary>
+    internal int CacheEntryCountForTest => cache.Count;
+
+    /// <summary>释放快照落盘信号量；在所有解析/探测服务停止后由 runtime 释放序列调用。</summary>
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        snapshotWriteLock.Dispose();
+    }
 
     internal Task EnsureSnapshotLoadedAsync() => snapshotPath is null ? Task.CompletedTask : snapshotLoader.Value;
 

@@ -241,7 +241,9 @@ internal static class Program
 
         try
         {
-            var body = BuildCrashBody(exception);
+            // 崩溃快照本体（含完整堆栈与内嵌路径/主机名）整段过脱敏后再落盘；
+            // 环境字段 OS/架构/运行时/管理员/时长/阶段不含身份字段，保持原样。
+            var body = LogSanitizer.Redact(BuildCrashBody(exception));
             var stamp = DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss-fff");
 
             // 安装目录可能是 Program Files 等无写权限位置；先试安装目录，

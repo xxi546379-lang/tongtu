@@ -220,23 +220,8 @@ internal static class AppSession
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                TryDelete(tempPath);
+                SafeFile.TryDeleteTemp(tempPath);
             }
-        }
-    }
-
-    private static void TryDelete(string? path)
-    {
-        try
-        {
-            if (path is not null && File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
-            // 临时文件删不掉不阻断主流程，下次写入会覆盖同名临时文件。
         }
     }
 }

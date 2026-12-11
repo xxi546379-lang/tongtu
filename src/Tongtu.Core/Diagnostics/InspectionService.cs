@@ -112,7 +112,8 @@ public sealed class InspectionService : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                log.Warn($"巡检异常：{ex.Message}");
+                // 巡检异常不等于程序崩溃，级别维持 Warn；补异常类型名与一行堆栈摘要，便于事后定位。
+                log.Warn($"巡检异常：{ex.GetType().Name} {ex.Message}{StackTraceSummary(ex)}");
             }
 
             try
@@ -249,6 +250,23 @@ public sealed class InspectionService : IAsyncDisposable
         {
             Interlocked.Exchange(ref running, 0);
         }
+    }
+
+    /// <summary>
+    /// 一行堆栈摘要：取堆栈首帧并截断，避免整段堆栈撑爆运行日志；无堆栈时返回空串。
+    /// </summary>
+    internal static string StackTraceSummary(Exception ex)
+    {
+        var firstLine = ex.StackTrace?
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault()?
+            .Trim();
+        if (string.IsNullOrEmpty(firstLine))
+        {
+            return string.Empty;
+        }
+
+        return $" @ {(firstLine.Length > 160 ? firstLine[..160] : firstLine)}";
     }
 
     private bool TryRepairHosts()

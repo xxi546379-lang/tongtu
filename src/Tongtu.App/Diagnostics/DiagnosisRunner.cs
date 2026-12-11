@@ -218,6 +218,7 @@ public sealed class DiagnosisRunner
         {
             addresses = Array.Empty<Core.DomainResolve.ResolvedAddress>();
             dns.Detail = ex.Message;
+            runtime.Log.Warn($"诊断 DNS 解析失败（{host}）：{ex.GetType().Name} {ex.Message}");
         }
 
         if (addresses.Count == 0)
@@ -251,6 +252,7 @@ public sealed class DiagnosisRunner
         {
             probes = Array.Empty<ProbeResult>();
             tcp.Detail = ex.Message;
+            runtime.Log.Warn($"诊断 TCP/TLS 探测失败（{host}）：{ex.GetType().Name} {ex.Message}");
         }
 
         var connected = probes.Where(p => p.ConnectMs.HasValue).ToArray();
@@ -339,9 +341,10 @@ public sealed class DiagnosisRunner
         {
             mapped = runtime.Hosts.VerifyDomains(new[] { host });
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             mapped = false;
+            runtime.Log.Warn($"诊断 hosts 校验失败（{host}）：{ex.GetType().Name} {ex.Message}");
         }
 
         if (mapped)

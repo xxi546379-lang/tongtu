@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Tongtu.Core.Diagnostics;
 
 namespace Tongtu.Core.Configuration;
 
@@ -15,13 +16,28 @@ public static class ConfigLoader
         WriteIndented = true,
     };
 
+    // 启动期 AppRuntime 是先 Load 配置、后构造 LogBus 的：配置损坏发生时总线尚未接通，
+    // 先把失败信息暂存在这里，总线构造出来后由 AppRuntime 补记一条；同时直接落 fault 文件兜底。
+    private static volatile LoadFailure? recentFailure;
+
+    /// <summary>一次配置加载失败的留痕信息（路径 + 异常类型名 + Message）。</summary>
+    public sealed record LoadFailure(string Path, string ExceptionTypeName, string Message);
+
+    /// <summary>取出并清掉最近一次配置加载失败记录；取走后不会再重复补记。</summary>
+    public static LoadFailure? TakeRecentFailure() => Interlocked.Exchange(ref recentFailure, null);
+
     public static TongtuOptions Load(string? path = null)
     {
         // 显式 --config：只认这一份。解析失败时退回内置默认值但绝不覆盖用户文件，
         // 否则一次手写错误就把配置整份冲掉。
         if (!string.IsNullOrWhiteSpace(path))
         {
-            var explicitOptions = TryLoad(path);
+            var explicitOptions = TryLoad(path, recordFailure: true);
+            if (explicitOptions is null && File.Exists(path))
+            {
+                AppendFaultFile(Path.GetDirectoryName(path));
+            }
+
             var fallback = explicitOptions ?? CreateDefault();
             NormalizeOptions(fallback);
             fallback.LoadedFrom = explicitOptions is null ? null : path;
@@ -34,7 +50,7 @@ public static class ConfigLoader
         // 数据目录是唯一的用户可编辑位置，必须优先。
         // 曾经把程序目录 appsettings.json 排在前面，导致用户改 %LOCALAPPDATA% 下这份重启后毫无反应，
         // 而且不报任何错——排查时会误判成「配置没被读取」。
-        var options = TryLoad(paths.ConfigPath);
+        var options = TryLoad(paths.ConfigPath, recordFailure: true);
         loadedFrom = options is null ? null : paths.ConfigPath;
 
         if (options is null && File.Exists(paths.ConfigPath))
@@ -42,6 +58,7 @@ public static class ConfigLoader
             // 文件存在却解析失败：先留一份现场再落默认值。
             // 直接覆盖会让用户手工改的内容无痕消失，事后完全找不回来。
             BackupBrokenConfig(paths.ConfigPath);
+            AppendFaultFile(paths.Root);
         }
 
         if (options is null)
@@ -49,7 +66,7 @@ public static class ConfigLoader
             // 首次运行：把程序目录的出厂配置播种到数据目录，
             // 让「能改的那一份」从第一天就存在，避免两份并存各改各的。
             var appsettings = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
-            var seeded = TryLoad(appsettings);
+            var seeded = TryLoad(appsettings, recordFailure: false);
             if (seeded is not null)
             {
                 options = seeded;
@@ -191,6 +208,19 @@ public static class ConfigLoader
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+    /// <summary>
+    /// DoH 条目必须是 http/https 绝对 URL：ftp://、mailto:、裸主机:端口等非 http(s) 条目
+    /// 在归一化阶段剔除（与 FB-84/111/133/140 的 URL scheme 闸门口径一致）。
+    /// </summary>
+    private static string[] SanitizeDohServers(IEnumerable<string?>? entries) =>
+        (entries ?? Enumerable.Empty<string?>())
+            .Select(item => item?.Trim() ?? string.Empty)
+            .Where(item => item.Length > 0)
+            .Where(item => Uri.TryCreate(item, UriKind.Absolute, out var uri)
+                && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
     /// <summary>规则键归一化：Trim、去尾点、丢空白键、忽略大小写去重（保留首个条目）。</summary>
     private static Dictionary<string, RouteRule> SanitizeRouteRules(Dictionary<string, RouteRule>? rules)
     {
@@ -214,7 +244,7 @@ public static class ConfigLoader
         return result;
     }
 
-    private static TongtuOptions? TryLoad(string? path)
+    private static TongtuOptions? TryLoad(string? path, bool recordFailure)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
@@ -230,7 +260,42 @@ public static class ConfigLoader
         {
             // 配置文件可能被手工改坏。界面版直接在构造函数里加载配置，
             // 这里一旦抛异常就是进程启动即崩溃；退回内置默认值让程序能起来。
+            // recordFailure=false 用于出厂配置播种等非用户文件路径，失败不覆盖用户配置的故障记录。
+            if (recordFailure)
+            {
+                recentFailure = new LoadFailure(path, ex.GetType().Name, ex.Message);
+            }
+
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 总线未接通前的兜底落盘：直接往数据目录 logs 的 fault 按天文件追加一条故障留痕，
+    /// 口径与 Core SharedFileLogger 的 Fault 路由对齐；只读取暂存记录、不清空（留给总线补记）。
+    /// 写不进去不阻断启动。
+    /// </summary>
+    private static void AppendFaultFile(string? dataRoot)
+    {
+        var failure = recentFailure;
+        if (failure is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var root = string.IsNullOrWhiteSpace(dataRoot) ? Path.GetTempPath() : dataRoot;
+            var logger = new SharedFileLogger(root, 7);
+            logger.Write(new LogEntry(
+                DateTimeOffset.Now,
+                "ERROR",
+                $"配置文件加载失败（{failure.Path}），已回落默认值：{failure.ExceptionTypeName} {failure.Message}",
+                LogCategory.Fault));
+        }
+        catch (Exception)
+        {
+            // 故障留痕写不进去不能影响主流程
         }
     }
 
@@ -266,7 +331,11 @@ public static class ConfigLoader
         // 否则 hosts 会写入尾点/空格域名，同一域名重复条目，规则匹配与快照键口径分裂。
         options.ProbeDomains = SanitizeHostNames(options.ProbeDomains);
         options.HostsDomains = SanitizeHostNames(options.HostsDomains);
-        options.DohServers = SanitizeEndpoints(options.DohServers);
+        options.DohServers = SanitizeDohServers(options.DohServers);
+        if (options.DohServers.Length == 0)
+        {
+            options.DohServers = CreateDefault().DohServers;
+        }
         options.FallbackDns = SanitizeEndpoints(options.FallbackDns);
         options.RouteRules = SanitizeRouteRules(options.RouteRules);
         foreach (var key in options.RouteRules.Keys.ToArray())

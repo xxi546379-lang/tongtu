@@ -13,6 +13,7 @@ public sealed class IpFailureCache
     public static readonly TimeSpan DefaultFailureTtl = TimeSpan.FromMinutes(1);
 
     private readonly ConcurrentDictionary<string, DateTimeOffset> failures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object writeGate = new();
     private int writes;
 
     public bool IsFailed(IPAddress address, int? port = null)
@@ -34,13 +35,16 @@ public sealed class IpFailureCache
 
     public void MarkFailed(IPAddress address, TimeSpan? ttl = null, int? port = null)
     {
-        failures[KeyOf(address, port)] = DateTimeOffset.UtcNow.Add(ttl ?? DefaultFailureTtl);
-
-        // 过期条目只有被 IsFailed 命中时才会删，长期运行会累积只增不减。
-        // 每写入 256 次顺带扫一遍过期项，成本可忽略。
-        if (++writes % 256 == 0)
+        lock (writeGate)
         {
-            PruneExpired();
+            failures[KeyOf(address, port)] = DateTimeOffset.UtcNow.Add(ttl ?? DefaultFailureTtl);
+
+            // 过期条目只有被 IsFailed 命中时才会删，长期运行会累积只增不减。
+            // 每写入 256 次顺带扫一遍过期项，成本可忽略。
+            if (Interlocked.Increment(ref writes) % 256 == 0)
+            {
+                PruneExpired();
+            }
         }
     }
 
@@ -50,15 +54,21 @@ public sealed class IpFailureCache
     public void MarkSuccess(IPAddress address, int? port = null)
     {
         var key = KeyOf(address, port);
-        if (IsFailed(address, port))
+        lock (writeGate)
         {
-            return;
-        }
+            if (IsFailed(address, port))
+            {
+                return;
+            }
 
-        failures.TryRemove(key, out _);
+            failures.TryRemove(key, out _);
+        }
     }
 
     public void Clear() => failures.Clear();
+
+    /// <summary>测试用：写入计数（仅用于观测清扫周期触发进度）。</summary>
+    internal int WritesForTest => Volatile.Read(ref writes);
 
     private static string KeyOf(IPAddress address, int? port)
         => port is null ? address.ToString() : $"{address}#{port}";

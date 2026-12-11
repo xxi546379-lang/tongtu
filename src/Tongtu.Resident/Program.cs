@@ -1,5 +1,6 @@
 using Tongtu.Core;
 using Tongtu.Core.Configuration;
+using Tongtu.Core.Diagnostics;
 
 namespace Tongtu.Resident;
 
@@ -57,6 +58,10 @@ internal static class Program
         var headless = HasFlag(args, "--headless") || exitAfterSeconds > 0;
 
         Supervisor? supervisor = null;
+        // 运行期未处理异常 / 未观测任务异常兜底：必须在 supervisor 构造之前挂上，
+        // 钩子内只读 supervisor 引用，未就绪时写 resident fault 文件兜底，且自身不再抛异常。
+        RegisterExceptionHooks(() => supervisor, paths.Root);
+
         try
         {
             supervisor = new Supervisor(options, settings, settingsPath);
@@ -129,4 +134,72 @@ internal static class Program
     }
 
     private static int ParseInt(string? value) => int.TryParse(value, out var parsed) ? parsed : 0;
+
+    /// <summary>
+    /// 注册未处理异常 / 未观测任务异常兜底钩子（对比界面版 Program.cs:76-85）。
+    /// supervisor 未就绪时不依赖其组件，直接写数据目录 fault 日志；钩子内所有异常吞掉，避免递归崩溃。
+    /// </summary>
+    private static void RegisterExceptionHooks(Func<Supervisor?> supervisorProvider, string dataRoot)
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            try
+            {
+                var ex = e.ExceptionObject as Exception;
+                var supervisor = supervisorProvider();
+                if (supervisor is not null)
+                {
+                    supervisor.Runtime.Log.Fault("未处理异常（常驻版即将退出）", ex);
+                }
+                else
+                {
+                    AppendResidentFault(dataRoot, "未处理异常", ex);
+                }
+            }
+            catch (Exception)
+            {
+                // 钩子内不得再抛异常
+            }
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            try
+            {
+                var supervisor = supervisorProvider();
+                if (supervisor is not null)
+                {
+                    supervisor.Runtime.Log.Fault("未观察的任务异常", e.Exception);
+                }
+                else
+                {
+                    AppendResidentFault(dataRoot, "未观察的任务异常", e.Exception);
+                }
+
+                e.SetObserved();
+            }
+            catch (Exception)
+            {
+                // 钩子内不得再抛异常
+            }
+        };
+    }
+
+    /// <summary>总线/运行时尚未接通时的兜底落盘：复用 Core SharedFileLogger 的 Fault 路由口径。</summary>
+    private static void AppendResidentFault(string dataRoot, string label, Exception? ex)
+    {
+        try
+        {
+            var logger = new SharedFileLogger(dataRoot, 7);
+            logger.Write(new LogEntry(
+                DateTimeOffset.Now,
+                "ERROR",
+                $"{label}：{ex?.GetType().Name} {ex?.Message}",
+                LogCategory.Fault));
+        }
+        catch (Exception)
+        {
+            // 故障留痕写不进去不能影响主流程
+        }
+    }
 }

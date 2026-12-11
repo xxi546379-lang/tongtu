@@ -66,6 +66,8 @@ public partial class DiagnosticWindow : Window
         }
         catch (Exception ex)
         {
+            // 诊断编排异常属程序自身故障，走 Fault 通道落盘；界面文案口径保持不变。
+            runtime.Log.Fault("诊断编排异常", ex);
             SummaryText.Text = $"诊断中断：{ex.Message}";
             return;
         }
