@@ -10,7 +10,7 @@ namespace Tongtu.Core.Http;
 /// 池数量和套接字一路撑大（既是内存/句柄泄漏，也放大了"任意 SNI 都签"的风险面）。
 /// 现在有界 + 只淘汰"空闲够久"的条目，避免把在途请求的池拆掉。
 /// </summary>
-public sealed class ProxyHttpClientFactory
+public sealed class ProxyHttpClientFactory : IDisposable
 {
     private const int DefaultCapacity = 128;
     private static readonly TimeSpan IdleEvictAfter = TimeSpan.FromSeconds(90);
@@ -26,6 +26,32 @@ public sealed class ProxyHttpClientFactory
     }
 
     public int Count => invokers.Count;
+
+    private bool disposed;
+
+    /// <summary>停止/释放时主动回收全部连接池：否则池中 SocketsHttpHandler 的套接字与句柄残留到进程结束。</summary>
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        foreach (var entry in invokers.Values)
+        {
+            try
+            {
+                entry.Invoker.Dispose();
+            }
+            catch (Exception)
+            {
+                // 释放失败不影响主流程
+            }
+        }
+
+        invokers.Clear();
+    }
 
     public HttpMessageInvoker Get(string host, RouteRule config)
     {

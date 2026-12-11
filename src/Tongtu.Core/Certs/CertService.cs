@@ -55,6 +55,9 @@ public sealed class CertService : IDisposable
     private int suppressedRejects;
     private bool disposed;
 
+    /// <summary>测试用：证书在锁外生成完成、二次进锁之前触发，用于复现 Dispose 竞态。</summary>
+    internal Action? AfterCertCreatedForTest { get; set; }
+
     public string CaCertPath { get; }
 
     public string CaPfxPath { get; }
@@ -258,8 +261,16 @@ public sealed class CertService : IDisposable
 
         // 生成证书耗时较长，放在锁外，避免阻塞其他域名命中缓存
         var created = CreateCachedCert(key);
+        AfterCertCreatedForTest?.Invoke();
         lock (cacheGate)
         {
+            // 生成期间可能已经 Dispose：复查 disposed，把刚生成的证书释放掉，不能留在缓存里泄漏。
+            if (disposed)
+            {
+                created.Certificate.Dispose();
+                return null;
+            }
+
             if (cache.TryGetValue(key, out var existing))
             {
                 cacheOrder.Remove(existing);

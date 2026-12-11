@@ -125,11 +125,18 @@ public static class CertStoreCleaner
             store.Open(OpenFlags.ReadOnly);
             foreach (var certificate in store.Certificates)
             {
-                if (MatchesCertificate(certificate)
-                    && !keep.Contains(certificate.Thumbprint)
-                    && !machineOwned.Contains(certificate.Thumbprint))
+                try
                 {
-                    victims.Add(certificate.Thumbprint);
+                    if (MatchesCertificate(certificate)
+                        && !keep.Contains(certificate.Thumbprint)
+                        && !machineOwned.Contains(certificate.Thumbprint))
+                    {
+                        victims.Add(certificate.Thumbprint);
+                    }
+                }
+                finally
+                {
+                    certificate.Dispose();
                 }
             }
         }
@@ -229,7 +236,23 @@ public static class CertStoreCleaner
         {
             using var store = new X509Store(name, location);
             store.Open(OpenFlags.ReadOnly);
-            return store.Certificates.Count(certificate => MatchesCertificate(certificate) && !keep.Contains(certificate.Thumbprint));
+            var count = 0;
+            foreach (var certificate in store.Certificates)
+            {
+                try
+                {
+                    if (MatchesCertificate(certificate) && !keep.Contains(certificate.Thumbprint))
+                    {
+                        count++;
+                    }
+                }
+                finally
+                {
+                    certificate.Dispose();
+                }
+            }
+
+            return count;
         }
         catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
@@ -393,7 +416,14 @@ public static class CertStoreCleaner
             store.Open(OpenFlags.ReadOnly);
             foreach (var certificate in store.Certificates)
             {
-                result.Add(certificate.Thumbprint);
+                try
+                {
+                    result.Add(certificate.Thumbprint);
+                }
+                finally
+                {
+                    certificate.Dispose();
+                }
             }
         }
         catch (Exception ex) when (ex is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException)

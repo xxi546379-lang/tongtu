@@ -216,26 +216,41 @@ public sealed class DohDnsClient : IDisposable
 
     public void Dispose() => http.Dispose();
 
-    private sealed class ServerState
+    internal ServerState GetStateForTest(string server) => states.GetOrAdd(server, _ => new ServerState());
+
+    internal sealed class ServerState
     {
+        private readonly object gate = new();
         private int failures;
         private DateTimeOffset blockedUntil;
 
-        public bool IsAvailable(DateTimeOffset now) => now >= blockedUntil;
+        public bool IsAvailable(DateTimeOffset now)
+        {
+            lock (gate)
+            {
+                return now >= blockedUntil;
+            }
+        }
 
         public void Reset()
         {
-            failures = 0;
-            blockedUntil = DateTimeOffset.MinValue;
+            lock (gate)
+            {
+                failures = 0;
+                blockedUntil = DateTimeOffset.MinValue;
+            }
         }
 
         public void RecordFailure(TimeSpan blockDuration)
         {
-            var count = Interlocked.Increment(ref failures);
-            if (count >= FailureThreshold)
+            lock (gate)
             {
-                blockedUntil = DateTimeOffset.UtcNow.Add(blockDuration);
-                Interlocked.Exchange(ref failures, 0);
+                failures++;
+                if (failures >= FailureThreshold)
+                {
+                    blockedUntil = DateTimeOffset.UtcNow.Add(blockDuration);
+                    failures = 0;
+                }
             }
         }
     }

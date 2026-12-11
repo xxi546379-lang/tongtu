@@ -35,6 +35,8 @@ public partial class DiagnosticWindow : Window
         Closed += (_, _) =>
         {
             cts?.Cancel();
+            cts?.Dispose();
+            cts = null;
             // 诊断窗口自带的独立运行时（--diagnose 路径）需要随窗口一并释放，
             // 否则解析器 HttpClient、网络监听订阅与证书缓存会残留到进程结束。
             _ = runtime.DisposeAsync();
@@ -44,6 +46,7 @@ public partial class DiagnosticWindow : Window
     private async Task RunAsync()
     {
         cts?.Cancel();
+        cts?.Dispose();
         cts = new CancellationTokenSource();
         var token = cts.Token;
 

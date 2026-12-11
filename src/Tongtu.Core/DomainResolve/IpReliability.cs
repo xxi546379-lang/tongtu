@@ -50,7 +50,18 @@ public sealed class IpReliability
     public bool IsObserved(IPAddress address) => states.ContainsKey(address.ToString());
 
     public double GetSuccessRate(IPAddress address)
-        => states.TryGetValue(address.ToString(), out var state) ? state.SuccessRate : 1d;
+    {
+        if (!states.TryGetValue(address.ToString(), out var state))
+        {
+            return 1d;
+        }
+
+        // 与 Record / GetPenaltyMs 同口径：读 SuccessRate 也要进锁，避免无锁读撕裂。
+        lock (state)
+        {
+            return state.SuccessRate;
+        }
+    }
 
     /// <summary>失败率折算的延迟惩罚。没观测过的节点不罚。</summary>
     public int GetPenaltyMs(IPAddress address)

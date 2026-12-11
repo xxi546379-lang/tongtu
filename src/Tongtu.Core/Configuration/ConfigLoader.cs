@@ -191,6 +191,29 @@ public static class ConfigLoader
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+    /// <summary>规则键归一化：Trim、去尾点、丢空白键、忽略大小写去重（保留首个条目）。</summary>
+    private static Dictionary<string, RouteRule> SanitizeRouteRules(Dictionary<string, RouteRule>? rules)
+    {
+        var result = new Dictionary<string, RouteRule>(StringComparer.OrdinalIgnoreCase);
+        if (rules is null)
+        {
+            return result;
+        }
+
+        foreach (var (pattern, rule) in rules)
+        {
+            var key = pattern?.Trim().TrimEnd('.') ?? string.Empty;
+            if (key.Length == 0 || result.ContainsKey(key))
+            {
+                continue;
+            }
+
+            result[key] = rule;
+        }
+
+        return result;
+    }
+
     private static TongtuOptions? TryLoad(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
@@ -245,6 +268,7 @@ public static class ConfigLoader
         options.HostsDomains = SanitizeHostNames(options.HostsDomains);
         options.DohServers = SanitizeEndpoints(options.DohServers);
         options.FallbackDns = SanitizeEndpoints(options.FallbackDns);
+        options.RouteRules = SanitizeRouteRules(options.RouteRules);
 
         if (options.ConnectTimeoutMs <= 0)
         {

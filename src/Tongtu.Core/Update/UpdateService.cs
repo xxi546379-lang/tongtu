@@ -168,13 +168,10 @@ public sealed class UpdateService : IDisposable
             Version.TryParse(current, out var local);
             var hasUpdate = local is null || latest > local;
 
-            // 相对下载地址按清单地址的基址解析，方便发布端只写文件名
-            foreach (var package in manifest.Packages)
+            var packageError = ValidatePackageUrls(manifest, feedUri);
+            if (packageError is not null)
             {
-                if (!string.IsNullOrWhiteSpace(package.Url) && !Uri.IsWellFormedUriString(package.Url, UriKind.Absolute))
-                {
-                    package.Url = new Uri(feedUri, package.Url).ToString();
-                }
+                return UpdateCheckResult.Fail(current, packageError);
             }
 
             return new UpdateCheckResult(hasUpdate, current, manifest.Version, manifest, null);
@@ -425,6 +422,38 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         catch (UnauthorizedAccessException)
         {
         }
+    }
+
+    /// <summary>
+    /// 校验清单内每个安装包地址：空地址报错；相对地址按清单基址解析；
+    /// 非 http/https scheme（ftp/file/gopher 等）一律判非法，口径与更新源一致。
+    /// 返回 null 表示通过；否则返回可读的错误信息。
+    /// </summary>
+    internal static string? ValidatePackageUrls(UpdateManifest manifest, Uri feedUri)
+    {
+        foreach (var package in manifest.Packages)
+        {
+            if (string.IsNullOrWhiteSpace(package.Url))
+            {
+                return $"清单安装包地址为空：缺少 Url 字段（包名 {package.Name}）";
+            }
+
+            var url = package.Url;
+            if (!Uri.IsWellFormedUriString(url, UriKind.Absolute))
+            {
+                url = new Uri(feedUri, url).ToString();
+                package.Url = url;
+            }
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var packageUri)
+                || (!packageUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+                    && !packageUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)))
+            {
+                return $"清单安装包地址必须是 http/https 地址：{url}";
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

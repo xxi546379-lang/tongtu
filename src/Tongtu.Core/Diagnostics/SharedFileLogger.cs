@@ -9,6 +9,8 @@ namespace Tongtu.Core.Diagnostics;
 /// </summary>
 public sealed class SharedFileLogger
 {
+    private static readonly string[] LogPrefixes = ["run-", "connect-", "fault-"];
+
     private readonly string directory;
     private readonly object gate = new();
     private DateOnly currentDay;
@@ -16,10 +18,15 @@ public sealed class SharedFileLogger
     private string? connectPath;
     private string? faultPath;
 
-    public SharedFileLogger(string dataRoot)
+    /// <summary>日志保留天数（1~90，越界由构造函数钳制）。</summary>
+    internal int KeepDays { get; }
+
+    public SharedFileLogger(string dataRoot, int keepDays = 7)
     {
         directory = Path.Combine(dataRoot, "logs");
         Directory.CreateDirectory(directory);
+        KeepDays = Math.Clamp(keepDays, 1, 90);
+        CleanupOldFiles();
     }
 
     public void Write(LogEntry entry)
@@ -48,6 +55,7 @@ public sealed class SharedFileLogger
                 runPath = Path.Combine(directory, $"run-{day:yyyyMMdd}.log");
                 connectPath = Path.Combine(directory, $"connect-{day:yyyyMMdd}.log");
                 faultPath = Path.Combine(directory, $"fault-{day:yyyyMMdd}.log");
+                CleanupOldFiles();
             }
 
             var path = entry.Category switch
@@ -65,6 +73,28 @@ public sealed class SharedFileLogger
             {
                 // 日志写不进去不能影响主流程
             }
+        }
+    }
+
+    /// <summary>按保留天数清理过期的 run/connect/fault 日志；其他文件（如 bundle-uptime.json）不动。</summary>
+    private void CleanupOldFiles()
+    {
+        try
+        {
+            var cutoff = DateTime.Now.AddDays(-KeepDays);
+            foreach (var file in Directory.EnumerateFiles(directory, "*.log"))
+            {
+                var name = Path.GetFileName(file);
+                if (LogPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    && File.GetLastWriteTime(file) < cutoff)
+                {
+                    File.Delete(file);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // 清理失败不阻断主流程
         }
     }
 }

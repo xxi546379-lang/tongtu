@@ -506,6 +506,7 @@ public sealed class AppRuntime : IAsyncDisposable
             await StopStepAsync("SSH/Git 转发", () => TcpServer.DisposeAsync().AsTask());
             await StopStepAsync("443 分流", () => FrontServer.DisposeAsync().AsTask());
             await StopStepAsync("HTTP/HTTPS 服务", () => Server.DisposeAsync().AsTask());
+            await StopStepAsync("客户端连接池", () => { Clients.Dispose(); return Task.CompletedTask; });
             await StopStepAsync("证书服务", () => { Certs.Dispose(); return Task.CompletedTask; });
         }
         finally

@@ -678,6 +678,17 @@ public sealed class Supervisor : IAsyncDisposable
         disposed = true;
         if (!ownsState)
         {
+            // 启动前置阶段就失败（如检测到另一实例占用）：代理尚未监听，但运行时构造期
+            // 已分配网络监听订阅、DoH 客户端与 HttpClient 工厂，仍需释放，不能直接返回。
+            try
+            {
+                await Runtime.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                Runtime.Log.Warn($"运行时释放异常：{ex.Message}");
+            }
+
             Runtime.Log.Written -= OnLog;
             logSink = null;
             IsRunning = false;

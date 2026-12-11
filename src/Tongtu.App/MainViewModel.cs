@@ -55,6 +55,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool isHostsApplied;
     private bool showLog;
     private bool sessionOwned;
+    private CancellationTokenSource? warmupCts;
     private string updateText = "更新检查：尚未检查";
     private string updateFeedInput = string.Empty;
 
@@ -766,17 +767,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 .ToArray();
             if (warmupTargets.Length > 0)
             {
+                warmupCts?.Cancel();
+                warmupCts?.Dispose();
+                warmupCts = new CancellationTokenSource();
+                var warmupToken = warmupCts.Token;
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await runtime.WarmupAsync(warmupTargets);
+                        await runtime.WarmupAsync(warmupTargets, warmupToken);
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         runtime.Log.Warn($"后台预热失败：{ex.Message}");
                     }
-                });
+                }, warmupToken);
             }
 
             var ssh = runtime.Options.EnableSshProxy
@@ -1963,7 +1968,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         stateTimer.Stop();
         trafficTimer.Stop();
+        warmupCts?.Cancel();
+        warmupCts?.Dispose();
+        warmupCts = null;
         runtime.Log.Written -= OnLogWritten;
+        runtime.Log.Written -= LogFile.Append;
         runtime.Inspection.Completed -= OnInspectionCompleted;
         if (sessionOwned)
         {

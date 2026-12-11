@@ -238,7 +238,7 @@ await using var runtime = new AppRuntime(options);
 // 需要还原时用户会显式执行 --restore-hosts。
 runtime.RestoreHostsOnExit = false;
 // 控制台输出照常；同时按类别落盘到数据目录日志，CLI 报错退出后仍可纳入反馈包。
-var fileLogger = new SharedFileLogger(runtime.Paths.Root);
+var fileLogger = new SharedFileLogger(runtime.Paths.Root, options.LogKeepDays);
 runtime.Log.Written += entry =>
 {
     Console.WriteLine($"[{entry.Time:HH:mm:ss}] {entry.Level,-5} {entry.Message}");

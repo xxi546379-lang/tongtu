@@ -179,17 +179,22 @@ internal static class LogFile
             return;
         }
 
-        try
+        // 与高频 Append 共用同一把 Gate：否则两条线程各开句柄追加同一 fault 文件，
+        // 单行存在半行交错的理论可能。
+        lock (Gate)
         {
-            var day = DateOnly.FromDateTime(DateTime.Now);
-            var path = Path.Combine(directory, $"{FaultPrefix}-{day:yyyyMMdd}.log");
-            File.AppendAllText(
-                path,
-                $"{DateTime.Now:HH:mm:ss.fff} [FATAL] {message}{Environment.NewLine}",
-                Encoding.UTF8);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
+            try
+            {
+                var day = DateOnly.FromDateTime(DateTime.Now);
+                var path = Path.Combine(directory, $"{FaultPrefix}-{day:yyyyMMdd}.log");
+                File.AppendAllText(
+                    path,
+                    $"{DateTime.Now:HH:mm:ss.fff} [FATAL] {message}{Environment.NewLine}",
+                    Encoding.UTF8);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
         }
     }
 
@@ -225,8 +230,17 @@ internal static class LogFile
         try
         {
             var cutoff = DateTime.Now.AddDays(-keepDays);
+            // 只清理本形态自己的三类日志：同一 LogDir 下还有常驻版 resident-*.log
+            // 与崩溃归档 crash-*.log（由各自的清理口径负责），不能按 *.log 全量删。
+            var ownPrefixes = new[] { RunPrefix, ConnectPrefix, FaultPrefix };
             foreach (var file in System.IO.Directory.EnumerateFiles(directory!, "*.log"))
             {
+                var name = Path.GetFileName(file);
+                if (!ownPrefixes.Any(prefix => name.StartsWith($"{prefix}-", StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
                 if (File.GetLastWriteTime(file) < cutoff)
                 {
                     File.Delete(file);
