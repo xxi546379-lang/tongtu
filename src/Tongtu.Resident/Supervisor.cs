@@ -463,7 +463,8 @@ public sealed class Supervisor : IAsyncDisposable
                 return ("未检测到 git", steps);
             }
 
-            value = process.StandardOutput.ReadToEnd().Trim();
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            var errorTask = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(2000))
             {
                 try
@@ -477,6 +478,9 @@ public sealed class Supervisor : IAsyncDisposable
                 steps.Add("git 命令超时，跳过 git 代理检查");
                 return ("git 检查超时", steps);
             }
+
+            value = outputTask.GetAwaiter().GetResult().Trim();
+            _ = errorTask.GetAwaiter().GetResult();
         }
         catch (Exception)
         {
@@ -535,14 +539,29 @@ public sealed class Supervisor : IAsyncDisposable
                 throw new InvalidOperationException("状态文件不可写，已取消接管系统代理，避免异常退出后无法还原");
             }
 
-            if (!Runtime.ConnectServer.IsListening)
+            try
             {
-                await Runtime.ConnectServer.StartAsync(CancellationToken.None);
-                Runtime.Log.Info($"CONNECT 代理已启动：{Runtime.Options.ConnectProxyPort}");
-            }
+                if (!Runtime.ConnectServer.IsListening)
+                {
+                    await Runtime.ConnectServer.StartAsync(CancellationToken.None);
+                    Runtime.Log.Info($"CONNECT 代理已启动：{Runtime.Options.ConnectProxyPort}");
+                }
 
-            proxyManager.Enable();
-            NetworkRepaired = false;
+                proxyManager.Enable();
+                NetworkRepaired = false;
+            }
+            catch
+            {
+                // 接管没成功就回滚脏标记：没有备份文件说明代理注册表尚未被改写，
+                // 残留标记会让退出/下次启动按旧备份误还原；有备份则保留标记，退出时按备份还原。
+                if (!proxyManager.HasBackup)
+                {
+                    state.SystemProxyTouched = false;
+                    state.SystemProxyBackupPath = null;
+                }
+
+                throw;
+            }
         }
         else
         {

@@ -9,6 +9,7 @@ namespace Tongtu.App;
 public partial class DiagnosticWindow : Window
 {
     private readonly DiagnosisRunner runner;
+    private readonly AppRuntime runtime;
     private readonly string[] domains;
     private CancellationTokenSource? cts;
 
@@ -26,11 +27,18 @@ public partial class DiagnosticWindow : Window
         InitializeComponent();
         DataContext = this;
 
+        this.runtime = runtime;
         runner = new DiagnosisRunner(runtime);
         domains = runtime.Options.ProbeDomains;
 
         Opened += async (_, _) => await RunAsync();
-        Closed += (_, _) => cts?.Cancel();
+        Closed += (_, _) =>
+        {
+            cts?.Cancel();
+            // 诊断窗口自带的独立运行时（--diagnose 路径）需要随窗口一并释放，
+            // 否则解析器 HttpClient、网络监听订阅与证书缓存会残留到进程结束。
+            _ = runtime.DisposeAsync();
+        };
     }
 
     private async Task RunAsync()

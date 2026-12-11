@@ -69,14 +69,49 @@ public sealed class UptimeAccumulator
 
     private void Save()
     {
+        var directory = Path.GetDirectoryName(path)!;
+        var tempPath = Path.Combine(directory, ".bundle-uptime.json.tmp");
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(new State(accumulatedTicks), JsonOptions));
+            Directory.CreateDirectory(directory);
+            // 临时文件 + 原子替换：写到一半崩溃/掉电不会留下截断 JSON，
+            // 否则下次 Load 解析失败只能把累计时长静默清零，瘦身阈值重新计时。
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(new State(accumulatedTicks), JsonOptions));
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(tempPath, path, null);
+                }
+                catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                }
+            }
+            else
+            {
+                File.Move(tempPath, path, overwrite: true);
+            }
         }
         catch (Exception)
         {
+            TryDelete(tempPath);
             // 时长记录失败不影响主流程。
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+            // 临时文件删不掉不阻断主流程
         }
     }
 

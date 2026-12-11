@@ -1095,7 +1095,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 return false;
             }
 
-            return int.TryParse(authority[(end + 2)..], out port) && port is > 0 and <= 65535;
+            return TryParseAuthorityPort(authority[(end + 2)..], out port);
         }
 
         var colon = authority.LastIndexOf(':');
@@ -1110,7 +1110,30 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             return false;
         }
 
-        return int.TryParse(authority[(colon + 1)..], out port) && port is > 0 and <= 65535;
+        return TryParseAuthorityPort(authority[(colon + 1)..], out port);
+    }
+
+    /// <summary>
+    /// 端口必须是纯数字（RFC 3986 1*DIGIT）。int.TryParse 会放行前导 '+'、首尾空白等
+    /// 畸形写法，authority 边界校验会把这类输入误判成合法目标。
+    /// </summary>
+    private static bool TryParseAuthorityPort(string text, out int port)
+    {
+        port = 0;
+        if (text.Length is 0 or > 5)
+        {
+            return false;
+        }
+
+        foreach (var c in text)
+        {
+            if (c is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        return int.TryParse(text, out port) && port is > 0 and <= 65535;
     }
 
     /// <summary>

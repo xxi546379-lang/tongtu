@@ -7,7 +7,7 @@ using Tongtu.Core.Diagnostics;
 
 namespace Tongtu.Core.DomainResolve;
 
-public sealed record ResolvedAddress(IPAddress Address, int? LatencyMs, bool FromCache = false, string? FailureReason = null);
+public sealed record ResolvedAddress(IPAddress Address, int? LatencyMs, bool FromCache = false, string? FailureReason = null, bool Cancelled = false);
 
 /// <summary>IP 快照条目，持久化到 DataDir/ip-cache.json；只有经过 TLS/数据面验证的 IP 才会写为 Validated。</summary>
 public sealed record IpCacheEntry(string Address, int Ms, DateTimeOffset At, bool Validated = false);
@@ -257,7 +257,7 @@ public sealed class DomainResolver
         return ordered;
     }
 
-    private async Task<ResolvedAddress[]> MeasureAsync(
+    internal async Task<ResolvedAddress[]> MeasureAsync(
         IReadOnlyList<IPAddress> candidates,
         int port,
         CancellationToken cancellationToken)
@@ -265,7 +265,7 @@ public sealed class DomainResolver
         var measurements = await Task.WhenAll(candidates.Select(async address =>
         {
             var probe = await IpAddressTester.MeasureTcpAsync(address, port, ProbeTimeout, cancellationToken);
-            return new ResolvedAddress(address, probe.LatencyMs, FailureReason: probe.FailureReason);
+            return new ResolvedAddress(address, probe.LatencyMs, FailureReason: probe.FailureReason, Cancelled: probe.Cancelled);
         }));
 
         foreach (var measurement in measurements)
@@ -274,8 +274,9 @@ public sealed class DomainResolver
             {
                 Failures.MarkSuccess(measurement.Address, port);
             }
-            else
+            else if (!measurement.Cancelled)
             {
+                // 被外部取消的探测没真正测成，不能计入 IP 失败，否则一次中断会把可用节点拉黑一分钟。
                 Failures.MarkFailed(measurement.Address, port: port);
             }
         }
@@ -395,7 +396,7 @@ public sealed class DomainResolver
 
     private Task EnsureSnapshotLoadedAsync() => snapshotPath is null ? Task.CompletedTask : snapshotLoader.Value;
 
-    private bool TryGetSnapshot(string host, out ResolvedAddress[] addresses)
+    internal bool TryGetSnapshot(string host, out ResolvedAddress[] addresses)
     {
         addresses = Array.Empty<ResolvedAddress>();
         if (!snapshot.TryGetValue(host, out var entries))

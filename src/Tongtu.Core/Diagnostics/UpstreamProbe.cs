@@ -130,8 +130,9 @@ public sealed class UpstreamProbe : IUpstreamProbe
         }
         catch (Exception ex)
         {
-            // 包括「TLS 通了但 HTTP 不通」的半死节点，一并拉黑一分钟，避免选路继续命中
-            resolver.Failures.MarkFailed(candidate.Address, port: 443);
+            // 包括「TLS 通了但 HTTP 不通」的半死节点：从已验证快照移除并拉黑短时间，
+            // 与正向代理失败路径同口径；否则死 IP 会一直留在快照里，失败 TTL 一过又被选中。
+            await resolver.RemoveValidatedAsync(host, candidate.Address).ConfigureAwait(false);
             reliability.Record(candidate.Address, success: false);
             return new ProbeResult(host, candidate.Address.ToString(), null, false, null, ex.Message);
         }

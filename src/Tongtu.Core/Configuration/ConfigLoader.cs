@@ -79,15 +79,7 @@ public static class ConfigLoader
         try
         {
             NormalizeOptions(options);
-            var dir = Path.GetDirectoryName(target);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            File.WriteAllText(
-                target,
-                JsonSerializer.Serialize(new ConfigRoot { Tongtu = options }, jsonOptions));
+            WriteAtomic(target, JsonSerializer.Serialize(new ConfigRoot { Tongtu = options }, jsonOptions));
             options.LoadedFrom = target;
             return true;
         }
@@ -104,19 +96,65 @@ public static class ConfigLoader
     {
         try
         {
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            File.WriteAllText(
-                path,
-                JsonSerializer.Serialize(new ConfigRoot { Tongtu = options }, jsonOptions));
+            WriteAtomic(path, JsonSerializer.Serialize(new ConfigRoot { Tongtu = options }, jsonOptions));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // 同上：配置写不进去不影响本次启动
+        }
+    }
+
+    /// <summary>
+    /// 临时文件 + 原子替换：避免写到一半崩溃/掉电留下截断的半截配置，
+    /// 下次启动解析失败只能回内置默认值，把用户端口、域名、更新源一并冲掉。
+    /// </summary>
+    private static void WriteAtomic(string path, string contents)
+    {
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var tempPath = Path.Combine(string.IsNullOrEmpty(dir) ? "." : dir, $".{Path.GetFileName(path)}.tongtu.tmp");
+        try
+        {
+            File.WriteAllText(tempPath, contents);
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(tempPath, path, null);
+                }
+                catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                }
+            }
+            else
+            {
+                File.Move(tempPath, path, overwrite: true);
+            }
+        }
+        catch
+        {
+            TryDelete(tempPath);
+            throw;
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+            // 临时文件删不掉不阻断主流程
         }
     }
 
@@ -136,6 +174,22 @@ public static class ConfigLoader
     /// <summary>端口越界时回落到默认值，而不是带着非法端口去绑定。</summary>
     private static int ClampPort(int value, int fallback)
         => value is >= 1 and <= 65535 ? value : fallback;
+
+    /// <summary>主机名清单：Trim、去尾点、丢空白、忽略大小写去重。</summary>
+    private static string[] SanitizeHostNames(IEnumerable<string?>? entries) =>
+        (entries ?? Enumerable.Empty<string?>())
+            .Select(item => item?.Trim().TrimEnd('.') ?? string.Empty)
+            .Where(item => item.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    /// <summary>端点清单：Trim、丢空白、忽略大小写去重（不剥尾点，端点是 IP:port 或 DoH URL）。</summary>
+    private static string[] SanitizeEndpoints(IEnumerable<string?>? entries) =>
+        (entries ?? Enumerable.Empty<string?>())
+            .Select(item => item?.Trim() ?? string.Empty)
+            .Where(item => item.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
 
     private static TongtuOptions? TryLoad(string? path)
     {
@@ -184,6 +238,13 @@ public static class ConfigLoader
         {
             options.FallbackDns = CreateDefault().FallbackDns;
         }
+
+        // 条目级归一化：去掉首尾空白与主机名尾点、丢弃空白条目、按忽略大小写去重。
+        // 否则 hosts 会写入尾点/空格域名，同一域名重复条目，规则匹配与快照键口径分裂。
+        options.ProbeDomains = SanitizeHostNames(options.ProbeDomains);
+        options.HostsDomains = SanitizeHostNames(options.HostsDomains);
+        options.DohServers = SanitizeEndpoints(options.DohServers);
+        options.FallbackDns = SanitizeEndpoints(options.FallbackDns);
 
         if (options.ConnectTimeoutMs <= 0)
         {

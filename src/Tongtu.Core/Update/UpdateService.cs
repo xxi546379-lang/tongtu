@@ -105,6 +105,14 @@ public sealed class UpdateService : IDisposable
             return value;
         }
 
+        // 更新链路只走 http/https：ftp/file/gopher 等绝对地址交给 HttpClient 会抛
+        // 未被 catch 列表覆盖的异常，这里直接判为非法源，返回空串由 CheckAsync 报错。
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+            && !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
         var path = uri.AbsolutePath;
         if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
@@ -137,9 +145,10 @@ public sealed class UpdateService : IDisposable
             return UpdateCheckResult.Fail(current, "未配置更新源地址");
         }
 
-        if (!Uri.TryCreate(NormalizeFeedUrl(feedUrl), UriKind.Absolute, out var feedUri))
+        var normalizedFeed = NormalizeFeedUrl(feedUrl);
+        if (string.IsNullOrWhiteSpace(normalizedFeed) || !Uri.TryCreate(normalizedFeed, UriKind.Absolute, out var feedUri))
         {
-            return UpdateCheckResult.Fail(current, "更新源地址不是合法的绝对 URL");
+            return UpdateCheckResult.Fail(current, "更新源地址必须是合法的 http/https 绝对 URL");
         }
 
         try
@@ -197,7 +206,7 @@ public sealed class UpdateService : IDisposable
     {
         Directory.CreateDirectory(workDirectory);
 
-        var safeName = SanitizeFileName(string.IsNullOrWhiteSpace(package.Name) ? "update.zip" : package.Name);
+        var safeName = SafeDownloadFileName(package.Name, workDirectory);
         var targetPath = Path.Combine(workDirectory, safeName);
 
         // 每次都重新下，避免残留的旧包被当成新包安装
@@ -418,11 +427,37 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         }
     }
 
-    private static string SanitizeFileName(string name)
+    /// <summary>
+    /// 清单包名净化：去掉非法文件名字符，拒绝绝对路径与父级目录段，
+    /// 并把最终路径锚定在工作目录内；越界时回退 <c>update.zip</c>，绝不写出目录。
+    /// </summary>
+    internal static string SafeDownloadFileName(string name, string workDirectory)
     {
+        const string fallback = "update.zip";
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return fallback;
+        }
+
+        // 先按原始形态判越界：绝对路径或含父级目录段（..）直接回退，
+        // 不能先把分隔符替换成下划线，否则越界形态被抹平后才发现就晚了。
+        var segments = name.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (Path.IsPathRooted(name) || segments.Any(segment => segment == ".."))
+        {
+            return fallback;
+        }
+
         var invalid = Path.GetInvalidFileNameChars();
-        var chars = name.Select(c => invalid.Contains(c) ? '_' : c).ToArray();
-        return new string(chars);
+        var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+
+        var root = Path.GetFullPath(workDirectory);
+        var combined = Path.GetFullPath(Path.Combine(root, cleaned));
+        if (!combined.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            return fallback;
+        }
+
+        return cleaned;
     }
 
     public void Dispose() => http.Dispose();

@@ -34,11 +34,12 @@ public sealed class PlainDnsClient
                     UseCache = false,
                 };
                 var client = new LookupClient(options);
-                var result = await client.QueryAsync(host, QueryType.A, cancellationToken: cancellationToken);
-                var addresses = result.Answers.OfType<ARecord>().Select(record => record.Address)
-                    .Concat(result.Answers.OfType<AaaaRecord>().Select(record => record.Address))
-                    .Distinct()
-                    .ToArray();
+                // A 与 AAAA 必须分别查询：单次 QueryType 只在应答里回对应类型，
+                // 只查 A 会把传统 DNS 路径上的 IPv6 地址整段丢掉。
+                var aTask = client.QueryAsync(host, QueryType.A, cancellationToken: cancellationToken);
+                var aaaaTask = client.QueryAsync(host, QueryType.AAAA, cancellationToken: cancellationToken);
+                var results = await Task.WhenAll(aTask, aaaaTask);
+                var addresses = MergeAddresses(results.SelectMany(ExtractAddresses));
                 if (addresses.Length > 0)
                 {
                     return addresses;
@@ -59,6 +60,13 @@ public sealed class PlainDnsClient
             return Array.Empty<IPAddress>();
         }
     }
+
+    internal static IEnumerable<IPAddress> ExtractAddresses(IDnsQueryResponse result)
+        => result.Answers.OfType<ARecord>().Select(record => record.Address)
+            .Concat(result.Answers.OfType<AaaaRecord>().Select(record => record.Address));
+
+    internal static IPAddress[] MergeAddresses(IEnumerable<IPAddress> addresses)
+        => addresses.Distinct().ToArray();
 
     internal static IPEndPoint? ParseEndPoint(string value)
     {

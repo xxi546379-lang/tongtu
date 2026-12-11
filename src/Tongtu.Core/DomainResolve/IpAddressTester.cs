@@ -7,7 +7,7 @@ namespace Tongtu.Core.DomainResolve;
 /// <summary>
 /// TCP 建连探测结果：<see cref="LatencyMs"/> 为空表示连不通，<see cref="FailureReason"/> 记录底层原因。
 /// </summary>
-public sealed record TcpProbe(int? LatencyMs, string? FailureReason)
+public sealed record TcpProbe(int? LatencyMs, string? FailureReason, bool Cancelled = false)
 {
     public static TcpProbe Ok(int latencyMs) => new(latencyMs, null);
 
@@ -39,8 +39,9 @@ public static class IpAddressTester
         }
         catch (OperationCanceledException)
         {
-            // 超时令牌触发算超时；外部主动取消不算故障原因。
-            return TcpProbe.Fail(cancellationToken.IsCancellationRequested ? "已取消" : "超时");
+            // 超时令牌触发算超时；外部主动取消不算故障原因，也不能据此拉黑 IP。
+            var cancelled = cancellationToken.IsCancellationRequested;
+            return new TcpProbe(null, cancelled ? "已取消" : "超时", cancelled);
         }
         catch (Exception ex)
         {
