@@ -48,7 +48,7 @@ public sealed class Supervisor : IAsyncDisposable
         // hosts 的还原由本类按 state.json 的“本次是否写过”门控，统一走 RestoreHostsOnce。
         // 不能让 AppRuntime 退出时无条件按标记块还原：那会把另一个实例写入的映射一并删掉。
         Runtime.RestoreHostsOnExit = false;
-        logSink = new FileLogSink(Runtime.Paths.LogDir);
+        logSink = new FileLogSink(Runtime.Paths.LogDir, Runtime.Options.LogKeepDays);
         Runtime.Log.Written += OnLog;
         proxyManager = new SystemProxyManager(Runtime.Paths.Root, Runtime.Options.ConnectProxyPort);
         stateStore = new ResidentStateStore(Runtime.Paths.Root);

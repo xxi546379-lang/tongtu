@@ -26,7 +26,7 @@ public static class ConfigLoader
     /// <summary>取出并清掉最近一次配置加载失败记录；取走后不会再重复补记。</summary>
     public static LoadFailure? TakeRecentFailure() => Interlocked.Exchange(ref recentFailure, null);
 
-    public static TongtuOptions Load(string? path = null)
+    public static TongtuOptions Load(string? path = null, string? dataDir = null)
     {
         // 显式 --config：只认这一份。解析失败时退回内置默认值但绝不覆盖用户文件，
         // 否则一次手写错误就把配置整份冲掉。
@@ -44,7 +44,9 @@ public static class ConfigLoader
             return fallback;
         }
 
-        var paths = new DataPaths();
+        // dataDir 与 AppRuntime 构造口径一致：显式目录优先，其次 TONGTU_HOME 环境变量，
+        // 最后回系统默认目录；配置文件、播种路径与运行数据必须同源，避免重定向后分裂。
+        var paths = new DataPaths(dataDir);
         string? loadedFrom;
 
         // 数据目录是唯一的用户可编辑位置，必须优先。
@@ -92,7 +94,8 @@ public static class ConfigLoader
     /// </summary>
     public static bool Save(TongtuOptions options, string? path = null)
     {
-        var target = string.IsNullOrWhiteSpace(path) ? new DataPaths().ConfigPath : path;
+        // 写回口径与装载同源：未显式指定路径时，跟随 options.DataDir（空则按默认目录解析）。
+        var target = string.IsNullOrWhiteSpace(path) ? new DataPaths(options.DataDir).ConfigPath : path;
         try
         {
             NormalizeOptions(options);

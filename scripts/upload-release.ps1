@@ -56,7 +56,7 @@ $body = @'
 
 ## 自行复刻
 
-克隆仓库后按 README「复刻源码并自行打包」：`dotnet restore` → `dotnet build` → `dotnet test` → `pwsh scripts/build-release.ps1`，即可在本机复出方案 A 全部精简包与方案 B 两个通用包。
+克隆仓库后按 README「复刻源码并自行打包」：`dotnet restore` → `dotnet build` → `dotnet test` → `pwsh scripts/build-release.ps1`，即可在本机复出方案 A 全部精简包与方案 B 通用包（未验证包仅在存在未实测 RID 时产出）。
 
 ## 校验和
 

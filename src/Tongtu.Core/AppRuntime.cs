@@ -69,6 +69,9 @@ public sealed class AppRuntime : IAsyncDisposable
 
     private Timer? bundleTimer;
 
+    /// <summary>Runtime 层释放幂等标记：1 表示释放序列已进入，重复 DisposeAsync 直接返回。</summary>
+    private int disposed;
+
     /// <summary>退出时是否兜底还原 hosts。显式 --apply-hosts 时应关闭。</summary>
     public bool RestoreHostsOnExit { get; set; } = true;
 
@@ -503,6 +506,13 @@ public sealed class AppRuntime : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // Runtime 层幂等闸门：并发/重复释放只走一遍释放序列，后续调用直接返回，
+        // 不重复停服务、不重复还原 hosts；各子服务既有守卫与单步异常隔离口径保持不变。
+        if (Interlocked.Exchange(ref disposed, 1) == 1)
+        {
+            return;
+        }
+
         try
         {
             bundleTimer?.Dispose();

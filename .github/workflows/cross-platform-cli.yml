@@ -8,7 +8,7 @@ on:
 
 # 各 OS×架构原生 runner 上构建 + 单元测试 + 自检 + 短时服务冒烟。
 # fail-closed：任一腿自检/冒烟失败即 CI 变红，对应架构不进入「已验证」清单。
-# GUI / 托盘 / 常驻版仍是 Windows x64 专属，不在本工作流范围。
+# GUI / 托盘 / 常驻版仅 win-x64：在 win-x64 腿发布构建，不在跨平台矩阵与 CLI 自检/冒烟范围内。
 jobs:
   cli-smoke:
     strategy:
@@ -61,13 +61,14 @@ jobs:
           dotnet publish src/Tongtu.Cli/Tongtu.Cli.csproj
           -c Release -r ${{ matrix.rid }} --self-contained true
           -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none -p:DebugSymbols=false
           -o out --nologo -v q
 
       - name: 发布 Windows 界面版 / 常驻版（仅 win-x64）
         if: matrix.rid == 'win-x64'
         run: |
-          dotnet publish src/Tongtu.App/Tongtu.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out-app --nologo -v q
-          dotnet publish src/Tongtu.Resident/Tongtu.Resident.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out-res --nologo -v q
+          dotnet publish src/Tongtu.App/Tongtu.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o out-app --nologo -v q
+          dotnet publish src/Tongtu.Resident/Tongtu.Resident.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o out-res --nologo -v q
 
       - name: 出站探测自检（DNS + TCP + TLS + SNI）
         run: ./out/Tongtu.Cli${{ matrix.ext }} --selftest
@@ -120,6 +121,7 @@ jobs:
           dotnet publish src/Tongtu.Cli/Tongtu.Cli.csproj
           -c Release -r ${{ matrix.rid }} --self-contained true
           -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none -p:DebugSymbols=false
           -o out --nologo -v q
 
       - name: Alpine 容器内自检（DNS + TCP + TLS + SNI）

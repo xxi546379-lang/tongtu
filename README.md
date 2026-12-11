@@ -52,7 +52,7 @@ dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release
 # 4. 自检：解析并复验所有探测域名
 dotnet run --project src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -- --selftest
 
-# 5. 自行出全部发布归档（方案 A 精简包 + 方案 B 双通用包），产物落在 dist/
+# 5. 自行出全部发布归档（方案 A 精简包 + 方案 B 通用包；未验证包按条件产出），产物落在 dist/
 pwsh scripts/build-release.ps1
 ```
 

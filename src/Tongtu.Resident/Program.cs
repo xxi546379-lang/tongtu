@@ -26,11 +26,13 @@ internal static class Program
             return 1;
         }
 
-        var options = ConfigLoader.Load(GetValue(args, "--config"));
+        // 先解析 --data 再装载配置：配置读取/播种路径与运行数据同源，避免重定向后分裂。
+        var dataDir = GetValue(args, "--data");
+        var options = ConfigLoader.Load(GetValue(args, "--config"), dataDir);
         // 常驻版始终开启 CONNECT，系统代理开关才能即时生效；未配置域名直连放行，避免接管后整机断网。
         options.EnableConnectProxy = true;
         options.ConnectAllowUnlisted = true;
-        if (GetValue(args, "--data") is { } dataDir)
+        if (!string.IsNullOrWhiteSpace(dataDir))
         {
             options.DataDir = dataDir;
         }
