@@ -39,13 +39,13 @@ public sealed class BranchU_ResidualTests
         var dir = NewTempDir();
         Directory.CreateDirectory(dir);
         var hostsPath = Path.Combine(dir, "hosts");
-        // 已带 Tongtu 标记块但缺探测域名：IsApplied=true、VerifyDomains=false，进入 Apply 修复路径。
-        await File.WriteAllTextAsync(hostsPath,
+        // 已有完整 Tongtu 标记块（IsApplied=true），待校验域名集为空使 VerifyDomains=false，
+        // 进入 Apply 后因无可写域名抛 InvalidOperationException——纯参数校验异常，
+        // 不依赖文件权限/只读属性（后者在 Unix 不阻止替换，无法跨平台稳定触发落盘失败）。
+        File.WriteAllText(hostsPath,
             "# ==== Tongtu BEGIN ====\n" +
             "127.0.0.1 old.example.com\n" +
             "# ==== Tongtu END ====\n");
-        // 只读属性让原子替换在 Windows 上抛 UnauthorizedAccessException，模拟修复落盘失败。
-        File.SetAttributes(hostsPath, FileAttributes.ReadOnly);
 
         var hosts = new HostsFileService(hostsPath);
         var resolver = NewResolver();
@@ -53,7 +53,7 @@ public sealed class BranchU_ResidualTests
 
         var options = new TongtuOptions
         {
-            ProbeDomains = new[] { "a.github.com" },
+            ProbeDomains = Array.Empty<string>(),
             AutoRepairHosts = true,
             InspectionIntervalSeconds = 30,
         };
