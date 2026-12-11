@@ -38,6 +38,7 @@ public sealed class UpstreamConnector
         bool useTls,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var failures = new ConcurrentBag<Exception>();
         var addresses = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
         var stream = await RaceAsync(addresses).ConfigureAwait(false);
@@ -45,6 +46,9 @@ public sealed class UpstreamConnector
         {
             return stream;
         }
+
+        // 外部取消不能被竞速失败路径吞成“全候选不可达”：否则请求中止会被误记为连接失败。
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 首轮候选全灭常见于命中了已过期的 IP 快照/缓存（上游换 IP、节点失效）。
         // 清缓存后再解析一轮，避免冷启动或换 IP 后的第一个请求直接 502。
@@ -56,6 +60,7 @@ public sealed class UpstreamConnector
             return stream;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP", failures.ToArray());
 
         async Task<Stream?> RaceAsync(IReadOnlyList<ResolvedAddress> candidates)

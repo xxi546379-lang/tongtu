@@ -62,6 +62,7 @@ public sealed class ResidentState
 public sealed class ResidentStateStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private readonly object gate = new();
 
     public ResidentStateStore(string dataRoot)
     {
@@ -95,8 +96,51 @@ public sealed class ResidentStateStore
             Directory.CreateDirectory(directory);
         }
 
-        var tempPath = Path + ".tmp";
-        File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
-        File.Move(tempPath, Path, overwrite: true);
+        // 启动标记 / hosts / 系统代理 / 一键修复 / 退出还原可能在不同线程交错落盘：
+        // 串行化写同一状态文件，避免两份写交错到同一个固定临时文件里。
+        lock (gate)
+        {
+            var tempPath = System.IO.Path.Combine(
+                string.IsNullOrEmpty(directory) ? "." : directory,
+                $".{System.IO.Path.GetFileName(Path)}.{Guid.NewGuid():N}.tongtu.tmp");
+            try
+            {
+                File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
+                if (File.Exists(Path))
+                {
+                    try
+                    {
+                        File.Replace(tempPath, Path, null);
+                    }
+                    catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+                    {
+                        File.Move(tempPath, Path, overwrite: true);
+                    }
+                }
+                else
+                {
+                    File.Move(tempPath, Path, overwrite: true);
+                }
+            }
+            finally
+            {
+                TryDelete(tempPath);
+            }
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+            // 临时文件删不掉不阻断主流程
+        }
     }
 }

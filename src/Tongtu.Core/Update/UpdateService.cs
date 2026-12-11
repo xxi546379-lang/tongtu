@@ -160,6 +160,9 @@ public sealed class UpdateService : IDisposable
                 return UpdateCheckResult.Fail(current, "更新清单格式无效");
             }
 
+            // 清单显式写 "Packages": null 时反序列化得到 null，后续枚举会抛 NRE。
+            manifest.Packages ??= [];
+
             if (!Version.TryParse(manifest.Version, out var latest))
             {
                 return UpdateCheckResult.Fail(current, $"清单版本号无法解析：{manifest.Version}");
@@ -440,7 +443,8 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     /// </summary>
     internal static string? ValidatePackageUrls(UpdateManifest manifest, Uri feedUri)
     {
-        foreach (var package in manifest.Packages)
+        var packages = manifest.Packages ?? Array.Empty<UpdatePackage>();
+        foreach (var package in packages)
         {
             if (string.IsNullOrWhiteSpace(package.Url))
             {

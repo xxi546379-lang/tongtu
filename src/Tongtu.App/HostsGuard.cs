@@ -133,6 +133,7 @@ internal sealed class HostsGuard
 
     private bool Save(LogBus log)
     {
+        string? tempPath = null;
         try
         {
             var directory = Path.GetDirectoryName(statePath);
@@ -141,7 +142,7 @@ internal sealed class HostsGuard
                 Directory.CreateDirectory(directory);
             }
 
-            var tempPath = statePath + ".tmp";
+            tempPath = statePath + ".tongtu.tmp";
             File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
             File.Move(tempPath, statePath, overwrite: true);
             return true;
@@ -149,7 +150,23 @@ internal sealed class HostsGuard
         catch (Exception ex)
         {
             log.Error($"写入界面版状态文件失败：{ex.Message}");
+            TryDelete(tempPath);
             return false;
+        }
+    }
+
+    private static void TryDelete(string? path)
+    {
+        try
+        {
+            if (path is not null && File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+            // 临时文件删不掉不阻断主流程
         }
     }
 

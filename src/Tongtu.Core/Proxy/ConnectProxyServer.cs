@@ -520,7 +520,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         catch (Exception ex)
         {
             MarkFailed(host, cacheKey, target, port);
-            log.Warn($"CONNECT MITM 上游握手失败 {target}：{ex.Message}");
+            // 上游 TLS 握手失败属于链路问题，必须落连接失败分类，否则反馈包按 Connect 类捞不到这条。
+            log.ConnectFail($"CONNECT MITM 上游握手失败 {target}：{ex.Message}");
             return false;
         }
         finally

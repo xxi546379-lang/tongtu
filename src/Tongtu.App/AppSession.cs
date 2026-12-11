@@ -183,6 +183,7 @@ internal static class AppSession
 
         lock (Gate)
         {
+            string? tempPath = null;
             try
             {
                 var snapshot = new PreviousSession(
@@ -190,11 +191,52 @@ internal static class AppSession
                     stage,
                     startedAt,
                     lastHeartbeat);
-                File.WriteAllText(filePath, JsonSerializer.Serialize(snapshot, jsonOptions));
+                var contents = JsonSerializer.Serialize(snapshot, jsonOptions);
+
+                // 原子写：先落临时文件再替换。直接 WriteAllText 会先截断目标，
+                // 写到一半崩溃/掉电留下半截 session.json，下次启动解析失败被当成正常退出，
+                // 崩溃阶段证据（用户报「打不开」的唯一现场）直接丢失。
+                var directory = Path.GetDirectoryName(filePath);
+                tempPath = string.IsNullOrEmpty(directory)
+                    ? filePath + ".tongtu.tmp"
+                    : Path.Combine(directory, $".{Path.GetFileName(filePath)}.tongtu.tmp");
+                File.WriteAllText(tempPath, contents);
+
+                if (File.Exists(filePath))
+                {
+                    try
+                    {
+                        File.Replace(tempPath, filePath, null);
+                    }
+                    catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+                    {
+                        File.Move(tempPath, filePath, overwrite: true);
+                    }
+                }
+                else
+                {
+                    File.Move(tempPath, filePath, overwrite: true);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                TryDelete(tempPath);
             }
+        }
+    }
+
+    private static void TryDelete(string? path)
+    {
+        try
+        {
+            if (path is not null && File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+            // 临时文件删不掉不阻断主流程，下次写入会覆盖同名临时文件。
         }
     }
 }
