@@ -9,6 +9,52 @@ using Tongtu.Core.DomainResolve;
 
 Console.OutputEncoding = Encoding.UTF8;
 
+// 运行期未处理异常 / 未观测任务异常兜底：必须在 runtime 构造之前挂上，
+// 钩子内只读 runtime 引用，未就绪时直接写 fault 文件兜底，且自身不再抛异常（与常驻版/界面版同口径）。
+AppRuntime? runtimeRef = null;
+var faultRoot = new DataPaths().Root;
+
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    try
+    {
+        var ex = e.ExceptionObject as Exception;
+        if (runtimeRef is { } runtime)
+        {
+            runtime.Log.Fault("未处理异常（命令行版即将退出）", ex);
+        }
+        else
+        {
+            AppendCliFault(faultRoot, "未处理异常", ex);
+        }
+    }
+    catch (Exception)
+    {
+        // 钩子内不得再抛异常
+    }
+};
+
+TaskScheduler.UnobservedTaskException += (_, e) =>
+{
+    try
+    {
+        if (runtimeRef is { } runtime)
+        {
+            runtime.Log.Fault("未观察的任务异常", e.Exception);
+        }
+        else
+        {
+            AppendCliFault(faultRoot, "未观察的任务异常", e.Exception);
+        }
+
+        e.SetObserved();
+    }
+    catch (Exception)
+    {
+        // 钩子内不得再抛异常
+    }
+};
+
 // 需要取值的开关如果落在最后一个参数（后面什么都没跟），旧逻辑会静默当成「没传」，
 // 用户以为改了端口其实没改。这里直接报错，避免把配置误判当成功。
 // --check-update 不在其中：它后面不跟参数是合法用法（表示用配置里的更新源）。
@@ -233,6 +279,7 @@ if (args.Contains("--help") || args.Contains("-h") || args.Length == 0)
 ConfigLoader.NormalizeOptions(options);
 
 await using var runtime = new AppRuntime(options);
+runtimeRef = runtime;
 // CLI 的只读命令（--selftest/--inspect/--install-ca）不能因为退出就“顺手还原” hosts：
 // 那里可能正有界面版/常驻版在用，还原会把它们正在生效的映射抽走。
 // 需要还原时用户会显式执行 --restore-hosts。
@@ -507,4 +554,22 @@ static int? TryGetInt(string[] args, string name)
 {
     var value = GetValue(args, name);
     return int.TryParse(value, out var parsed) ? parsed : null;
+}
+
+/// <summary>总线/运行时尚未接通时的兜底落盘：复用 Core SharedFileLogger 的 Fault 路由口径。</summary>
+static void AppendCliFault(string dataRoot, string label, Exception? ex)
+{
+    try
+    {
+        var logger = new SharedFileLogger(dataRoot, 7);
+        logger.Write(new LogEntry(
+            DateTimeOffset.Now,
+            "ERROR",
+            $"{label}：{ex?.GetType().Name} {ex?.Message}",
+            LogCategory.Fault));
+    }
+    catch (Exception)
+    {
+        // 故障留痕写不进去不能影响主流程
+    }
 }

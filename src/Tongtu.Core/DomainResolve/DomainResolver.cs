@@ -73,6 +73,12 @@ public sealed class DomainResolver : IDisposable
     private readonly SemaphoreSlim snapshotWriteLock = new(1, 1);
     private bool disposed;
 
+    /// <summary>
+    /// 缓存代际：<see cref="Clear"/> 自增一次。后台刷新在启动时抓拍当前代际，
+    /// 回写前若代际已变（期间发生过 Clear）则丢弃旧结果，避免把过期条目覆盖回新写入。
+    /// </summary>
+    private int generation;
+
     /// <summary>同域名快照条目的「读改写」互斥；落盘锁只管文件，管不住内存里的覆盖。</summary>
     private readonly object snapshotMergeGate = new();
     private readonly Lazy<Task> snapshotLoader;
@@ -146,7 +152,8 @@ public sealed class DomainResolver : IDisposable
         int port,
         RouteRule config,
         string key,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? writeGeneration = null)
     {
         var candidates = new List<IPAddress>();
         var fixedAddress = config.ResolveFixedIp();
@@ -189,7 +196,7 @@ public sealed class DomainResolver : IDisposable
             if (candidates.Count == 0)
             {
                 log.ConnectFail($"{host} 没有解析到任何可用 IP");
-                return CacheNegative(key);
+                return CacheNegative(key, writeGeneration);
             }
         }
 
@@ -246,14 +253,14 @@ public sealed class DomainResolver : IDisposable
             // 按底层原因分组附在消息后，便于区分超时、拒绝、重置还是网络不可达。
             var reasonText = BuildReasonText(measurements);
             log.ConnectFail($"{host}:{port} 解析到 {measurements.Length} 个候选 IP，全部无法建立 TCP 连接{reasonText}");
-            return CacheNegative(key);
+            return CacheNegative(key, writeGeneration);
         }
 
         var ordered = reachable
             .Concat(measurements.Where(item => !item.LatencyMs.HasValue))
             .ToArray();
 
-        cache[key] = new CacheItem(DateTimeOffset.UtcNow, CacheTtl, ordered);
+        WriteCacheEntry(key, new CacheItem(DateTimeOffset.UtcNow, CacheTtl, ordered), writeGeneration);
         log.Detail($"{host}:{port} -> [{string.Join(", ", ordered.Select(item => item.Address))}]");
         return ordered;
     }
@@ -393,7 +400,12 @@ public sealed class DomainResolver : IDisposable
         await PersistSnapshotAsync();
     }
 
-    public void Clear() => cache.Clear();
+    public void Clear()
+    {
+        cache.Clear();
+        // 代际自增：在此之后完成的后台刷新结果按过期处理，不再回写。
+        Interlocked.Increment(ref generation);
+    }
 
     /// <summary>测试用：内存缓存键是否按忽略大小写比较（与快照/失败缓存口径一致）。</summary>
     internal bool CacheComparerIgnoresCase => cache.Comparer == StringComparer.OrdinalIgnoreCase;
@@ -456,11 +468,12 @@ public sealed class DomainResolver : IDisposable
             return;
         }
 
+        var capturedGeneration = Interlocked.CompareExchange(ref generation, 0, 0);
         _ = Task.Run(async () =>
         {
             try
             {
-                await ResolveLiveAsync(host, port, config, key, CancellationToken.None);
+                await ResolveLiveAsync(host, port, config, key, CancellationToken.None, capturedGeneration);
             }
             catch (Exception ex)
             {
@@ -590,14 +603,33 @@ public sealed class DomainResolver : IDisposable
         }
     }
 
-    private IReadOnlyList<ResolvedAddress> CacheNegative(string key)
+    private IReadOnlyList<ResolvedAddress> CacheNegative(string key, int? writeGeneration)
     {
         // 有意的域名级短负缓存：全部候选失败的结论只保留 10 秒，
         // 避免每个请求重复做 3 秒 × N 的 TCP 探测；单个 IP 的失败由 Failures 缓存 1 分钟。
         var empty = Array.Empty<ResolvedAddress>();
-        cache[key] = new CacheItem(DateTimeOffset.UtcNow, NegativeTtl, empty);
+        WriteCacheEntry(key, new CacheItem(DateTimeOffset.UtcNow, NegativeTtl, empty), writeGeneration);
         return empty;
     }
+
+    /// <summary>
+    /// 回写缓存条目；后台刷新抓拍的代际若已过期（期间发生过 <see cref="Clear"/>），丢弃旧结果。
+    /// <paramref name="writeGeneration"/> 为 null 表示前台路径，直接写入。
+    /// </summary>
+    private void WriteCacheEntry(string key, CacheItem item, int? writeGeneration)
+    {
+        if (writeGeneration is not null &&
+            writeGeneration.Value != Interlocked.CompareExchange(ref generation, 0, 0))
+        {
+            return;
+        }
+
+        cache[key] = item;
+    }
+
+    /// <summary>测试用：代际回写守卫直接写入（见 <see cref="WriteCacheEntry"/>）。</summary>
+    internal void WriteCacheEntryForTest(string key, ResolvedAddress[] addresses, TimeSpan ttl, int? writeGeneration)
+        => WriteCacheEntry(key, new CacheItem(DateTimeOffset.UtcNow, ttl, addresses), writeGeneration);
 
     /// <summary>按域名族返回内置边缘地址；非 GitHub 域名返回空数组，避免把 GitHub IP 塞给无关站点。</summary>
     internal static IPAddress[] SeedAddresses(string host)

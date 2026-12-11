@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Tongtu.Core;
 using Tongtu.Core.Hosts;
 
 namespace Tongtu.Resident;
@@ -17,10 +18,10 @@ internal static class ResidentRecovery
             if (hosts.IsApplied())
             {
                 hosts.Restore();
-                TryDelete(backupPath);
+                SafeFile.TryDeleteTemp(backupPath);
                 if (!string.Equals(backupPath, hosts.BackupPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    TryDelete(hosts.BackupPath);
+                    SafeFile.TryDeleteTemp(hosts.BackupPath);
                 }
 
                 FlushDns();
@@ -32,17 +33,17 @@ internal static class ResidentRecovery
             {
                 var lines = File.ReadAllLines(backupPath).Length;
                 WriteAtomic(backupPath, hosts.HostsPath);
-                TryDelete(backupPath);
+                SafeFile.TryDeleteTemp(backupPath);
                 if (!string.Equals(backupPath, hosts.BackupPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    TryDelete(hosts.BackupPath);
+                    SafeFile.TryDeleteTemp(hosts.BackupPath);
                 }
 
                 FlushDns();
                 return (true, $"已从备份还原 hosts（{lines} 行）");
             }
 
-            TryDelete(hosts.BackupPath);
+            SafeFile.TryDeleteTemp(hosts.BackupPath);
             return (true, "hosts 未被修改，无需还原");
         }
         catch (Exception ex)
@@ -102,7 +103,7 @@ internal static class ResidentRecovery
         }
         finally
         {
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
         }
     }
 
@@ -151,20 +152,6 @@ internal static class ResidentRecovery
         catch (Exception)
         {
             // 刷新失败不影响 hosts 已还原
-        }
-    }
-
-    internal static void TryDelete(string? path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
         }
     }
 }

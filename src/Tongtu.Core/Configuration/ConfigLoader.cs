@@ -155,23 +155,8 @@ public static class ConfigLoader
         }
         catch
         {
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
             throw;
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
-            // 临时文件删不掉不阻断主流程
         }
     }
 

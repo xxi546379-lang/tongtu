@@ -26,14 +26,21 @@ public static class IdentitySanitizer
         @"(?![0-9.])",
         RegexOptions.Compiled);
 
+    // IPv6 回环 ::1 与唯一本地地址 fc00::/7（fc/fd 首段）；边界排除十六进制/冒号，
+    // 避免把更长地址里的一段截段误判；公网 IPv6（2xxx:/3xxx: 首段）不命中。
+    private static readonly Regex PrivateIPv6Pattern = new(
+        @"(?<![0-9a-fA-F:])(?:::1|(?:fc|fd)[0-9a-fA-F]{2}:[0-9a-fA-F:]+)(?![0-9a-fA-F:])",
+        RegexOptions.Compiled);
+
     // Windows 盘符绝对路径：C:\... 或 C:/...；lookbehind 排除 https: 这类 scheme 尾部。
     private static readonly Regex WindowsPathPattern = new(
         @"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s""'<>|:]+",
         RegexOptions.Compiled);
 
-    // Unix 家目录绝对路径：/home/...、/Users/...；lookbehind 排除 URL 路径段（前接 / 或单词字符）。
-    private static readonly Regex UnixHomePathPattern = new(
-        @"(?<![/\w])/(?:home|Users)/[^\s""'<>|:]+",
+    // Unix 绝对路径：家目录 /home、/Users 与常见系统目录 /var、/root、/etc、/usr 等；
+    // lookbehind 排除 URL 路径段（前接 / 或单词字符），避免误抹探测地址的路径。
+    private static readonly Regex UnixPathPattern = new(
+        @"(?<![/\w])/(?:home|Users|root|var|etc|usr|opt|tmp|bin|sbin|boot|dev|run|lib|lib64|mnt|srv|proc|sys)/[^\s""'<>|:]+",
         RegexOptions.Compiled);
 
     /// <summary>用当前进程的用户名 / 主机名脱敏。</summary>
@@ -57,8 +64,9 @@ public static class IdentitySanitizer
         // 导致盘符路径后半段（目录、文件名）残留。
         result = CredentialPattern.Replace(result, "${scheme}<凭据>@");
         result = PrivateIpPattern.Replace(result, "<IP>");
+        result = PrivateIPv6Pattern.Replace(result, "<IP>");
         result = WindowsPathPattern.Replace(result, "<路径>");
-        result = UnixHomePathPattern.Replace(result, "<路径>");
+        result = UnixPathPattern.Replace(result, "<路径>");
 
         if (!string.IsNullOrWhiteSpace(userName))
         {

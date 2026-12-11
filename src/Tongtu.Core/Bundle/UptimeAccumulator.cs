@@ -95,23 +95,8 @@ public sealed class UptimeAccumulator
         }
         catch (Exception)
         {
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
             // 时长记录失败不影响主流程。
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
-            // 临时文件删不掉不阻断主流程
         }
     }
 

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Tongtu.Core;
 
 namespace Tongtu.Resident;
 
@@ -70,23 +71,8 @@ public sealed class ResidentSettings
         }
         catch
         {
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
             throw;
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
-            // 清理临时文件失败不影响主流程
         }
     }
 }

@@ -292,7 +292,8 @@ public sealed class InspectionService : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            log.Warn($"hosts 自动修复失败：{ex.Message}");
+            // 与循环级 Warn 同口径：补异常类型名与首帧堆栈摘要，级别维持 Warn。
+            log.Warn($"hosts 自动修复失败：{ex.GetType().Name} {ex.Message}{StackTraceSummary(ex)}");
             return false;
         }
     }

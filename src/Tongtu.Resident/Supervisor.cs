@@ -295,7 +295,7 @@ public sealed class Supervisor : IAsyncDisposable
             state.HostsTouched = false;
             state.HostsBackupPath = null;
             state.RemovePending(ResidentState.PendingHosts);
-            ResidentRecovery.TryDelete(backupPath);
+            SafeFile.TryDeleteTemp(backupPath);
             return (true, "hosts 未被修改，无需还原");
         }
 

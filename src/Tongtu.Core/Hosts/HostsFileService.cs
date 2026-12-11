@@ -126,7 +126,7 @@ public sealed class HostsFileService
         // 留着才有下一次误操作的回退余地。只有备份本身为空时才丢弃它。
         if (File.Exists(BackupPath) && new FileInfo(BackupPath).Length == 0)
         {
-            TryDelete(BackupPath);
+            SafeFile.TryDeleteTemp(BackupPath);
         }
 
         FlushDns();
@@ -288,14 +288,14 @@ public sealed class HostsFileService
         }
         catch (UnauthorizedAccessException ex)
         {
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
             throw new InvalidOperationException(
                 "没有写入 hosts 的权限，请以管理员身份（Windows）或 sudo（Linux/macOS）运行",
                 ex);
         }
         catch
         {
-            TryDelete(tempPath);
+            SafeFile.TryDeleteTemp(tempPath);
             throw;
         }
     }
@@ -364,20 +364,6 @@ public sealed class HostsFileService
             "::1\tlocalhost",
             string.Empty,
         };
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception)
-        {
-        }
     }
 
     private static string DefaultHostsPath()
