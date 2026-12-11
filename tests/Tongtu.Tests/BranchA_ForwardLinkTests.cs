@@ -34,9 +34,9 @@ public sealed class BranchA_ForwardLinkTests
                 _ = EchoOneAsync(client);
             }
         }
-        catch (SocketException)
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
         {
-            // 上游被停止
+            // 上游被停止；Stop 后 Accept 可能抛 ObjectDisposedException（socket 已释放），一并兜底
         }
 
         static async Task EchoOneAsync(TcpClient client)
