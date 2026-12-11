@@ -22,8 +22,9 @@ public sealed class HostGlob : IComparable<HostGlob>
         matcher = new Regex($"^{escaped}$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     }
 
-    /// <summary>判断给定主机名是否命中该通配表达式。</summary>
-    public bool Matches(string host) => matcher.IsMatch(host);
+    /// <summary>判断给定主机名是否命中该通配表达式。空/空白主机名不参与匹配，避免正则空引用。</summary>
+    public bool Matches(string host) =>
+        !string.IsNullOrWhiteSpace(host) && matcher.IsMatch(host);
 
     public int CompareTo(HostGlob? other)
     {

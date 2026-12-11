@@ -1203,6 +1203,15 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
 
         acceptTasks.Clear();
+
+        // 选路闸门与目标缓存随进程停止一并释放：否则反复启停时旧 SemaphoreSlim 句柄残留。
+        foreach (var gate in selectionGates.Values)
+        {
+            gate.Dispose();
+        }
+
+        selectionGates.Clear();
+        validatedTargets.Clear();
         source.Dispose();
         IsListening = false;
         log.Info("CONNECT 正向代理已停止");

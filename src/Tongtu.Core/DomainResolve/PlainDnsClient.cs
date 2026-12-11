@@ -60,15 +60,58 @@ public sealed class PlainDnsClient
         }
     }
 
-    private static IPEndPoint? ParseEndPoint(string value)
+    internal static IPEndPoint? ParseEndPoint(string value)
     {
-        var parts = value.Split(':', 2, StringSplitOptions.TrimEntries);
-        if (!IPAddress.TryParse(parts[0], out var address))
+        if (string.IsNullOrWhiteSpace(value))
         {
             return null;
         }
 
-        var port = parts.Length > 1 && int.TryParse(parts[1], out var parsed) ? parsed : 53;
-        return new IPEndPoint(address, port);
+        value = value.Trim();
+
+        // 括号形式：[IPv6]:port，例如 [2001:4860:4860::8888]:53。
+        if (value.StartsWith('['))
+        {
+            var close = value.IndexOf(']');
+            if (close < 0)
+            {
+                return null;
+            }
+
+            var host = value[1..close];
+            if (!IPAddress.TryParse(host, out var address))
+            {
+                return null;
+            }
+
+            var rest = value[(close + 1)..];
+            var port = rest.StartsWith(':') && int.TryParse(rest[1..], out var bracketedPort)
+                ? bracketedPort
+                : 53;
+            return new IPEndPoint(address, NormalizePort(port));
+        }
+
+        // 裸 IPv6（不带端口）：整串就是地址。
+        if (IPAddress.TryParse(value, out var bareAddress))
+        {
+            return new IPEndPoint(bareAddress, 53);
+        }
+
+        // IPv4:port。
+        var colon = value.LastIndexOf(':');
+        if (colon > 0)
+        {
+            if (IPAddress.TryParse(value[..colon], out var v4)
+                && int.TryParse(value[(colon + 1)..], out var v4Port))
+            {
+                return new IPEndPoint(v4, NormalizePort(v4Port));
+            }
+
+            return null;
+        }
+
+        return IPAddress.TryParse(value, out var plain) ? new IPEndPoint(plain, 53) : null;
     }
+
+    private static int NormalizePort(int port) => port is > 0 and <= 65535 ? port : 53;
 }
