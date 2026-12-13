@@ -25,6 +25,9 @@ public sealed class DomainResolver : IDisposable
     private static readonly TimeSpan SnapshotTtl = TimeSpan.FromHours(24);
     private static readonly TimeSpan ValidatedEntryTtl = TimeSpan.FromMinutes(10);
 
+    /// <summary>内存缓存条目上限：超限先剔过期项，再按最老条目淘汰，避免长生命周期进程键集合只增不减。</summary>
+    private const int MaxCacheEntries = 256;
+
     /// <summary>
     /// 内置 GitHub 边缘地址池，按域名族分组；每条实测都能对该族域名返回有效 HTTP 响应。
     /// 只在两处启用：DoH 与传统 DNS 双双没有结果（常见于 DoH 被阻断），
@@ -155,6 +158,13 @@ public sealed class DomainResolver : IDisposable
         CancellationToken cancellationToken,
         int? writeGeneration = null)
     {
+        var cancelled = cancellationToken.IsCancellationRequested;
+        if (cancelled)
+        {
+            // 外部主动取消：不写正/负缓存，也不记账失败（探测层已按取消口径处理）。
+            return Array.Empty<ResolvedAddress>();
+        }
+
         var candidates = new List<IPAddress>();
         var fixedAddress = config.ResolveFixedIp();
         if (fixedAddress is not null)
@@ -196,7 +206,9 @@ public sealed class DomainResolver : IDisposable
             if (candidates.Count == 0)
             {
                 log.ConnectFail($"{host} 没有解析到任何可用 IP");
-                return CacheNegative(key, writeGeneration);
+                return cancellationToken.IsCancellationRequested
+                    ? Array.Empty<ResolvedAddress>()
+                    : CacheNegative(key, writeGeneration);
             }
         }
 
@@ -253,14 +265,19 @@ public sealed class DomainResolver : IDisposable
             // 按底层原因分组附在消息后，便于区分超时、拒绝、重置还是网络不可达。
             var reasonText = BuildReasonText(measurements);
             log.ConnectFail($"{host}:{port} 解析到 {measurements.Length} 个候选 IP，全部无法建立 TCP 连接{reasonText}");
-            return CacheNegative(key, writeGeneration);
+            return cancellationToken.IsCancellationRequested
+                ? Array.Empty<ResolvedAddress>()
+                : CacheNegative(key, writeGeneration);
         }
 
         var ordered = reachable
             .Concat(measurements.Where(item => !item.LatencyMs.HasValue))
             .ToArray();
 
-        WriteCacheEntry(key, new CacheItem(DateTimeOffset.UtcNow, CacheTtl, ordered), writeGeneration);
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            WriteCacheEntry(key, new CacheItem(DateTimeOffset.UtcNow, CacheTtl, ordered), writeGeneration);
+        }
         log.Detail($"{host}:{port} -> [{string.Join(", ", ordered.Select(item => item.Address))}]");
         return ordered;
     }
@@ -624,7 +641,30 @@ public sealed class DomainResolver : IDisposable
             return;
         }
 
+        if (!cache.ContainsKey(key) && cache.Count >= MaxCacheEntries)
+        {
+            EvictOverflow();
+        }
+
         cache[key] = item;
+    }
+
+    /// <summary>缓存超限时先剔过期条目，仍超限则淘汰最老条目（按创建时间），保证键集合有界。</summary>
+    private void EvictOverflow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var pair in cache.Where(pair => now - pair.Value.Created >= pair.Value.Ttl).ToArray())
+        {
+            cache.TryRemove(pair.Key, out _);
+        }
+
+        if (cache.Count < MaxCacheEntries)
+        {
+            return;
+        }
+
+        var oldest = cache.OrderBy(pair => pair.Value.Created).First();
+        cache.TryRemove(oldest.Key, out _);
     }
 
     /// <summary>测试用：代际回写守卫直接写入（见 <see cref="WriteCacheEntry"/>）。</summary>

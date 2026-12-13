@@ -286,8 +286,18 @@ runtimeRef = runtime;
 runtime.RestoreHostsOnExit = false;
 // 控制台输出照常；同时按类别落盘到数据目录日志，CLI 报错退出后仍可纳入反馈包。
 var fileLogger = new SharedFileLogger(runtime.Paths.Root, options.LogKeepDays);
+// DEBUG 是「每轮解析、每个请求一行」的明细（LogBus.Detail）：serve 模式下 stdout 若是没人
+// 持续读的管道（服务包装、日志采集、`| less`），同步 Console.WriteLine 会写满 4KB 管道缓冲
+// 并阻塞转发热路径——实测 100 并发请求只成功 34 条，其余 5 秒超时，QPS 从 1158 掉到 2.8。
+// 与文件日志「DEBUG 不落盘」同口径：默认不回声，需要排障时显式 --verbose 打开。
+var verboseConsole = args.Contains("--verbose");
 runtime.Log.Written += entry =>
 {
+    if (!verboseConsole && string.Equals(entry.Level, "DEBUG", StringComparison.Ordinal))
+    {
+        return;
+    }
+
     Console.WriteLine($"[{entry.Time:HH:mm:ss}] {entry.Level,-5} {entry.Message}");
     fileLogger.Write(entry);
 };
@@ -532,6 +542,7 @@ static void PrintHelp()
           --inspect-interval <sec>  巡检间隔秒数（最小 30）
           --enable-connect          启用 HTTP CONNECT 正向代理（默认 38457，同时放行清单外域名）
           --connect-port <port>     指定 CONNECT 正向代理端口并启用
+          --verbose                 控制台额外回声 DEBUG 明细（每请求一行，量很大，排障时用）
         """);
 }
 

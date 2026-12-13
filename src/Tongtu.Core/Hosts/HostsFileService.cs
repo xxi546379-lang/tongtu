@@ -231,22 +231,26 @@ public sealed class HostsFileService
 
     private static List<string> RemoveBlock(List<string> lines)
     {
-        var begin = lines.FindIndex(line => line.Trim() == BeginMark);
-        if (begin < 0)
+        while (true)
         {
-            return lines;
-        }
+            var begin = lines.FindIndex(line => line.Trim() == BeginMark);
+            if (begin < 0)
+            {
+                // 无 BEGIN 后残留的孤立 END 行不属于任何完整块，一并清除。
+                return lines.Where(line => line.Trim() != EndMark).ToList();
+            }
 
-        var end = lines.FindIndex(begin + 1, line => line.Trim() == EndMark);
-        if (end < 0)
-        {
-            // 只有 BEGIN 没有 END：宁可拒绝操作，也不能把用户自己的条目当块内容删掉
-            throw new InvalidOperationException(IncompleteBlockMessage);
-        }
+            var end = lines.FindIndex(begin + 1, line => line.Trim() == EndMark);
+            if (end < 0)
+            {
+                // 只有 BEGIN 没有 END：宁可拒绝操作，也不能把用户自己的条目当块内容删掉
+                throw new InvalidOperationException(IncompleteBlockMessage);
+            }
 
-        return lines
-            .Where((_, index) => index < begin || index > end)
-            .ToList();
+            lines = lines
+                .Where((_, index) => index < begin || index > end)
+                .ToList();
+        }
     }
 
     /// <summary>
