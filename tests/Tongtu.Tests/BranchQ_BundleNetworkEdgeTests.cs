@@ -16,6 +16,26 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "tongtu-branchq-" + Guid.NewGuid().ToString("N"));
 
+    private static readonly string[] KnownRids =
+    [
+        "win-x64", "win-x86", "win-arm64",
+        "linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm64",
+        "osx-x64", "osx-arm64",
+    ];
+
+    /// <summary>
+    /// 取一个「非本机 RID」的目录名：Linux/macOS runner 上 CurrentRuntimeId 会命中
+    /// linux-x64 / osx-arm64，硬编码外部 RID 会被当成当前载荷保留，用例必须按运行时挑。
+    /// </summary>
+    private static string ForeignRid(int index)
+    {
+        var current = PlatformDetector.CurrentRuntimeId;
+        var candidates = KnownRids
+            .Where(rid => !string.Equals(rid, current, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        return candidates[index % candidates.Length];
+    }
+
     // ---------- BundleCleaner：闸门与清理口径 ----------
 
     [Fact]
@@ -50,17 +70,19 @@ public sealed class BranchQ_BundleNetworkEdgeTests
             var uptime = new UptimeAccumulator(dir);
             var cleaner = new BundleCleaner(new DataPaths(dir), uptime, cleanupHours: 0.0000001, dir);
 
+            var foreignA = ForeignRid(0);
+            var foreignB = ForeignRid(1);
             Directory.CreateDirectory(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId));
-            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
-            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "osx-arm64"));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", foreignA));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", foreignB));
 
             cleaner.Check(new LogBus(), healthy: false);
             Thread.Sleep(5);
             cleaner.Check(new LogBus(), healthy: false);
 
             Assert.False(cleaner.CleanupDone);
-            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", "linux-x64")));
-            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", "osx-arm64")));
+            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", foreignA)));
+            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", foreignB)));
         }
         finally
         {
@@ -106,17 +128,19 @@ public sealed class BranchQ_BundleNetworkEdgeTests
             var uptime = new UptimeAccumulator(dir);
             var cleaner = new BundleCleaner(new DataPaths(dir), uptime, cleanupHours: 0.0000001, dir);
 
+            var foreignA = ForeignRid(0);
+            var foreignB = ForeignRid(1);
             Directory.CreateDirectory(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId));
-            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
-            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "osx-arm64"));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", foreignA));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", foreignB));
 
             Thread.Sleep(5);
             cleaner.Check(new LogBus(), healthy: true);
 
             Assert.True(cleaner.CleanupDone);
             Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId)));
-            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", "linux-x64")));
-            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", "osx-arm64")));
+            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", foreignA)));
+            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", foreignB)));
         }
         finally
         {
@@ -142,13 +166,14 @@ public sealed class BranchQ_BundleNetworkEdgeTests
             var uptime = new UptimeAccumulator(dir);
             var cleaner = new BundleCleaner(new DataPaths(dir), uptime, hours, dir);
 
+            var foreign = ForeignRid(0);
             Directory.CreateDirectory(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId));
-            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", foreign));
 
             cleaner.Check(new LogBus(), healthy: true);
 
             Assert.True(cleaner.CleanupDone);
-            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", "linux-x64")));
+            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", foreign)));
         }
         finally
         {
@@ -164,14 +189,15 @@ public sealed class BranchQ_BundleNetworkEdgeTests
         try
         {
             var current = PlatformDetector.CurrentRuntimeId;
+            var foreign = ForeignRid(0);
             Directory.CreateDirectory(Path.Combine(dir, "runtimes", current.ToUpperInvariant()));
-            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", foreign));
 
             var cleaner = new BundleCleaner(new DataPaths(dir), new UptimeAccumulator(dir), 1, dir);
             var others = cleaner.OtherRuntimeIds();
 
             Assert.DoesNotContain(current, others, StringComparer.OrdinalIgnoreCase);
-            Assert.Contains("linux-x64", others);
+            Assert.Contains(foreign, others);
         }
         finally
         {
