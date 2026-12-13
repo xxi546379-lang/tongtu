@@ -130,12 +130,13 @@ internal sealed class CountingPipeWriter : PipeWriter
 
     public override async ValueTask<FlushResult> WriteAsync(ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
     {
-        // WriteAsync 不会经过本层的 Advance，这里单独记账
+        var result = await inner.WriteAsync(source, cancellationToken).ConfigureAwait(false);
+        // 底层写入成功后再记账；写入抛异常时不虚增下行字节（与 CountingStream 口径一致）。
         if (!source.IsEmpty)
         {
             onBytes(source.Length);
         }
 
-        return await inner.WriteAsync(source, cancellationToken).ConfigureAwait(false);
+        return result;
     }
 }

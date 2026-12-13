@@ -32,8 +32,15 @@ public sealed class BundleCleaner
     /// <summary>周期检查：仅在代理健康运行时累计时长，达到阈值后清理其他 RID 载荷。</summary>
     public void Check(LogBus log, bool healthy)
     {
-        if (!IsEnabled || cleanupDone || !healthy)
+        if (!IsEnabled || cleanupDone)
         {
+            return;
+        }
+
+        if (!healthy)
+        {
+            // 不健康时段不计入累计：刷新基准戳，避免恢复健康后把整段不健康时长补记进来。
+            uptime.Touch();
             return;
         }
 
@@ -93,15 +100,15 @@ public sealed class BundleCleaner
                 continue;
             }
 
-            // 跳过符号链接/ junction：防止顺着链接删到 runtimes 之外。
-            if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
-            {
-                log.Warn($"通用包瘦身：跳过链接路径 {rid}");
-                continue;
-            }
-
             try
             {
+                // 跳过符号链接/ junction：防止顺着链接删到 runtimes 之外。
+                if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+                {
+                    log.Warn($"通用包瘦身：跳过链接路径 {rid}");
+                    continue;
+                }
+
                 Directory.Delete(full, true);
                 log.Info($"通用包瘦身：已清理其他系统载荷 {rid}");
             }

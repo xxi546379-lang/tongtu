@@ -226,7 +226,7 @@ public static class PortGuard
     public static bool IsReservedBySystem(int port, out string detail)
     {
         detail = string.Empty;
-        if (!OperatingSystem.IsWindows())
+        if (port is <= 0 or > 65535 || !OperatingSystem.IsWindows())
         {
             return false;
         }
@@ -332,7 +332,12 @@ public static class PortGuard
             return null;
         }
 
-        return int.TryParse(localAddress[(index + 1)..], out var port) ? port : null;
+        if (int.TryParse(localAddress[(index + 1)..], out var port) && port is >= 1 and <= 65535)
+        {
+            return port;
+        }
+
+        return null;
     }
 
     private static string GetProcessName(int pid)

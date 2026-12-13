@@ -51,6 +51,15 @@ public sealed class UptimeAccumulator
         }
     }
 
+    /// <summary>刷新基准时间戳：距上次心跳之间的流逝不计入累计（用于不健康时段不计时）。</summary>
+    public void Touch()
+    {
+        lock (gate)
+        {
+            lastStamp = Stopwatch.GetTimestamp();
+        }
+    }
+
     private void Load()
     {
         try

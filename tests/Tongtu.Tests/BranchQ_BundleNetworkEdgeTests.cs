@@ -1,0 +1,344 @@
+using System.Net;
+using System.Net.Sockets;
+using Tongtu.Core;
+using Tongtu.Core.Bundle;
+using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Network;
+using Xunit;
+
+namespace Tongtu.Tests;
+
+/// <summary>
+/// Branch Q（第八轮白盒）：Bundle 清理口径 + Network 端口解析边界回归。
+/// </summary>
+public sealed class BranchQ_BundleNetworkEdgeTests
+{
+    private static string NewTempDir() =>
+        Path.Combine(Path.GetTempPath(), "tongtu-branchq-" + Guid.NewGuid().ToString("N"));
+
+    // ---------- BundleCleaner：闸门与清理口径 ----------
+
+    [Fact]
+    public void Cleaner_Disabled_DoesNotAccrueOrClean()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var uptime = new UptimeAccumulator(dir);
+            var cleaner = new BundleCleaner(new DataPaths(dir), uptime, cleanupHours: 0);
+
+            Assert.False(cleaner.IsEnabled);
+            cleaner.Check(new LogBus(), healthy: true);
+
+            Assert.Equal(TimeSpan.Zero, uptime.Elapsed);
+            Assert.False(cleaner.CleanupDone);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Cleaner_Unhealthy_DoesNotReachThreshold_NorDeleteForeignRids()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var uptime = new UptimeAccumulator(dir);
+            var cleaner = new BundleCleaner(new DataPaths(dir), uptime, cleanupHours: 0.0000001, dir);
+
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "osx-arm64"));
+
+            cleaner.Check(new LogBus(), healthy: false);
+            Thread.Sleep(5);
+            cleaner.Check(new LogBus(), healthy: false);
+
+            Assert.False(cleaner.CleanupDone);
+            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", "linux-x64")));
+            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", "osx-arm64")));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Cleaner_UnhealthySpell_IsNotChargedToThreshold()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var uptime = new UptimeAccumulator(dir);
+            var cleaner = new BundleCleaner(new DataPaths(dir), uptime, cleanupHours: 1, dir);
+
+            cleaner.Check(new LogBus(), healthy: true);
+            var baseline = uptime.Elapsed;
+
+            Thread.Sleep(120);
+            cleaner.Check(new LogBus(), healthy: false);
+            Thread.Sleep(10);
+            cleaner.Check(new LogBus(), healthy: true);
+
+            // 不健康段（120ms）不应计入累计；剩余增量必须明显小于整段不健康时长。
+            Assert.True(uptime.Elapsed - baseline < TimeSpan.FromMilliseconds(80),
+                $"不健康时长泄漏：累计增量 {uptime.Elapsed - baseline}");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Cleaner_HealthyPastThreshold_DeletesForeignRids_KeepsCurrent()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var uptime = new UptimeAccumulator(dir);
+            var cleaner = new BundleCleaner(new DataPaths(dir), uptime, cleanupHours: 0.0000001, dir);
+
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "osx-arm64"));
+
+            Thread.Sleep(5);
+            cleaner.Check(new LogBus(), healthy: true);
+
+            Assert.True(cleaner.CleanupDone);
+            Assert.True(Directory.Exists(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId)));
+            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", "linux-x64")));
+            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", "osx-arm64")));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Cleaner_ThresholdBoundary_EqualsThreshold_ProceedsToCleanup()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            const double hours = 0.1;
+            var thresholdTicks = TimeSpan.FromHours(hours).Ticks;
+
+            Directory.CreateDirectory(Path.Combine(dir, "logs"));
+            File.WriteAllText(
+                Path.Combine(dir, "logs", "bundle-uptime.json"),
+                $$"""{"AccumulatedTicks": {{thresholdTicks}}}""");
+
+            var uptime = new UptimeAccumulator(dir);
+            var cleaner = new BundleCleaner(new DataPaths(dir), uptime, hours, dir);
+
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", PlatformDetector.CurrentRuntimeId));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
+
+            cleaner.Check(new LogBus(), healthy: true);
+
+            Assert.True(cleaner.CleanupDone);
+            Assert.False(Directory.Exists(Path.Combine(dir, "runtimes", "linux-x64")));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Cleaner_OtherRuntimeIds_MatchesCurrentCaseInsensitive()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var current = PlatformDetector.CurrentRuntimeId;
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", current.ToUpperInvariant()));
+            Directory.CreateDirectory(Path.Combine(dir, "runtimes", "linux-x64"));
+
+            var cleaner = new BundleCleaner(new DataPaths(dir), new UptimeAccumulator(dir), 1, dir);
+            var others = cleaner.OtherRuntimeIds();
+
+            Assert.DoesNotContain(current, others, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("linux-x64", others);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Cleaner_MissingRuntimesDir_ReturnsEmptyAndDoesNotThrow()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var cleaner = new BundleCleaner(new DataPaths(dir), new UptimeAccumulator(dir), 1, dir);
+            Assert.Empty(cleaner.OtherRuntimeIds());
+            cleaner.Check(new LogBus(), healthy: true);
+            Assert.False(cleaner.CleanupDone);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    // ---------- UptimeAccumulator：持久化 / 损坏兜底 / 并发 ----------
+
+    [Fact]
+    public void Uptime_CorruptJson_ResetsToZero_NotThrows()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var first = new UptimeAccumulator(dir);
+            first.Tick();
+
+            File.WriteAllText(Path.Combine(dir, "logs", "bundle-uptime.json"), "{broken-json");
+            var third = new UptimeAccumulator(dir);
+
+            Assert.Equal(TimeSpan.Zero, third.Elapsed);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Uptime_NegativeOrMissingTicks_ClampToZero()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "logs"));
+            File.WriteAllText(Path.Combine(dir, "logs", "bundle-uptime.json"),
+                """{"AccumulatedTicks": -12345}""");
+            var neg = new UptimeAccumulator(dir);
+            Assert.Equal(TimeSpan.Zero, neg.Elapsed);
+
+            File.WriteAllText(Path.Combine(dir, "logs", "bundle-uptime.json"), "{}");
+            var missing = new UptimeAccumulator(dir);
+            Assert.Equal(TimeSpan.Zero, missing.Elapsed);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Uptime_ConcurrentTicks_PersistsNonnegative_LeavesNoTemp()
+    {
+        var dir = NewTempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var uptime = new UptimeAccumulator(dir);
+            Parallel.For(0, 32, _ => uptime.Tick());
+
+            Assert.True(uptime.Elapsed >= TimeSpan.Zero);
+
+            var reloaded = new UptimeAccumulator(dir);
+            Assert.True(reloaded.Elapsed >= TimeSpan.Zero);
+            Assert.False(File.Exists(Path.Combine(dir, "logs", ".bundle-uptime.json.tmp")));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    // ---------- PortGuard.Parse / ExtractPort ----------
+
+    [Fact]
+    public void Parse_HandlesV4V6Wildcard_Tabs_Spaces_Header_Blank_Garbage()
+    {
+        const string sample =
+            "\r\n" +
+            "  Proto  Local Address  Foreign Address  State  PID\r\n" +
+            "\r\n" +
+            "  TCP\t127.0.0.1:443\t0.0.0.0:0\tLISTENING\t1234\r\n" +
+            "  TCP    [::1]:443                [::]:0                 LISTENING       1234\r\n" +
+            "  TCP    [::]:8080               [::]:0                 LISTENING       5678\r\n" +
+            "  TCP    127.0.0.1:53            1.2.3.4:53             ESTABLISHED     9001\r\n" +
+            "  UDP    127.0.0.1:5353          *:*                    0               9002\r\n" +
+            "  garbage row without enough fields\r\n" +
+            "  TCP    127.0.0.1:443           0.0.0.0:0              LISTENING       not-a-pid\r\n";
+
+        var owners = PortGuard.Parse(sample, new HashSet<int> { 443, 8080, 5353 });
+
+        Assert.Equal(2, owners.Count);
+        Assert.Contains(owners, o => o.Port == 443 && o.Pid == 1234);
+        Assert.Contains(owners, o => o.Port == 8080 && o.Pid == 5678);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1:443", 443)]
+    [InlineData("[::1]:80", 80)]
+    [InlineData("[::]:8080", 8080)]
+    [InlineData("0.0.0.0:0", null)]
+    [InlineData("garbage", null)]
+    [InlineData("127.0.0.1:", null)]
+    [InlineData("127.0.0.1:65536", null)]
+    [InlineData("127.0.0.1:99999", null)]
+    [InlineData("127.0.0.1:-1", null)]
+    public void ExtractPort_Boundaries(string address, int? expected)
+    {
+        Assert.Equal(expected, PortGuard.ExtractPort(address));
+    }
+
+    [Fact]
+    public void IsFree_RejectsOutOfRange_Port()
+    {
+        Assert.False(PortGuard.IsFree(0));
+        Assert.False(PortGuard.IsFree(-1));
+        Assert.False(PortGuard.IsFree(65536));
+        Assert.False(PortGuard.IsFree(99999));
+    }
+
+    [Fact]
+    public void PickFree_SkipsExcludedAndInvalid_ReturnsZeroWhenAllBusy()
+    {
+        // 占用一个空闲端口作为「被占候选」
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var busy = ((IPEndPoint)probe.LocalEndpoint).Port;
+        try
+        {
+            var picked = PortGuard.PickFree([busy, busy], exclude: busy);
+            Assert.Equal(0, picked);
+
+            var free = PortGuard.PickFree([busy, 18443, 18444], exclude: busy);
+            Assert.True(free is 18443 or 18444);
+        }
+        finally
+        {
+            probe.Stop();
+        }
+    }
+
+    [Fact]
+    public void IsReservedBySystem_OutOfRange_DoesNotThrow_ReturnsFalse()
+    {
+        Assert.False(PortGuard.IsReservedBySystem(0, out _));
+        Assert.False(PortGuard.IsReservedBySystem(65536, out _));
+        Assert.False(PortGuard.IsReservedBySystem(-1, out _));
+    }
+}
