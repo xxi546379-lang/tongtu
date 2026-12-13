@@ -43,6 +43,19 @@ public static class IdentitySanitizer
         @"(?<![/\w])/(?:home|Users|root|var|etc|usr|opt|tmp|bin|sbin|boot|dev|run|lib|lib64|mnt|srv|proc|sys)/[^\s""'<>|:]+",
         RegexOptions.Compiled);
 
+    // 查询串参数：?name=value 或 &name=value；只对命中的敏感参数名抹值，普通参数原样保留。
+    private static readonly Regex QueryParamPattern = new(
+        @"([?&])([A-Za-z0-9_\-.]+)=([^&\s""']*)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>查询串中按名判定的敏感参数（OAuth 令牌/授权码、口令、会话票据等）。</summary>
+    private static readonly HashSet<string> SecretQueryKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "token", "access_token", "refresh_token", "secret", "secret_key",
+        "password", "passwd", "pwd", "api_key", "apikey", "access_key",
+        "code", "ticket", "session", "auth",
+    };
+
     /// <summary>用当前进程的用户名 / 主机名脱敏。</summary>
     public static string Redact(string? text) =>
         Redact(text, Environment.UserName, Environment.MachineName);
@@ -63,6 +76,7 @@ public static class IdentitySanitizer
         // 先抹凭据 / IP / 路径：避免用户名先被替换成占位符后把路径字符串切断，
         // 导致盘符路径后半段（目录、文件名）残留。
         result = CredentialPattern.Replace(result, "${scheme}<凭据>@");
+        result = QueryParamPattern.Replace(result, QueryParamEvaluator);
         result = PrivateIpPattern.Replace(result, "<IP>");
         result = PrivateIPv6Pattern.Replace(result, "<IP>");
         result = WindowsPathPattern.Replace(result, "<路径>");
@@ -79,5 +93,18 @@ public static class IdentitySanitizer
         }
 
         return result;
+    }
+
+    private static string QueryParamEvaluator(Match match)
+    {
+        var separator = match.Groups[1].Value;
+        var name = match.Groups[2].Value;
+        var value = match.Groups[3].Value;
+        if (!SecretQueryKeys.Contains(name) || value == "<密钥>")
+        {
+            return match.Value;
+        }
+
+        return $"{separator}{name}=<密钥>";
     }
 }

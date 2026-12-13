@@ -10,6 +10,7 @@ using Tongtu.App.Diagnostics;
 using Tongtu.Core;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Ui;
 using Tongtu.Core.Update;
 
 namespace Tongtu.App;
@@ -843,6 +844,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             using var service = new UpdateService(Path.Combine(new DataPaths().Root, "update"));
             var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl);
+
+            // 提示分支抽到 Core UpdatePromptStateMachine：静默失败只记日志、不动界面文案。
+            var prompt = UpdatePromptStateMachine.Evaluate(new UpdatePromptInput(
+                check,
+                IsSilent: true,
+                IsBusy: false,
+                FeedConfigured: !string.IsNullOrWhiteSpace(runtime.Options.UpdateFeedUrl),
+                HasPackage: check.Manifest?.Packages.FirstOrDefault() is not null,
+                IgnoredVersion: null));
+            if (prompt.Text is not null)
+            {
+                UpdateText = prompt.Text!;
+            }
+
             if (check.Error is not null)
             {
                 runtime.Log.Warn($"启动检查更新失败：{check.Error}");
@@ -851,12 +866,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
             if (check.HasUpdate)
             {
-                UpdateText = $"发现新版本 v{check.LatestVersion}，点「检查更新」安装";
                 runtime.Log.Info($"启动检查更新：发现 v{check.LatestVersion}");
-            }
-            else
-            {
-                UpdateText = $"已是最新 v{check.CurrentVersion}";
             }
         }
         catch (Exception ex)
@@ -871,9 +881,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// </summary>
     public async Task CheckUpdateAsync()
     {
-        if (busy)
+        var busyPrompt = UpdatePromptStateMachine.Evaluate(new UpdatePromptInput(
+            null, IsSilent: false, IsBusy: busy, FeedConfigured: true, HasPackage: false, IgnoredVersion: null));
+        if (busyPrompt.State == UpdatePromptState.Busy)
         {
-            UpdateText = "上一个操作还在进行";
+            UpdateText = busyPrompt.Text!;
             return;
         }
 
@@ -887,36 +899,44 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             UpdateText = $"检查更新中（当前 v{UpdateService.CurrentVersion}）...";
             var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
 
-            if (check.Error is not null)
+            var package = check.Manifest?.Packages.FirstOrDefault();
+            var prompt = UpdatePromptStateMachine.Evaluate(new UpdatePromptInput(
+                check,
+                IsSilent: false,
+                IsBusy: false,
+                FeedConfigured: !string.IsNullOrWhiteSpace(runtime.Options.UpdateFeedUrl),
+                HasPackage: package is not null,
+                IgnoredVersion: null));
+
+            if (prompt.State == UpdatePromptState.CheckFailed)
             {
-                UpdateText = check.Error;
+                UpdateText = prompt.Text!;
                 runtime.Log.Warn($"检查更新失败：{check.Error}");
                 return;
             }
 
-            if (!check.HasUpdate)
+            if (prompt.State == UpdatePromptState.UpToDate)
             {
-                UpdateText = $"已是最新 v{check.CurrentVersion}";
+                UpdateText = prompt.Text!;
                 runtime.Log.Info($"检查更新：已是最新 v{check.CurrentVersion}");
                 return;
             }
 
-            var package = check.Manifest?.Packages.FirstOrDefault();
-            if (package is null)
+            if (prompt.State == UpdatePromptState.UpdateAvailableNoPackage)
             {
-                UpdateText = $"发现 v{check.LatestVersion}，但清单里没有安装包";
+                UpdateText = prompt.Text!;
                 runtime.Log.Warn($"更新清单 v{check.LatestVersion} 的 Packages 为空");
                 return;
             }
 
-            runtime.Log.Info($"发现新版本 {check.LatestVersion}，开始下载 {package.Name}（{package.Size} B）");
+            runtime.Log.Info($"发现新版本 {check.LatestVersion}，开始下载 {package!.Name}（{package.Size} B）");
             UpdateText = $"发现 v{check.LatestVersion}，开始下载...";
 
             // 下载进度回主线程更新界面
             var progress = new Progress<double>(value =>
                 Dispatcher.UIThread.Post(() => UpdateText = $"正在下载 {value * 100:F0}%"));
 
-            var packagePath = await service.DownloadAsync(package, progress, CancellationToken.None);
+            var packagePath = await service.DownloadAsync(package!, progress, CancellationToken.None);
             UpdateText = "下载完成，校验通过，正在解压...";
             runtime.Log.Info($"安装包下载完成并通过 SHA256 校验：{packagePath}");
 
@@ -1411,10 +1431,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         uploadRates[^1] = uploadRate;
         downloadRates[^1] = downloadRate;
 
-        UploadRateText = FormatRate(uploadRate);
-        DownloadRateText = FormatRate(downloadRate);
-        UploadTotalText = FormatBytes(snapshot.UploadBytes);
-        DownloadTotalText = FormatBytes(snapshot.DownloadBytes);
+        UploadRateText = NumberFormatters.FormatRate(uploadRate);
+        DownloadRateText = NumberFormatters.FormatRate(downloadRate);
+        UploadTotalText = NumberFormatters.FormatBytes(snapshot.UploadBytes);
+        DownloadTotalText = NumberFormatters.FormatBytes(snapshot.DownloadBytes);
         ConnectionText = snapshot.ActiveConnections.ToString();
         SessionText = snapshot.TotalConnections.ToString();
         RequestText = snapshot.Requests.ToString();
@@ -1422,12 +1442,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (downloadRate > peakDownloadRate)
         {
             peakDownloadRate = downloadRate;
-            PeakText = FormatRate(peakDownloadRate);
+            PeakText = NumberFormatters.FormatRate(peakDownloadRate);
         }
         if (uploadRate > peakUploadRate)
         {
             peakUploadRate = uploadRate;
-            UploadPeakText = FormatRate(peakUploadRate);
+            UploadPeakText = NumberFormatters.FormatRate(peakUploadRate);
         }
 
         TrafficUpdated?.Invoke((double[])uploadRates.Clone(), (double[])downloadRates.Clone());
@@ -1448,29 +1468,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         SampleTraffic();
     }
 
-    private static string FormatRate(double bytesPerSecond)
-        => bytesPerSecond <= 0 ? "0 B/s" : $"{FormatBytes((long)bytesPerSecond)}/s";
-
-    private static string FormatBytes(long bytes)
-    {
-        if (bytes < 1024)
-        {
-            return $"{bytes} B";
-        }
-
-        if (bytes < 1024 * 1024)
-        {
-            return $"{bytes / 1024d:F1} KB";
-        }
-
-        if (bytes < 1024L * 1024 * 1024)
-        {
-            return $"{bytes / 1024d / 1024:F1} MB";
-        }
-
-        return $"{bytes / 1024d / 1024 / 1024:F2} GB";
-    }
-
     private void RefreshRuntimeState()
     {
         // 这个方法跑在 UI 线程的定时器上：它停了说明界面卡了，
@@ -1479,24 +1476,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         IsRunning = runtime.Server.IsRunning;
 
-        ConnectText = runtime.ConnectServer.IsListening
-            ? $"CONNECT :{runtime.Options.ConnectProxyPort}"
-            : runtime.Options.EnableConnectProxy
-                ? $"CONNECT :{runtime.Options.ConnectProxyPort} 待启动"
-                : "CONNECT 关闭";
+        // 文案映射抽到 Core RuntimeStatusText，口径与原内联实现一致。
+        ConnectText = RuntimeStatusText.ConnectText(
+            runtime.ConnectServer.IsListening,
+            runtime.Options.EnableConnectProxy,
+            runtime.Options.ConnectProxyPort);
 
         var hostsApplied = SafeIsHostsApplied();
         IsHostsApplied = hostsApplied;
         HasHostsWarning = hostsApplied && !IsRunning;
-        HostsWarningText = "hosts 仍指向本机，但代理没有运行，当前网络会断。";
+        HostsWarningText = RuntimeStatusText.HostsWarningText;
 
         // 状态栏文案统一在刷新时按真实现状生成，避免出现"灯是绿的但 hosts 没写"。
-        var mode = runtime.ListenMode == ProxyListenMode.PortDegraded
-            ? "端口降级：443 被占用"
-            : hostsApplied ? "hosts 已接管" : "hosts 未接管";
-        ModeText = runtime.ConnectServer.IsListening
-            ? $"{mode} + CONNECT {runtime.Options.ConnectProxyPort}"
-            : mode;
+        ModeText = RuntimeStatusText.ModeText(
+            runtime.ListenMode == ProxyListenMode.PortDegraded,
+            hostsApplied,
+            runtime.ConnectServer.IsListening,
+            runtime.Options.ConnectProxyPort);
 
         // 延迟口径：主数字用中位数，副行给样本数 + 最快 + 最慢。
         // 原先只显示"有值样本的算术平均"，一个慢域名就能把典型体感拉高，失败域名被静默剔除后
@@ -1507,31 +1503,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             .Select(value => value!.Value)
             .OrderBy(value => value)
             .ToArray();
-        var median = latencies.Length == 0
-            ? 0d
-            : latencies.Length % 2 == 1
-                ? latencies[latencies.Length / 2]
-                : (latencies[latencies.Length / 2 - 1] + latencies[latencies.Length / 2]) / 2d;
-
-        AverageLatency = latencies.Length == 0
-            ? "-"
-            : $"{latencies.Average():F0} ms";
-        AverageLatencyValue = latencies.Length == 0
-            ? "-"
-            : $"{median:F0}";
-        LatencySpreadText = latencies.Length == 0
-            ? $"样本 0/{Domains.Count} · 等待首次测速"
-            : $"样本 {latencies.Length}/{Domains.Count} · 最快 {latencies[0]} · 最慢 {latencies[^1]}";
+        var latency = HealthStatusText.SummarizeLatencies(latencies, Domains.Count);
+        AverageLatency = latency.AverageText;
+        AverageLatencyValue = latency.MedianText;
+        LatencySpreadText = latency.SpreadText;
 
         RefreshHealth(latencies);
 
         var elapsed = DateTime.Now - startedAt;
         // 启动头一分钟显示分钟会是「0 分钟」，观感像没在跑，所以一分钟内按秒显示。
-        UptimeText = elapsed.TotalHours >= 1
-            ? $"已运行 {(int)elapsed.TotalHours} 小时 {elapsed.Minutes} 分"
-            : elapsed.TotalMinutes >= 1
-                ? $"已运行 {(int)elapsed.TotalMinutes} 分钟"
-                : $"已运行 {Math.Max(1, (int)elapsed.TotalSeconds)} 秒";
+        UptimeText = RuntimeStatusText.UptimeText(elapsed);
 
         RefreshCertState();
 
@@ -1552,37 +1533,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var total = Domains.Count;
         var ok = Domains.Count(domain => domain.IsOk);
         var measured = latencies.Length;
-        var score = 0d;
 
-        if (total > 0 && measured > 0)
-        {
-            var reach = ok * 100d / total;
-            var median = measured % 2 == 1
-                ? latencies[measured / 2]
-                : (latencies[measured / 2 - 1] + latencies[measured / 2]) / 2d;
-            var latencyScore = Math.Clamp(100 - (median - 100) * 100d / 400, 0, 100);
-            var stabilityScore = Math.Clamp(100 - (latencies[^1] - latencies[0]) * 100d / 300, 0, 100);
-            score = reach * 0.6 + latencyScore * 0.25 + stabilityScore * 0.15;
-        }
+        // 健康分权重与文案分支抽到 Core HealthStatusText，区间边界与原实现一致。
+        var score = HealthStatusText.ComputeScore(total, ok, measured, latencies);
 
-        HealthScoreText = measured == 0 ? "-" : $"{score:F0}";
+        HealthScoreText = HealthStatusText.HealthScoreText(measured, score);
         HealthSweep = measured == 0 ? 0 : score * 3.6;
-        AvailableDomainsText = total == 0 ? "-" : $"{ok}/{total}";
-        DomainsSummary = measured == 0
-            ? "等待首次测速"
-            : ok == total
-                ? "全部可达"
-                : $"{total - ok} 个异常";
-
-        HealthSentence = measured == 0
-            ? "尚未测速，点「全量测速」开始"
-            : !IsRunning
-                ? $"代理已停止 · {ok}/{total} 域名可达"
-                : ok < total
-                    ? $"GitHub 部分可达，{total - ok} 个域名异常"
-                    : score < 85
-                        ? $"全部可达，但延迟偏高（最快 {latencies[0]} · 最慢 {latencies[^1]} ms）"
-                        : $"GitHub 已连通，{total} 个域名全部可达";
+        AvailableDomainsText = HealthStatusText.AvailableDomainsText(total, ok);
+        DomainsSummary = HealthStatusText.DomainsSummary(measured, total, ok);
+        HealthSentence = HealthStatusText.HealthSentence(
+            measured,
+            IsRunning,
+            ok,
+            total,
+            score,
+            measured == 0 ? 0 : latencies[0],
+            measured == 0 ? 0 : latencies[^1]);
     }
 
     private void RefreshCertState(bool force = false)
@@ -1607,8 +1573,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         CertOk = certCheckValue;
-        CertText = certCheckValue ? "有效" : "未安装";
-        CertHint = certCheckValue ? "已装入受信任存储" : "点「安装证书」后在系统弹窗点“是”";
+        CertText = RuntimeStatusText.CertText(certCheckValue);
+        CertHint = RuntimeStatusText.CertHint(certCheckValue);
     }
 
     private bool SafeIsHostsApplied()
@@ -1762,91 +1728,57 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// </summary>
     public string BuildFeedbackSummary()
     {
-        var sb = new StringBuilder();
-        sb.AppendLine($"【通途反馈】v{UpdateService.CurrentVersion} · {DateTime.Now:yyyy-MM-dd HH:mm}");
-        sb.AppendLine($"系统：{Environment.OSVersion.VersionString} / {RuntimeInformation.OSArchitecture}");
-        sb.AppendLine($"权限：{(IsElevated() ? "管理员" : "普通用户")}");
-        sb.AppendLine($"运行：{UptimeText} · {ModeText}");
+        // 摘要拼装抽到 Core FeedbackSummaryBuilder：章节顺序、空数据口径、6000 字符截断与原实现一致。
         // 端口一行写“此刻实际在监听什么”，而不是配置里的数字：
         // CONNECT 关掉后仍打印 38457，用户会以为代理开着却没生效。
-        var connect = runtime.ConnectServer.IsListening
+        var connectSummary = runtime.ConnectServer.IsListening
             ? $"CONNECT {runtime.Options.ConnectProxyPort}"
             : "CONNECT 关闭";
-        sb.AppendLine($"端口：HTTP {HttpPortText} / HTTPS {HttpsPortText} / {connect}");
-        sb.AppendLine($"证书：{CertText}");
-        sb.AppendLine($"健康分：{HealthScoreText} · 中位 {AverageLatencyValue} ms · {LatencySpreadText}");
-        if (!LogFile.IsAvailable)
-        {
-            sb.AppendLine($"⚠ 日志目录不可写，本机故障记录未落盘：{LogFile.InitError}");
-        }
 
-        if (HasStartupNotice)
-        {
-            sb.AppendLine($"上次异常：{StartupNoticeText}");
-        }
-
-        var failed = Domains.Where(item => item.IsFailed).Take(8).ToArray();
-        if (failed.Length > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine($"不通的域名（{failed.Length} 个）：");
-            foreach (var item in failed)
-            {
-                var reason = string.IsNullOrWhiteSpace(item.Reason) ? item.State : item.Reason;
-                sb.AppendLine($"  - {item.Domain}：{reason}");
-            }
-        }
-
-        var ok = Domains.Where(item => item.IsOk).Take(5).ToArray();
-        if (ok.Length > 0)
-        {
-            sb.AppendLine($"通的域名（示例）：{string.Join("、", ok.Select(item => $"{item.Domain} {item.Latency}"))}");
-        }
+        var failed = Domains.Where(item => item.IsFailed).Take(8)
+            .Select(item => new FeedbackDomainEntry(item.Domain, item.Reason, item.State, item.Latency))
+            .ToArray();
+        var ok = Domains.Where(item => item.IsOk).Take(5)
+            .Select(item => new FeedbackDomainEntry(item.Domain, item.Reason, item.State, item.Latency))
+            .ToArray();
 
         // 故障与连接失败才是排查的关键；运行日志只带尾巴，避免用户嫌长不敢发。
         var faults = runtime.Log.Snapshot.Where(entry => entry.Category == LogCategory.Fault).TakeLast(8).ToArray();
-        if (includeFaultLog && faults.Length > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("故障记录：");
-            foreach (var entry in faults)
-            {
-                sb.AppendLine($"  [{entry.Time:HH:mm:ss}] {entry.Message}");
-            }
-        }
-
         var connects = runtime.Log.Snapshot.Where(entry => entry.Category == LogCategory.Connect).TakeLast(10).ToArray();
-        if (includeConnectLog && connects.Length > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("连接失败：");
-            foreach (var entry in connects)
-            {
-                sb.AppendLine($"  [{entry.Time:HH:mm:ss}] {entry.Message}");
-            }
-        }
-
         // 摘要里也不要 DEBUG 明细：6000 字符的预算，几条候选 IP 就吃掉一半，
         // 反而把启动、证书、巡检这些真正要看的挤掉了。
         var tail = runtime.Log.Snapshot.Where(entry => entry.Level != "DEBUG").TakeLast(15).ToArray();
-        if (includeRuntimeLog && tail.Length > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("最近运行日志：");
-            foreach (var entry in tail)
-            {
-                sb.AppendLine($"  [{entry.Time:HH:mm:ss}] {entry.Level} {entry.Message}");
-            }
-        }
 
-        sb.AppendLine();
-        sb.AppendLine($"日志目录：{LogFile.Directory ?? "不可用"}");
+        var snapshot = new FeedbackSummarySnapshot(
+            DateTime.Now,
+            UpdateService.CurrentVersion,
+            Environment.OSVersion.VersionString,
+            RuntimeInformation.OSArchitecture.ToString(),
+            IsElevated(),
+            UptimeText,
+            ModeText,
+            connectSummary,
+            HttpPortText,
+            HttpsPortText,
+            CertText,
+            HealthScoreText,
+            AverageLatencyValue,
+            LatencySpreadText,
+            LogFile.IsAvailable,
+            LogFile.InitError,
+            HasStartupNotice,
+            StartupNoticeText,
+            failed,
+            ok,
+            faults,
+            connects,
+            tail,
+            includeRuntimeLog,
+            includeConnectLog,
+            includeFaultLog,
+            LogFile.Directory ?? "不可用");
 
-        const int maxLength = 6000;
-        var text = sb.ToString();
-        return text.Length <= maxLength
-            ? text
-            : text[..maxLength] + "\n…（已截断，完整日志请用「保存诊断包」）";
+        return FeedbackSummaryBuilder.Build(snapshot);
     }
 
     /// <summary>

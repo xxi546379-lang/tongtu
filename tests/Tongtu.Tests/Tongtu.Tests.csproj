@@ -21,4 +21,11 @@
     <ProjectReference Include="..\..\src\Tongtu.Core\Tongtu.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- R10：Resident 三个纯逻辑文件链接编译进 net8.0 测试工程（无 WinForms 依赖）。 -->
+    <Compile Include="..\..\src\Tongtu.Resident\ResidentSettings.cs" Link="Linked\ResidentSettings.cs" />
+    <Compile Include="..\..\src\Tongtu.Resident\ResidentState.cs" Link="Linked\ResidentState.cs" />
+    <Compile Include="..\..\src\Tongtu.Resident\ResidentRecovery.cs" Link="Linked\ResidentRecovery.cs" />
+  </ItemGroup>
+
 </Project>
