@@ -210,7 +210,8 @@ public sealed class BranchH9_HostsResolverTests
         Assert.Contains(lines, line => line.Trim() == BeginMark);
         Assert.Contains(lines, line => line.Trim() == EndMark);
         // 空文件必须回落系统模板打底，标记块不能成为文件里唯一内容。
-        Assert.Contains(lines, line => line.Contains("Microsoft Corp."));
+        // 模板分 Windows（Microsoft 示例注释）与 Unix（localhost 两行）两套，取共同可判定特征。
+        Assert.Contains(lines, line => line.Contains("localhost", StringComparison.OrdinalIgnoreCase));
     }
 
     // ---------- A. Apply 幂等 ----------
