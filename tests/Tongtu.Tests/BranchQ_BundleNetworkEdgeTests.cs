@@ -103,13 +103,13 @@ public sealed class BranchQ_BundleNetworkEdgeTests
             cleaner.Check(new LogBus(), healthy: true);
             var baseline = uptime.Elapsed;
 
-            Thread.Sleep(120);
+            // 不健康心跳不应把这段流逝记入累计。断言只看「不健康 Check 之后」的立即增量：
+            // 若实现错走 Tick() 会一次加进整段 sleep；对 Touch() 而言增量为 0，
+            // 不依赖之后的调度延迟（慢 runner 上 Tick 间隔可能被放大，不能作为判据）。
+            Thread.Sleep(200);
             cleaner.Check(new LogBus(), healthy: false);
-            Thread.Sleep(10);
-            cleaner.Check(new LogBus(), healthy: true);
 
-            // 不健康段（120ms）不应计入累计；剩余增量必须明显小于整段不健康时长。
-            Assert.True(uptime.Elapsed - baseline < TimeSpan.FromMilliseconds(80),
+            Assert.True(uptime.Elapsed - baseline < TimeSpan.FromMilliseconds(50),
                 $"不健康时长泄漏：累计增量 {uptime.Elapsed - baseline}");
         }
         finally

@@ -29,6 +29,29 @@ public sealed class BranchN_ProxyPressureTests
         return port;
     }
 
+    /// <summary>
+    /// 停止后端口是否已释放：Unix 上已关闭连接的 TIME_WAIT 归内核回收，
+    /// 停止后瞬时重绑可能仍失败，按短轮询判定（与 PortGuard.TryReleaseSelf 同口径）。
+    /// </summary>
+    private static async Task<bool> WaitFreeAsync(int port, int timeoutMs = 3000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (true)
+        {
+            if (PortGuard.IsFree(IPAddress.Loopback, port))
+            {
+                return true;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(50);
+        }
+    }
+
     private static DomainResolver OfflineResolver() =>
         new(null!, null!, new LogBus());
 
@@ -241,7 +264,7 @@ public sealed class BranchN_ProxyPressureTests
 
         await server.StopAsync();
         Assert.False(server.IsSshListening);
-        Assert.True(PortGuard.IsFree(IPAddress.Loopback, options.SshPort));
+        Assert.True(await WaitFreeAsync(options.SshPort), $"端口 {options.SshPort} 停止后未释放");
 
         stub.Stop();
         await acceptTask;
@@ -291,7 +314,7 @@ public sealed class BranchN_ProxyPressureTests
             await server.StopAsync();
         }
 
-        Assert.True(PortGuard.IsFree(IPAddress.Loopback, options.ConnectProxyPort));
+        Assert.True(await WaitFreeAsync(options.ConnectProxyPort), $"端口 {options.ConnectProxyPort} 停止后未释放");
         Assert.True(meter.TotalConnections > baselineTotal, "累计连接数应有增长");
         Assert.True(meter.ActiveConnections >= 0);
         Assert.Empty(clientErrors);
@@ -413,7 +436,7 @@ public sealed class BranchN_ProxyPressureTests
 
         await server.StopAsync();
         Assert.False(server.IsListening);
-        Assert.True(PortGuard.IsFree(IPAddress.Loopback, httpsPort));
+        Assert.True(await WaitFreeAsync(httpsPort), $"端口 {httpsPort} 停止后未释放");
         Assert.Empty(clientErrors);
     }
 
