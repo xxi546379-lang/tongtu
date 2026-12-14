@@ -26,6 +26,8 @@
     <Compile Include="..\..\src\Tongtu.Resident\ResidentSettings.cs" Link="Linked\ResidentSettings.cs" />
     <Compile Include="..\..\src\Tongtu.Resident\ResidentState.cs" Link="Linked\ResidentState.cs" />
     <Compile Include="..\..\src\Tongtu.Resident\ResidentRecovery.cs" Link="Linked\ResidentRecovery.cs" />
+    <!-- W11：Resident 端口占用解析纯逻辑链接编译进 net8.0 测试工程（无 WinForms/注册表依赖）。 -->
+    <Compile Include="..\..\src\Tongtu.Resident\PortInspector.cs" Link="Linked\PortInspector.cs" />
   </ItemGroup>
 
 </Project>
