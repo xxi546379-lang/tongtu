@@ -103,7 +103,8 @@ public static class PortGuard
 
     /// <summary>
     /// 占用者如果就是本程序（常见于双开、或旧版本没退干净），结束它并把端口让出来。
-    /// 只结束同名进程，不动别人的东西。
+    /// 只结束「与本进程同一个可执行文件」的实例：同名但装在别处的另一份（用户正在用的界面版、
+    /// 便携版副本）不结束，只报告，避免替用户关掉他自己开着的程序。
     /// </summary>
     public static bool TryReleaseSelf(int port, Action<string>? log = null)
     {
@@ -121,6 +122,15 @@ public static class PortGuard
 
         if (owner.Pid == Environment.ProcessId)
         {
+            return false;
+        }
+
+        if (!IsSameExecutable(owner.Pid, out var ownerPath))
+        {
+            log?.Invoke(
+                $"端口 {port} 被另一个安装位置的同名实例 PID {owner.Pid}（{owner.ProcessName}" +
+                (string.IsNullOrEmpty(ownerPath) ? "，路径不可读" : $"，{ownerPath}") +
+                "）占用，未自动结束；请手动退出该实例，或改用其它端口");
             return false;
         }
 
@@ -149,6 +159,48 @@ public static class PortGuard
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 占用进程是否与本进程同一个可执行文件。读不到路径时保守判定为「不是」，
+    /// 宁可让用户手动处理，也不误杀别的安装。
+    /// </summary>
+    private static bool IsSameExecutable(int pid, out string ownerPath)
+    {
+        ownerPath = string.Empty;
+        var selfPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(selfPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            ownerPath = process.MainModule?.FileName ?? string.Empty;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+
+        if (ownerPath.Length == 0)
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        try
+        {
+            return string.Equals(Path.GetFullPath(ownerPath), Path.GetFullPath(selfPath), comparison);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>从候选里挑第一个空闲端口，全占满返回 0。</summary>
