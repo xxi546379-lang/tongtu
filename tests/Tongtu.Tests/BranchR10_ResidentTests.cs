@@ -582,8 +582,13 @@ public sealed class BranchR10_ResidentTests
         File.WriteAllText(sandbox.HostsPath, "127.0.0.1\tlocalhost\n");
         sandbox.Service.Apply(["demo.example"]);
 
-        // 目标 hosts 置只读：还原写盘必失败，异常必须被 Recovery 收口为失败元组，不得外溢。
-        File.SetAttributes(sandbox.HostsPath, FileAttributes.ReadOnly);
+        // 占住原子写的临时文件路径（同名目录）：各平台写临时文件都必失败，
+        // 异常必须被 Recovery 收口为失败元组，不得外溢。
+        // 只读属性在 Unix 不阻止替换，不能作为跨平台触发手段。
+        var tempPath = Path.Combine(
+            Path.GetDirectoryName(sandbox.HostsPath)!,
+            "." + Path.GetFileName(sandbox.HostsPath) + ".tongtu.tmp");
+        Directory.CreateDirectory(tempPath);
         try
         {
             var result = ResidentRecovery.RestoreHosts(sandbox.Service, null);
@@ -593,7 +598,7 @@ public sealed class BranchR10_ResidentTests
         }
         finally
         {
-            File.SetAttributes(sandbox.HostsPath, FileAttributes.Normal);
+            Directory.Delete(tempPath, true);
         }
     }
 
