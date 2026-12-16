@@ -165,6 +165,12 @@ public sealed class UpstreamConnector
     };
 
     /// <summary>输掉竞速但握手晚了一步成功的连接，必须回收，否则句柄泄漏。</summary>
+    private bool ValidateAndObserve(string host, RouteRule config, X509Certificate? certificate, SslPolicyErrors errors)
+    {
+        UpstreamTrustMonitor.Shared.Observe(host, certificate);
+        return SslCertificateValidator.Validate(host, config, certificate, errors, warn);
+    }
+
     private static void DisposeLateWinners(List<Task<Stream?>> losers)
     {
         foreach (var loser in losers)
@@ -269,7 +275,7 @@ public sealed class UpstreamConnector
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                         RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                            SslCertificateValidator.Validate(host, config, certificate, errors, warn),
+                            ValidateAndObserve(host, config, certificate, errors),
                     },
                     timeoutSource.Token).ConfigureAwait(false);
 
@@ -296,3 +302,4 @@ public sealed class UpstreamConnector
         return string.IsNullOrWhiteSpace(value) ? address.ToString() : value;
     }
 }
+

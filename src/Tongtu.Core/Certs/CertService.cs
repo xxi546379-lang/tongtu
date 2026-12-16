@@ -424,7 +424,7 @@ public sealed class CertService : IDisposable
     private IDisposable AcquireCaGate(string name)
     {
         var path = Path.Combine(certDir, $".{name}.ca.lock");
-        for (var attempt = 0; attempt < 100; attempt++)
+        for (var attempt = 0; attempt < 600; attempt++)
         {
             try
             {
@@ -432,7 +432,7 @@ public sealed class CertService : IDisposable
             }
             catch (IOException)
             {
-                Thread.Sleep(20);
+                Thread.Sleep(50);
             }
             catch (UnauthorizedAccessException)
             {
@@ -508,6 +508,31 @@ public sealed class CertService : IDisposable
     }
 
     /// <summary>生成并保存一套新的根 CA（旧私钥不可用或首次启动时走这里）。</summary>
+    /// <summary>
+    /// 旧根证书的 .cer 还在、但私钥已经没了（重建）时，信任库里那份旧根立刻失效，
+    /// 用户会看到所有 HTTPS 报错却不知道该重装。这里必须明确提示。
+    /// </summary>
+    private void WarnStaleRootCert(X509Certificate2 newCertificate)
+    {
+        try
+        {
+            if (!File.Exists(CaCertPath))
+            {
+                return;
+            }
+
+            using var previous = new X509Certificate2(CaCertPath);
+            if (!string.Equals(previous.Thumbprint, newCertificate.Thumbprint, StringComparison.OrdinalIgnoreCase))
+            {
+                log.Warn($"检测到旧根证书残留（指纹 {previous.Thumbprint}），本次已生成新 CA（指纹 {newCertificate.Thumbprint}）；需要重新安装根证书信任，否则 HTTPS 会全部失败");
+            }
+        }
+        catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
+        {
+            log.Warn($"旧根证书文件无法读取（{ex.GetType().Name}），跳过残留检查");
+        }
+    }
+
     private X509Certificate2 CreateRootCa()
     {
         using var rsa = RSA.Create(2048);
@@ -524,6 +549,7 @@ public sealed class CertService : IDisposable
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
 
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
+        WarnStaleRootCert(certificate);
         // 私钥经 DPAPI 加密后落盘，不再写明文 pfx。
         CaKeyStore.Save(CaPfxPath, certificate);
         File.WriteAllBytes(CaCertPath, certificate.Export(X509ContentType.Cert));
@@ -1021,6 +1047,7 @@ public sealed class CertService : IDisposable
         }
     }
 }
+
 
 
 

@@ -12,6 +12,7 @@ using Tongtu.Core.Bundle;
 using Tongtu.Core.Certs;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Http;
 using Tongtu.Core.Ui;
 using Tongtu.Core.Update;
 
@@ -1944,6 +1945,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>上游证书指纹与吊销探测结论，最多列 5 个域名，排障时用来判断是不是中间设备换了证书。</summary>
+    private static IEnumerable<string> DescribeUpstreamTrust()
+    {
+        var items = UpstreamTrustMonitor.Shared.Take(5);
+        if (items.Count == 0)
+        {
+            yield break;
+        }
+
+        foreach (var item in items)
+        {
+            yield return $"上游证书：{item.Host} 指纹 {UpstreamTrustMonitor.Short(item.Thumbprint)} 到期 {item.NotAfter:yyyy-MM-dd} 吊销 {item.Revocation}";
+        }
+    }
+
     /// <summary>诊断包只需知道私钥是否受保护，不放路径细节。</summary>
     private static string DescribeCaKeyProtection()
     {
@@ -1965,7 +1981,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
             .InformationalVersion ?? UpdateService.CurrentVersion;
 
-        return new[]
+        var baseLines = new[]
         {
             $"版本：{ProductInfo.VersionLabel}",
             $"信息版本：{informational}",
@@ -1981,6 +1997,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             $"安装目录：{AppContext.BaseDirectory}",
             $"CA 私钥：{DescribeCaKeyProtection()}",
         };
+
+        var lines = new List<string>(baseLines);
+        lines.AddRange(DescribeUpstreamTrust());
+        return lines;
     }
 
             /// <summary>
@@ -2155,4 +2175,6 @@ public sealed class DomainStatus : INotifyPropertyChanged
 
     private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
+
+
 

@@ -505,7 +505,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                        SslCertificateValidator.Validate(upstreamHost, upstreamConfig, certificate, errors, message => log.Warn(message)),
+                        ValidateAndObserve(upstreamHost, upstreamConfig, certificate, errors),
                 },
                 upstreamSource.Token);
 
@@ -936,7 +936,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 TargetHost = targetHost,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                    SslCertificateValidator.Validate(host, config, certificate, errors, message => log.Warn(message)),
+                    ValidateAndObserve(host, config, certificate, errors),
             },
             cancellationToken);
         return await ValidateGetResponseAsync(ssl, host, cancellationToken);
@@ -1231,6 +1231,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return stream.WriteAsync(Encoding.ASCII.GetBytes(text), cancellationToken).AsTask();
     }
 
+    private bool ValidateAndObserve(string host, RouteRule config, X509Certificate? certificate, SslPolicyErrors errors)
+    {
+        UpstreamTrustMonitor.Shared.Observe(host, certificate);
+        return SslCertificateValidator.Validate(host, config, certificate, errors, message => log.Warn(message));
+    }
+
     public async Task StopAsync()
     {
         // 与 StartAsync 串行：避免「Stop 收尾中 Start 新绑监听，随后被 Clear 丢掉」的泄漏。
@@ -1295,3 +1301,5 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         lifecycleGate.Dispose();
     }
 }
+
+
