@@ -272,7 +272,7 @@ if (args.Contains("--version") || args.Contains("-v"))
 {
     // 反馈包里最常见的第一个问题是「你装的是哪个版本」，--version 必须能单独回答，
     // 版本号口径与界面版一致（都取程序集 informational version，去掉 +commit 后缀）。
-    Console.WriteLine($"tongtu-cli {UpdateService.CurrentVersion} ({PlatformDetector.CurrentRuntimeId})");
+    Console.WriteLine($"tongtu-cli {ProductInfo.VersionLabel} ({PlatformDetector.CurrentRuntimeId})");
     return 0;
 }
 
@@ -521,7 +521,7 @@ static async Task<int> RunServerAsync(AppRuntime runtime)
 static void PrintHelp()
 {
     Console.WriteLine($"""
-        Tongtu CLI {UpdateService.CurrentVersion}
+        Tongtu CLI {ProductInfo.VersionLabel}
 
         用法：
           tongtu-cli --version                  显示版本与运行时标识
@@ -593,3 +593,4 @@ static void AppendCliFault(string dataRoot, string label, Exception? ex)
         // 故障留痕写不进去不能影响主流程
     }
 }
+

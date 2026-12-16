@@ -190,7 +190,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         ? "未从文件加载（使用内置默认值）"
         : runtime.Options.LoadedFrom;
 
-    public string VersionText => $"v{UpdateService.CurrentVersion}";
+    public string VersionText => $"v{ProductInfo.VersionLabel}";
 
     public string DomainCountText => $"共 {Domains.Count} 个";
 
@@ -995,7 +995,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             var workDirectory = Path.Combine(new DataPaths().Root, "update");
             service = new UpdateService(workDirectory);
 
-            UpdateText = $"检查更新中（当前 v{UpdateService.CurrentVersion}）...";
+            UpdateText = $"检查更新中（当前 v{ProductInfo.VersionLabel}）...";
             var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
 
             var package = check.Manifest?.Packages.FirstOrDefault();
@@ -1017,7 +1017,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (prompt.State == UpdatePromptState.UpToDate)
             {
                 UpdateText = prompt.Text!;
-                runtime.Log.Info($"检查更新：已是最新 v{check.CurrentVersion}");
+                runtime.Log.Info($"检查更新：已是最新 v{check.CurrentVersion}（{ProductInfo.ChannelLabel}）");
                 return;
             }
 
@@ -1863,7 +1863,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         var snapshot = new FeedbackSummarySnapshot(
             DateTime.Now,
-            UpdateService.CurrentVersion,
+            ProductInfo.VersionLabel,
             Environment.OSVersion.VersionString,
             RuntimeInformation.OSArchitecture.ToString(),
             IsElevated(),
@@ -1955,7 +1955,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         return new[]
         {
-            $"版本：{UpdateService.CurrentVersion}",
+            $"版本：{ProductInfo.VersionLabel}",
             $"信息版本：{informational}",
             $"运行时：{PlatformDetector.CurrentRuntimeId}",
             $"系统：{RuntimeInformation.OSDescription}",
@@ -1982,7 +1982,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>邮件草稿地址。正文只放摘要，附件由用户自己拖进邮件。</summary>
     public string? BuildMailtoUrl()
     {
-        var subject = $"[通途反馈] v{UpdateService.CurrentVersion}";
+        var subject = $"[通途反馈] v{ProductInfo.VersionLabel}";
         return FeedbackLinks.MailtoUrl(FeedbackEmailAddress, subject, FeedbackText);
     }
 
@@ -1996,7 +1996,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var failed = Domains.Count(item => item.IsFailed);
         return failed > 0
             ? $"{failed} 个域名不通"
-            : $"v{UpdateService.CurrentVersion} 使用问题";
+            : $"v{ProductInfo.VersionLabel} 使用问题";
     }
 
     private static bool IsElevated()
@@ -2142,3 +2142,4 @@ public sealed class DomainStatus : INotifyPropertyChanged
 
     private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
+
