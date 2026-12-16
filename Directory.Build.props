@@ -8,7 +8,7 @@
       任何清单都被判定为「已是最新」（实测发现）。
       发布新版本只改这一处。
     -->
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Product>通途</Product>
     <Company>Tongtu</Company>
   </PropertyGroup>
