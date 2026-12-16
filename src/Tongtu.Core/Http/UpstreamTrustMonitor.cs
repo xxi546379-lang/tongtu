@@ -62,10 +62,21 @@ public sealed class UpstreamTrustMonitor
 
         entries[key] = new Entry(thumbprint, x509.Subject, x509.NotAfter, "待探测");
 
-        var clone = x509;
+        // 只留 DER 字节：调用方（CertService/握手栈）随时可能 Dispose 原证书，
+        // 直接持有引用会在后台链构建里踩到已释放句柄（macOS 上表现为 SecTrustChainPal 空引用）。
+        var der = x509.RawData;
         _ = Task.Run(() =>
         {
-            var verdict = probe(clone);
+            string verdict;
+            try
+            {
+                using var owned = new X509Certificate2(der);
+                verdict = probe(owned);
+            }
+            catch (Exception ex)
+            {
+                verdict = "未检查（" + ex.GetType().Name + "）";
+            }
             if (entries.TryGetValue(key, out var current) && current.Thumbprint == thumbprint)
             {
                 entries[key] = current with { Revocation = verdict };
@@ -139,12 +150,14 @@ public sealed class UpstreamTrustMonitor
 
             return ok ? "正常" : "未检查（" + string.Join(",", statuses) + "）";
         }
-        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or InvalidOperationException)
+        catch (Exception ex)
         {
+            // 探测是尽力而为：任何加密/Security 框架异常都按"未检查"放过，绝不影响握手。
             return "未检查（" + ex.GetType().Name + "）";
         }
     }
 
     private sealed record Entry(string Thumbprint, string Subject, DateTime NotAfter, string Revocation);
 }
+
 

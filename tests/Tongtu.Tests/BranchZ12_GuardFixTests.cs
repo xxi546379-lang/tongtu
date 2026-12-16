@@ -45,24 +45,25 @@ public sealed class BranchZ12_GuardFixTests
     {
         var gate = new SingleFlightGate();
         var winners = 0;
-        var attempts = 0;
+        var losers = 0;
         const int threads = 32;
 
+        // 32 个线程同时起跑；赢家必须在闸门里等到所有输家都试过再退出，
+        // 否则"赢家先退出、慢线程后进入"会让断言变成在测调度时序（CI 2 核上曾出现 3 个赢家）。
+        using var start = new Barrier(threads);
         Parallel.For(0, threads, _ =>
         {
-            Interlocked.Increment(ref attempts);
+            start.SignalAndWait();
             if (!gate.TryEnter())
             {
-                // 输家立即返回，正是单飞闸门要的行为：后到的安装请求不排队。
+                Interlocked.Increment(ref losers);
                 return;
             }
 
             Interlocked.Increment(ref winners);
 
-            // 赢家必须停在里面直到所有线程都尝试过，否则先退出的赢家会被后来的线程二次进入，
-            // 断言就变成在测调度时序而不是互斥语义。
             var deadline = Environment.TickCount64 + 5000;
-            while (Volatile.Read(ref attempts) < threads && Environment.TickCount64 < deadline)
+            while (Volatile.Read(ref losers) < threads - 1 && Environment.TickCount64 < deadline)
             {
                 Thread.Sleep(1);
             }
@@ -70,7 +71,7 @@ public sealed class BranchZ12_GuardFixTests
             gate.Exit();
         });
 
-        Assert.Equal(threads, attempts);
+        Assert.Equal(threads - 1, losers);
         Assert.Equal(1, winners);
 
         // 全部退出后闸门必须回到空闲，否则「安装证书」按钮永久失效。
