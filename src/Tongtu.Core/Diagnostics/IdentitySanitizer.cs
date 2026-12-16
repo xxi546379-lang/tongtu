@@ -59,6 +59,8 @@ public static class IdentitySanitizer
         "x-amz-server-side-encryption-customer-key",
         "x-goog-signature", "x-goog-credential",
         "signature", "sig", "key-pair-id", "sas-token",
+        // GitHub Release 资产的重定向地址里 `sig` 与 `jwt` 成对出现，jwt 是带 exp 的签名令牌。
+        "jwt",
     };
 
     /// <summary>

@@ -121,6 +121,29 @@ public sealed class BranchZ12_GuardFixTests
         Assert.Contains("X-Goog-Signature=<密钥>", redacted, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Sanitizer_GitHubReleaseAssetUrl_RedactsSigAndJwt()
+    {
+        // 真实形态取自 connect 日志：Release 资产重定向地址里 sig 与 jwt 成对出现，
+        // jwt 是带 exp 的签名令牌，泄露后有效期内等同下载凭据。
+        const string url =
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2" +
+            "?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-12-14T12%3A28%3A45Z&sks=b" +
+            "&sig=zkNm%2FJaMKWDQsB0SeqsUIrJs52bZvR70PtvtQ4e5q9o%3D" +
+            "&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIn0.abc";
+
+        var redacted = IdentitySanitizer.Redact(url, "tester", "TESTBOX");
+
+        Assert.DoesNotContain("zkNm", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9", redacted, StringComparison.Ordinal);
+        Assert.Contains("sig=<密钥>", redacted, StringComparison.Ordinal);
+        Assert.Contains("jwt=<密钥>", redacted, StringComparison.Ordinal);
+
+        // 非凭据参数照旧保留，日志还能用来判断是哪个资产。
+        Assert.Contains("sp=r", redacted, StringComparison.Ordinal);
+        Assert.Contains("sv=2018-11-09", redacted, StringComparison.Ordinal);
+    }
+
     // ---------- FB-289：CONNECT 启停串行化 ----------
 
     [Fact]
