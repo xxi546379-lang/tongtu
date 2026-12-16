@@ -21,6 +21,10 @@ public sealed class ReverseProxyMiddleware
     private readonly LogBus log;
     private readonly TongtuOptions options;
 
+    /// <summary>客户端提前断开（浏览器取消预取、刷新、下载中断）的汇总节流窗口。</summary>
+    private static readonly TimeSpan ClientAbortReportWindow = TimeSpan.FromSeconds(30);
+    private readonly AbortReportThrottle clientAborts = new(ClientAbortReportWindow);
+
     public ReverseProxyMiddleware(
         IHttpForwarder forwarder,
         ProxyHttpClientFactory clients,
@@ -145,6 +149,21 @@ public sealed class ReverseProxyMiddleware
         {
             var feature = context.Features.Get<IForwarderErrorFeature>();
             var requestLine = $"{context.Request.Method} {host}{context.Request.Path}{context.Request.QueryString}";
+
+            // 客户端自己断开（取消预取、刷新页面、中断下载）不是上游故障。
+            // 以前这种取消一律记 WARN「反向代理 … 失败：ResponseBodyCanceled TaskCanceledException」，
+            // 一次页面刷新就能刷出上百行英文告警，把真正的链路故障淹掉；这里降级为明细并按窗口汇总。
+            if (IsClientAbort(error, context.RequestAborted.IsCancellationRequested))
+            {
+                if (clientAborts.TryReport(out var suppressed))
+                {
+                    var tail = suppressed > 0 ? $"，过去 {ClientAbortReportWindow.TotalSeconds:0} 秒另有 {suppressed} 次未逐条记录" : string.Empty;
+                    log.Detail($"客户端提前断开，已结束转发：{requestLine}{tail}（属正常取消，不计为上游故障）");
+                }
+
+                return;
+            }
+
             // 失败原因先落连接失败日志：否则只写进 502 响应体，服务端日志里看不出是
             // 拒绝/重置/超时还是 TLS/目的地不可达，反馈包也拿不到分类。
             log.ConnectFail(FormatForwardFailure(requestLine, error, feature?.Exception));
@@ -154,6 +173,13 @@ public sealed class ReverseProxyMiddleware
             }
         }
     }
+
+    /// <summary>
+    /// 判断这次转发失败是否只是「客户端主动取消」。
+    /// 只看 RequestAborted：上游侧超时/重置时它不会被置位，仍按故障记 WARN。
+    /// </summary>
+    internal static bool IsClientAbort(ForwarderError error, bool requestAborted)
+        => error != ForwarderError.None && requestAborted;
 
     /// <summary>解析规则配置的转发目的地：仅放行 http/https 绝对 URI 或相对引用；其余回退基址。</summary>
     internal static bool TryResolveDestination(Uri baseUri, string? redirectTo, out Uri destination)
@@ -187,8 +213,27 @@ public sealed class ReverseProxyMiddleware
     {
         var reason = exception is null
             ? error.ToString()
-            : $"{error} {exception.GetType().Name}: {exception.Message}";
+            : $"{error} {exception.GetType().Name}: {DescribeException(exception)}";
         return $"反向代理 {requestLine} 失败：{reason}";
+    }
+
+    /// <summary>
+    /// 把常见框架异常的英文默认消息换成能看懂的中文，保留类型名便于对日志。
+    /// 典型来源：.NET 统一的 "The operation was canceled." / "A task was canceled."。
+    /// </summary>
+    internal static string DescribeException(Exception exception)
+    {
+        if (exception is OperationCanceledException)
+        {
+            return "请求在等待期间被取消（超时预算用尽，或对端已断开），不是协议错误";
+        }
+
+        if (exception is System.Net.Sockets.SocketException socket)
+        {
+            return $"套接字错误 {socket.SocketErrorCode}：{socket.Message}";
+        }
+
+        return exception.Message;
     }
 
     private static async Task WriteErrorAsync(HttpContext context, int statusCode, string message)

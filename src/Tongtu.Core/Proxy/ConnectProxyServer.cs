@@ -689,10 +689,11 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             var upstream = new TcpClient(target.AddressFamily) { NoDelay = true };
+            var connectTimeoutMs = (int)Math.Min(options.ConnectTimeoutMs, 4000);
             try
             {
                 using var connectSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                connectSource.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(options.ConnectTimeoutMs, 4000)));
+                connectSource.CancelAfter(TimeSpan.FromMilliseconds(connectTimeoutMs));
                 await upstream.ConnectAsync(new IPEndPoint(target, port), connectSource.Token);
                 return (upstream, target);
             }
@@ -705,7 +706,10 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             {
                 upstream.Dispose();
                 MarkFailed(host, cacheKey, target, port);
-                log.ConnectFail($"CONNECT 连接 {target}:{port} 失败：{ex.Message}");
+
+                // 超时也是 OperationCanceledException，但它的 Message 是框架统一的英文
+                // "The operation was canceled."，用户和反馈包里看不出是超时还是别的取消。
+                log.ConnectFail($"CONNECT 连接 {target}:{port} 失败：{DescribeConnectFailure(ex, connectTimeoutMs)}");
             }
         }
 
@@ -1091,6 +1095,15 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             resolver.Failures.MarkFailed(address, port: port);
         }
     }
+
+    /// <summary>
+    /// 把上游建连失败的异常翻成能看懂的一句话：超时（内部 4 秒预算用尽）与
+    /// 真正的网络错误分开说，避免直接抛框架英文 "The operation was canceled."。
+    /// </summary>
+    internal static string DescribeConnectFailure(Exception exception, int connectTimeoutMs)
+        => exception is OperationCanceledException
+            ? $"{connectTimeoutMs} 毫秒内未建立 TCP 连接（连接超时）"
+            : exception.Message;
 
     private static async Task<string?> ReadHeaderAsync(NetworkStream stream, CancellationToken cancellationToken)
     {
