@@ -25,7 +25,8 @@ public sealed class SystemProxyManager
 
     public string BackupPath => backupPath;
 
-    public bool HasBackup => File.Exists(backupPath);
+    /// <summary>是否有一份「读得出来」的快照。损坏/半截的快照按没有处理，避免还原路径卡死。</summary>
+    public bool HasBackup => SystemProxyBackup.TryRead(backupPath, out _);
 
     public bool IsEnabled
     {
@@ -49,21 +50,25 @@ public sealed class SystemProxyManager
 
     public void Enable()
     {
-        if (File.Exists(backupPath))
+        // 有可用快照就不覆盖：那才是用户的原值。快照存在但读不出来（半截/被改坏）时
+        // 直接丢掉重建，否则 Enable 会永远早退、Disable 又永远解析失败，代理开关彻底不可用。
+        if (HasBackup)
         {
             return;
         }
 
+        SystemProxyBackup.SafeDelete(backupPath);
+
         using var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: true)
             ?? throw new InvalidOperationException("无法打开 Internet Settings 注册表键");
 
-        var backup = new Backup(
+        var backup = new SystemProxyBackup.State(
             Convert.ToInt32(key.GetValue("ProxyEnable") ?? 0),
             key.GetValue("ProxyServer") as string,
             key.GetValue("ProxyOverride") as string);
 
-        Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
-        File.WriteAllText(backupPath, JsonSerializer.Serialize(backup));
+        // 顺序不能反：先落盘快照、再改注册表。反过来的话中途退出就再也拿不回原值。
+        SystemProxyBackup.Write(backupPath, backup);
 
         var list = (backup.ProxyOverride ?? string.Empty)
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -82,14 +87,26 @@ public sealed class SystemProxyManager
 
     public void Disable()
     {
-        if (!File.Exists(backupPath))
+        if (!SystemProxyBackup.TryRead(backupPath, out var backup))
         {
+            // 快照缺失或读不出来：绝不能让还原路径抛异常后原地不动。
+            // 如果代理确实还指着本机，先关开关避免整机断网，再把坏快照清掉，
+            // 让下一次 Enable 能重新建一份可用的。
+            if (File.Exists(backupPath) || IsEnabled)
+            {
+                if (IsEnabled)
+                {
+                    DisableWithoutBackup();
+                }
+
+                SystemProxyBackup.SafeDelete(backupPath);
+            }
+
             return;
         }
 
-        var backup = JsonSerializer.Deserialize<Backup>(File.ReadAllText(backupPath));
         using var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: true);
-        if (key is not null && backup is not null)
+        if (key is not null)
         {
             key.SetValue("ProxyEnable", backup.ProxyEnable, RegistryValueKind.DWord);
             if (backup.ProxyServer is null)
@@ -111,7 +128,7 @@ public sealed class SystemProxyManager
             }
         }
 
-        File.Delete(backupPath);
+        SystemProxyBackup.SafeDelete(backupPath);
         Notify();
     }
 
@@ -120,16 +137,7 @@ public sealed class SystemProxyManager
     /// </summary>
     public void DiscardBackup()
     {
-        try
-        {
-            if (File.Exists(backupPath))
-            {
-                File.Delete(backupPath);
-            }
-        }
-        catch (Exception)
-        {
-        }
+        SystemProxyBackup.SafeDelete(backupPath);
     }
 
     /// <summary>
@@ -150,6 +158,4 @@ public sealed class SystemProxyManager
 
     [DllImport("wininet.dll", SetLastError = true)]
     private static extern bool InternetSetOption(IntPtr hInternet, int option, IntPtr buffer, int length);
-
-    private sealed record Backup(int ProxyEnable, string? ProxyServer, string? ProxyOverride);
 }

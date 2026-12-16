@@ -65,7 +65,9 @@ internal static class ResidentRecovery
             if (proxy.IsEnabled)
             {
                 proxy.DisableWithoutBackup();
-                return (true, "系统代理备份缺失，已将 ProxyEnable 置 0（原值无法恢复）");
+                // 坏掉的快照留着只会让每次启动重复走兜底，顺手清掉，下次 Enable 才能重建一份可用的。
+                proxy.DiscardBackup();
+                return (true, "系统代理备份缺失或损坏，已将 ProxyEnable 置 0（原值无法恢复）");
             }
 
             return (true, "系统代理未被接管，无需还原");

@@ -753,5 +753,9 @@ internal sealed class SystemProxyManager
     }
 
     public void DisableWithoutBackup() => DisableWithoutBackupCalled = true;
+
+    public bool DiscardBackupCalled { get; private set; }
+
+    public void DiscardBackup() => DiscardBackupCalled = true;
 }
 }

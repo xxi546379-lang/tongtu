@@ -32,6 +32,8 @@
     <Compile Include="..\..\src\Tongtu.Resident\ResidentRecovery.cs" Link="Linked\ResidentRecovery.cs" />
     <!-- W11：Resident 端口占用解析纯逻辑链接编译进 net8.0 测试工程（无 WinForms/注册表依赖）。 -->
     <Compile Include="..\..\src\Tongtu.Resident\PortInspector.cs" Link="Linked\PortInspector.cs" />
+    <!-- R11：系统代理快照的读写口径（只碰文件与 JSON，不碰注册表），可以完整离线覆盖。 -->
+    <Compile Include="..\..\src\Tongtu.Resident\SystemProxyBackup.cs" Link="Linked\SystemProxyBackup.cs" />
   </ItemGroup>
 
 </Project>
