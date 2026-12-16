@@ -89,11 +89,12 @@ public sealed class UpstreamProbe : IUpstreamProbe
         CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
+        // 提到 try 外：catch 里要判断「是本次探测自己的预算用尽，还是调用方取消」，
+        // 靠 timeoutSource.IsCancellationRequested 区分；留在 try 内则变量不可见。
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutSource.CancelAfter(TotalProbeTimeout);
         try
         {
-            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutSource.CancelAfter(TotalProbeTimeout);
-
             using var socket = new Socket(candidate.Address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
             {
                 NoDelay = true,
@@ -128,6 +129,18 @@ public sealed class UpstreamProbe : IUpstreamProbe
             // 巡检被整体取消，不是这个 IP 的问题，不要拉黑它
             return new ProbeResult(host, candidate.Address.ToString(), null, false, null, "巡检已取消：" + ex.Message);
         }
+        catch (OperationCanceledException ex)
+        {
+            // 本次探测自己的时间预算用尽（或握手/读阶段的子超时）。
+            // 原来这类异常落到下面的通用分支，日志里只剩英文 "The operation was canceled."，
+            // 既看不出是「超时」还是「被取消」，也看不出超时多久，巡检 WARN 会变成无法归因的噪声。
+            var reason = timeoutSource.IsCancellationRequested
+                ? $"探测超时：{TotalProbeTimeout.TotalSeconds:F0} 秒内未完成 TLS/HTTP 验证（该节点在此网络下不可用）"
+                : $"探测被中断：{ex.Message}";
+            await resolver.RemoveValidatedAsync(host, candidate.Address).ConfigureAwait(false);
+            reliability.Record(candidate.Address, success: false);
+            return new ProbeResult(host, candidate.Address.ToString(), null, false, null, reason);
+        }
         catch (Exception ex)
         {
             // 包括「TLS 通了但 HTTP 不通」的半死节点：从已验证快照移除并拉黑短时间，
@@ -156,15 +169,25 @@ public sealed class UpstreamProbe : IUpstreamProbe
         var read = 0;
         using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         readTimeout.CancelAfter(HttpResponseTimeout);
-        while (read < head.Length)
+        try
         {
-            var count = await ssl.ReadAsync(head.AsMemory(read), readTimeout.Token).ConfigureAwait(false);
-            if (count == 0)
+            while (read < head.Length)
             {
-                break;
-            }
+                var count = await ssl.ReadAsync(head.AsMemory(read), readTimeout.Token).ConfigureAwait(false);
+                if (count == 0)
+                {
+                    break;
+                }
 
-            read += count;
+                read += count;
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // 读超时本身是「这个节点半死」的判定依据，不该以 OperationCanceledException 冒泡：
+            // 那会被上层当成「被取消」，日志里只留一句英文，看不出真因。
+            throw new IOException(
+                $"TLS 握手成功，但 HTTP 数据面 {HttpResponseTimeout.TotalSeconds:F0} 秒内没有任何响应（半死节点）");
         }
 
         if (read < HttpPrefix.Length || !head.AsSpan(0, HttpPrefix.Length).SequenceEqual(HttpPrefix))

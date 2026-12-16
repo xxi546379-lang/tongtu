@@ -1031,6 +1031,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
 
             runtime.Log.Info($"发现新版本 {check.LatestVersion}，开始下载 {package!.Name}（{package.Size} B）");
+
+            // 更新链路是唯一的自动执行外部代码的通道，两个弱条件必须在日志里留痕：
+            // 清单没给 SHA256 就等于不校验内容；更新源是 http 就等于谁都能改清单。
+            if (string.IsNullOrWhiteSpace(package.Sha256))
+            {
+                runtime.Log.Warn($"更新清单未提供 {package.Name} 的 SHA256，本次下载不会做内容校验");
+            }
+
+            if (Uri.TryCreate(UpdateService.NormalizeFeedUrl(runtime.Options.UpdateFeedUrl ?? string.Empty), UriKind.Absolute, out var feedUri)
+                && feedUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+            {
+                runtime.Log.Warn($"更新源使用明文 http（{feedUri.Host}），清单与安装包在链路上可被替换，建议改成 https");
+            }
             UpdateText = $"发现 v{check.LatestVersion}，开始下载...";
 
             // 下载进度回主线程更新界面
@@ -1070,7 +1083,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 runtime.Log.Warn($"更新前还原 hosts 失败（不影响替换）：{ex.Message}");
             }
 
-            service.CreateApplyScript(staging, installDirectory, executable);
+            // 判活端口必须跟着配置走：前端分流模式下前端也监听 HttpsPort（ValidateOptions 已强制两者相等）。
+            service.CreateApplyScript(staging, installDirectory, executable, runtime.Options.HttpsPort);
 
             // 留一秒给界面把提示画出来，然后退出让脚本接管
             await Task.Delay(1200);

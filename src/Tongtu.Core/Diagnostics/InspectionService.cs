@@ -197,6 +197,13 @@ public sealed class InspectionService : IAsyncDisposable
                             // 停巡检打断了这一项，不是这个域名本身失败
                             results[host] = new ProbeResult(host, string.Empty, null, false, null, "巡检已取消");
                         }
+                        catch (OperationCanceledException)
+                        {
+                            // 巡检没被停，但这一项内部的时间预算用尽（DoH/解析/握手任一阶段超时）。
+                            // 原来落到下面的通用分支，只留一句英文 "The operation was canceled."，
+                            // 巡警告警因此无法归因，用户会误以为域名本身坏了。
+                            results[host] = new ProbeResult(host, string.Empty, null, false, null, "解析或探测超时（内部时间预算用尽）");
+                        }
                         catch (Exception ex)
                         {
                             results[host] = new ProbeResult(host, string.Empty, null, false, null, ex.Message);

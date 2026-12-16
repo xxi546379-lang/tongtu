@@ -295,7 +295,17 @@ public sealed class UpdateService : IDisposable
     /// <summary>当前平台是否支持脚本化自动覆盖更新（PowerShell + robocopy 进程模型仅 Windows）。</summary>
     public static bool CanAutoApply => OperatingSystem.IsWindows();
 
-    public string CreateApplyScript(string stagingDirectory, string installDirectory, string executableName)
+    /// <param name="healthPort">
+    /// 新版本启动后用来判活的本机监听端口。必须由调用方传入当前配置里真正的 HTTPS 监听端口：
+    /// 曾经写死 443，用户把 HttpsPort 改成别的值后，脚本永远看不到 443 有监听，
+    /// 25 秒后判定“新版本没起来”回滚成旧版本，表现为「更新装完又变回旧版」且每次复现。
+    /// 传 0 表示不做端口限定，只要新进程有任意监听即视为起来。
+    /// </param>
+    public string CreateApplyScript(
+        string stagingDirectory,
+        string installDirectory,
+        string executableName,
+        int healthPort = 0)
     {
         // 非 Windows 暂不生成替换脚本：返回暂存目录，由用户手动解压替换程序文件。
         if (!OperatingSystem.IsWindows())
@@ -304,6 +314,35 @@ public sealed class UpdateService : IDisposable
         }
 
         var scriptPath = Path.Combine(workDirectory, "apply-update.ps1");
+        var script = BuildApplyScriptContent(stagingDirectory, installDirectory, executableName, workDirectory, healthPort);
+
+        // 必须带 BOM：powershell.exe 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文路径就废了。
+        File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+
+        Process.Start(startInfo);
+        return scriptPath;
+    }
+
+    /// <summary>
+    /// 只拼脚本内容，不落盘、不拉起进程。抽出来是为了能在测试里断言脚本本身
+    /// （判活端口、路径引号、robocopy 参数），否则测一次就得真跑一遍覆盖安装。
+    /// </summary>
+    internal static string BuildApplyScriptContent(
+        string stagingDirectory,
+        string installDirectory,
+        string executableName,
+        string workDirectory,
+        int healthPort = 0)
+    {
         var logPath = Path.Combine(workDirectory, "apply-update.log");
         var processName = Path.GetFileNameWithoutExtension(executableName);
         var exePath = Path.Combine(installDirectory, executableName);
@@ -351,16 +390,17 @@ else {
     else {
         $newProc = Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -PassThru
         $healthy = $false
+        $healthPort = __HEALTHPORT__
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Seconds 1
             if ($newProc.HasExited) {
                 Write-Log ""new version exited, code=$($newProc.ExitCode)""
                 break
             }
-            $listen = @(Get-NetTCPConnection -State Listen -LocalPort 443 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $newProc.Id })
+            $listen = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $newProc.Id -and ($healthPort -le 0 -or $_.LocalPort -eq $healthPort) })
             if ($listen.Count -gt 0) {
                 $healthy = $true
-                Write-Log 'new version listening on 443'
+                Write-Log ""new version listening on port=$healthPort""
                 break
             }
         }
@@ -390,6 +430,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             .Replace("\r\n", "\n")
             .Replace("__LOG__", logPath)
             .Replace("__PROC__", processName)
+            .Replace("__HEALTHPORT__", (healthPort > 0 ? healthPort : 0).ToString())
             .Replace("__BACKUP__", backupDirectory)
             .Replace("__WORK__", workDirectory)
             .Replace("__STAGING__", stagingDirectory)
@@ -399,20 +440,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             .Trim()
             .Replace("\n", "\r\n") + "\r\n";
 
-        // 必须带 BOM：powershell.exe 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文路径就废了。
-        File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
-
-        Process.Start(startInfo);
-        return scriptPath;
+        return script;
     }
 
     /// <summary>PowerShell 单引号字符串里，单引号要写成两个。</summary>
