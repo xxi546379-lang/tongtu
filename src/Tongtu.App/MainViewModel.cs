@@ -1,13 +1,14 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO.Compression;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia.Threading;
 using Tongtu.App.Diagnostics;
 using Tongtu.Core;
+using Tongtu.Core.Bundle;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Ui;
@@ -1893,8 +1894,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     /// <summary>
-    /// 打包诊断文件到桌面：一份摘要 + 当天的三类日志。
-    /// 用户把 zip 拖进聊天窗口就行，不需要懂任何格式。
+    /// 打包诊断文件到桌面：摘要 + 环境 + 配置快照 + 崩溃现场 + 当天的三类日志。
+    /// 只发日志无法复现环境类问题（端口占用、hosts 未接管、配置被改坏），
+    /// 因此环境、配置、崩溃现场一并进包；原生 minidump 体积大，只在环境里注明存在。
     /// </summary>
     public string SaveFeedbackPackage()
     {
@@ -1906,53 +1908,33 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 desktop = new DataPaths().Root;
             }
 
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-            var target = Path.Combine(desktop, $"通途反馈-{stamp}.zip");
-            var staging = Path.Combine(Path.GetTempPath(), $"tongtu-feedback-{stamp}");
-            Directory.CreateDirectory(staging);
-
-            var summaryPath = Path.Combine(staging, "反馈摘要.txt");
             // 不能直接用 FeedbackText：它只有在打开反馈面板时才会被赋值，
             // 用户直接点「保存诊断包」时它是空串，打出来的摘要就只剩 BOM（3 字节）。
             var summary = LogSanitizer.Redact(BuildFeedbackSummary());
             FeedbackText = summary;
-            File.WriteAllText(summaryPath, summary, Encoding.UTF8);
 
-            foreach (var (category, path) in LogFile.GetTodayFiles())
-            {
-                var included = category switch
+            var logFiles = LogFile.GetTodayFiles()
+                .Where(item => item.Category switch
                 {
                     "运行" => includeRuntimeLog,
                     "连接失败" => includeConnectLog,
                     "故障" => includeFaultLog,
                     _ => true,
-                };
-                if (!included)
-                {
-                    continue;
-                }
+                })
+                .ToArray();
 
-                // 打包副本先脱敏：去掉本机用户名、主机名、代理凭据，原始日志仍留在本地。
-                var sanitized = LogSanitizer.Redact(File.ReadAllText(path, Encoding.UTF8));
-                var name = $"{category}-{Path.GetFileName(path)}";
-                File.WriteAllText(Path.Combine(staging, name), sanitized, Encoding.UTF8);
-            }
+            var request = new FeedbackPackageRequest(
+                summary,
+                logFiles,
+                BuildEnvironmentLines(),
+                runtime.Options.LoadedFrom,
+                runtime.Hosts.HostsPath,
+                runtime.Paths.Root,
+                AppContext.BaseDirectory);
 
-            if (File.Exists(target))
-            {
-                File.Delete(target);
-            }
-
-            ZipFile.CreateFromDirectory(staging, target);
-            try
-            {
-                Directory.Delete(staging, recursive: true);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-            }
-
-            return target;
+            var result = FeedbackPackageBuilder.Build(desktop, DateTime.Now, request, LogSanitizer.Redact);
+            runtime.Log.Info($"诊断包已生成：{Path.GetFileName(result.ZipPath)}（{result.Entries.Count} 项）");
+            return result.ZipPath;
         }
         catch (Exception ex)
         {
@@ -1962,6 +1944,33 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     /// <summary>
+    /// 诊断包里的「环境.txt」：只放复现必需的、且不含身份信息的字段。
+    /// 版本带完整 informational（含 +commit 后缀），开发侧才能对上具体提交。
+    /// </summary>
+    private IReadOnlyList<string> BuildEnvironmentLines()
+    {
+        var informational = typeof(MainViewModel).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion ?? UpdateService.CurrentVersion;
+
+        return new[]
+        {
+            $"版本：{UpdateService.CurrentVersion}",
+            $"信息版本：{informational}",
+            $"运行时：{PlatformDetector.CurrentRuntimeId}",
+            $"系统：{RuntimeInformation.OSDescription}",
+            $"架构：{RuntimeInformation.ProcessArchitecture}",
+            $"权限：{(IsElevated() ? "管理员" : "普通用户")}",
+            $"模式：{ModeText} · 已运行 {UptimeText}",
+            $"端口：HTTP {HttpPortText} / HTTPS {HttpsPortText} / {(runtime.ConnectServer.IsListening ? $"CONNECT {runtime.Options.ConnectProxyPort}" : "CONNECT 关闭")}",
+            $"数据目录：{runtime.Paths.Root}",
+            $"配置来源：{runtime.Options.LoadedFrom ?? "内置默认值"}",
+            $"日志目录：{LogFile.Directory ?? "不可用"}",
+            $"安装目录：{AppContext.BaseDirectory}",
+        };
+    }
+
+            /// <summary>
     /// 构造工单链接。配置里没填仓库地址时返回 null，界面据此只保留复制与存文件。
     /// </summary>
     public string? BuildIssueUrl() =>
