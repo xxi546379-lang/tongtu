@@ -26,13 +26,17 @@ public static class CaKeyStore
     public static bool IsProtected(ReadOnlySpan<byte> payload) =>
         payload.Length > Magic.Length && payload.StartsWith(Magic);
 
-    /// <summary>把 pfx 字节封装成落盘格式；非 Windows 原样返回。</summary>
+    /// <summary>
+    /// 把 pfx 字节封装成落盘格式。没有加密原语的平台（Linux/macOS）返回**副本**：
+    /// 调用方随后会把原始 pfx 清零，若返回同一数组会连副本一起抹掉（曾把全零写进文件，
+    /// 重启后 Load 报 ASN1 corrupted）。
+    /// </summary>
     public static byte[] Wrap(byte[] pfx)
     {
         ArgumentNullException.ThrowIfNull(pfx);
         if (!OperatingSystem.IsWindows())
         {
-            return pfx;
+            return (byte[])pfx.Clone();
         }
 
         return WrapWindows(pfx);
@@ -102,7 +106,7 @@ public static class CaKeyStore
     {
         ArgumentNullException.ThrowIfNull(certificate);
         var pfx = certificate.Export(X509ContentType.Pfx);
-        byte[] payload;
+        byte[]? payload = null;
         try
         {
             payload = Wrap(pfx);
@@ -159,7 +163,7 @@ public static class CaKeyStore
             return false;
         }
 
-        byte[] wrapped;
+        byte[]? wrapped = null;
         try
         {
             wrapped = Wrap(raw);
@@ -189,3 +193,4 @@ public static class CaKeyStore
         return true;
     }
 }
+

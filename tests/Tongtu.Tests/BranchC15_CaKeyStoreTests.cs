@@ -50,6 +50,22 @@ public class BranchC15_CaKeyStoreTests
     }
 
     [Fact]
+    public void Wrap_ReturnsDistinctArray_SoCallerCanZeroOriginal()
+    {
+        // 回归哨兵：Save 在写完 payload 后会把原始 pfx 清零；若 Wrap 返回同一数组
+        // （非 Windows 平台曾经的实现），落盘的就是全零，重启后 Load 报 ASN1 corrupted。
+        using var ca = NewCa();
+        var pfx = ca.Export(X509ContentType.Pfx);
+
+        var wrapped = CaKeyStore.Wrap(pfx);
+        Assert.False(ReferenceEquals(pfx, wrapped));
+
+        CryptographicOperations.ZeroMemory(pfx);
+        Assert.NotEqual(new byte[pfx.Length], wrapped);
+        Assert.NotNull(CaKeyStore.Unwrap(wrapped));
+    }
+
+    [Fact]
     public void Wrap_IsNotDeterministic()
     {
         // DPAPI 每次加密结果不同；若两次相等说明根本没加密（回归哨兵）。
@@ -244,6 +260,7 @@ public class BranchC15_CaKeyStoreTests
         Assert.False(FileSystemHardening.RestrictFile(Path.Combine(Path.GetTempPath(), "tongtu-absent-" + Guid.NewGuid().ToString("N") + ".pfx")));
     }
 }
+
 
 
 
