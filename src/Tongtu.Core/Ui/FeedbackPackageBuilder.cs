@@ -33,6 +33,45 @@ public static class FeedbackPackageBuilder
     private const int MaxCrashArchiveBytes = 1024 * 1024;
 
     /// <summary>
+    /// 单个日志文件进包的上限。连着跑几天的实例，运行日志能到几十上百 MB：
+    /// 全量读进内存（还要再存一份脱敏后的字符串）会直接把界面卡住甚至 OOM，
+    /// 打出来的包也发不出去。排障要看的是「最近发生了什么」，所以保留尾部。
+    /// </summary>
+    private const int MaxLogBytes = 2 * 1024 * 1024;
+
+    /// <summary>
+    /// 读日志尾部：超过上限只保留最近 <paramref name="maxBytes"/> 字节，并在头部注明原始体积。
+    /// 按字节截断后从第一个换行处开始，避免半行乱码混进包里。
+    /// </summary>
+    internal static string ReadLogTail(string path, int maxBytes)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists)
+        {
+            return string.Empty;
+        }
+
+        if (info.Length <= maxBytes)
+        {
+            return File.ReadAllText(path, Encoding.UTF8);
+        }
+
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        stream.Seek(-maxBytes, SeekOrigin.End);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var tail = reader.ReadToEnd();
+        var firstBreak = tail.IndexOf('\n');
+        if (firstBreak >= 0 && firstBreak + 1 < tail.Length)
+        {
+            tail = tail[(firstBreak + 1)..];
+        }
+
+        var originalMb = info.Length / (1024.0 * 1024.0);
+        return $"（原始日志 {originalMb:F1} MB，超过单文件 {maxBytes / (1024 * 1024)} MB 上限，仅保留最近部分）"
+               + Environment.NewLine + tail;
+    }
+
+    /// <summary>
     /// 生成诊断包到 <paramref name="targetDirectory"/>，返回 zip 绝对路径与条目清单。
     /// <paramref name="redact"/> 缺省为原样输出（测试可直接断言未脱敏原文）。
     /// </summary>
@@ -89,7 +128,8 @@ public static class FeedbackPackageBuilder
                 }
 
                 // 打包副本先脱敏：去掉本机用户名、主机名、凭据；原始日志仍留在本地。
-                var body = sanitize(File.ReadAllText(path, Encoding.UTF8));
+                // 体积按尾部截断后进包，避免几十 MB 的日志把界面和内存拖死。
+                var body = sanitize(ReadLogTail(path, MaxLogBytes));
                 WriteText(staging, $"{category}-{Path.GetFileName(path)}", body, entries);
             }
 
