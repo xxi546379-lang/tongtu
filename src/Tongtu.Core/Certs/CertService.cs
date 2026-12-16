@@ -55,6 +55,12 @@ public sealed class CertService : IDisposable
     private int suppressedRejects;
     private bool disposed;
 
+    /// <summary>
+    /// 根 CA 安装单飞闸门：certutil 安装最长 8 秒，UI 连点会并发两个进程，
+    /// 第二个因存储中已有同名证书返回非零，把「成功」盖成「失败」。
+    /// </summary>
+    private readonly SingleFlightGate installGate = new();
+
     /// <summary>测试用：证书在锁外生成完成、二次进锁之前触发，用于复现 Dispose 竞态。</summary>
     internal Action? AfterCertCreatedForTest { get; set; }
 
@@ -523,8 +529,29 @@ public sealed class CertService : IDisposable
 
     /// <summary>
     /// 尝试把根 CA 安装到系统信任区，返回给用户看的说明。
+    /// 安装路径最长会等 8 秒系统确认框，并可能拉起 UAC；期间重复进入会并发起第二个
+    /// certutil 进程，第二个往往因存储里已有同名证书返回非零，把成功盖成失败。
+    /// 因此这里用「单飞」闸门：并发调用只有第一个真正执行，其余立即返回进行中说明。
     /// </summary>
     public string InstallCa()
+    {
+        if (!installGate.TryEnter())
+        {
+            log.Info("根 CA 安装已在进行中，忽略重复请求");
+            return InstallInProgressMessage;
+        }
+
+        try
+        {
+            return InstallCaCore();
+        }
+        finally
+        {
+            installGate.Exit();
+        }
+    }
+
+    private string InstallCaCore()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -607,6 +634,10 @@ public sealed class CertService : IDisposable
     /// <summary>根 CA 已进信任区后，再按指纹清掉同名的历史根。</summary>
     private const string PendingConfirmationMessage =
         "根 CA 等待确认：请在系统“安全警告”里点“是”，或稍后点“安装证书”重试";
+
+    /// <summary>并发点「安装证书」时后到者看到的说明；不覆盖先到者正在进行的结果。</summary>
+    private const string InstallInProgressMessage =
+        "根 CA 正在安装中：请先在系统“安全警告”里完成确认，不要重复点击";
 
     /// <summary>上次自动装根 CA 卡在系统确认框时留下的标记文件，用来免掉每次启动的 8 秒空等。</summary>
     private string PendingInstallMarker => Path.Combine(certDir, "ca-install-pending.txt");

@@ -48,6 +48,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string connectText = "CONNECT 关闭";
     private bool connectEnabled;
     private bool busy;
+
+    // CONNECT 开关串行落地：执行中重复点击只记最后一次目标值。
+    private bool connectApplyBusy;
+    private bool connectApplyPending;
+    private bool connectApplyHasPending;
+
+    // 证书安装重入闸门：与 Core 侧单飞闸门配合，避免并发两次 certutil。
+    private bool installCaBusy;
     private bool autoInspection;
     private bool autoStart;
     private bool inspectionRunning;
@@ -571,12 +579,102 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 return;
             }
 
-            _ = value ? runtime.ConnectServer.StartAsync() : runtime.ConnectServer.StopAsync();
+            // 连点开关会同时跑 Start/Stop：旧实现的 Stop 在等 accept 任务收尾时才清 listeners，
+            // 期间 Start 新绑的监听会被随后的 Clear 丢掉——端口继续监听却再也停不掉。
+            // 这里把切换串成单条应用链：执行中再点只记下最后一次目标值。
+            QueueConnectApply(value);
             runtime.Log.Info(value
                 ? $"已开启正向代理 CONNECT :{runtime.Options.ConnectProxyPort}"
                 : "已关闭正向代理 CONNECT");
             RefreshRuntimeState();
         }
+    }
+
+    /// <summary>把开关目标值交给串行应用链；执行中重复点击只保留最后一次目标。</summary>
+    private void QueueConnectApply(bool enabled)
+    {
+        if (connectApplyBusy)
+        {
+            connectApplyPending = enabled;
+            connectApplyHasPending = true;
+            return;
+        }
+
+        _ = ApplyConnectStateAsync(enabled);
+    }
+
+    /// <summary>
+    /// 串行落地 CONNECT 开关。除并发问题外，还要处理「端口被占」：Core 的 StartAsync
+    /// 绑定失败只记日志不抛异常，开关若停在被勾选状态，用户会以为正向代理在跑。
+    /// </summary>
+    private async Task ApplyConnectStateAsync(bool enabled)
+    {
+        connectApplyBusy = true;
+        var target = enabled;
+        try
+        {
+            while (true)
+            {
+                if (target)
+                {
+                    await runtime.ConnectServer.StartAsync();
+                    if (!runtime.ConnectServer.IsListening)
+                    {
+                        var port = runtime.Options.ConnectProxyPort;
+                        RollbackConnectSwitch();
+                        StatusText = $"正向代理启动失败：{port} 端口不可用，开关已保持关闭";
+                        runtime.Log.Warn($"正向代理启动失败：{port} 端口不可用，已回退开关状态");
+                        return;
+                    }
+                }
+                else
+                {
+                    await runtime.ConnectServer.StopAsync();
+                }
+
+                if (!connectApplyHasPending)
+                {
+                    break;
+                }
+
+                target = connectApplyPending;
+                connectApplyHasPending = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            // 开关是绑定属性，异常冒出去会变成进程级未处理异常。
+            if (connectEnabled)
+            {
+                RollbackConnectSwitch();
+            }
+
+            StatusText = $"正向代理切换失败：{ex.Message}";
+            runtime.Log.Error($"正向代理切换失败：{ex}");
+        }
+        finally
+        {
+            connectApplyBusy = false;
+            connectApplyHasPending = false;
+            RefreshRuntimeState();
+        }
+    }
+
+    /// <summary>把开关回退到「关闭」，同时写回配置，避免重启后又自动开起来。</summary>
+    private void RollbackConnectSwitch()
+    {
+        runtime.Options.EnableConnectProxy = false;
+        if (!SetField(ref connectEnabled, false, nameof(ConnectEnabled)))
+        {
+            return;
+        }
+
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            runtime.Log.Warn("正向代理开关回退写入配置失败：重启后可能回到上次状态");
+        }
+
+        Raise(nameof(TrafficHintText));
     }
 
     public string ConnectText
@@ -1202,6 +1300,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task InstallCaAsync()
     {
+        // 安装要等系统确认框、最长 8 秒；连点会并发起第二个 certutil，把成功盖成失败。
+        // Core 侧已有单飞闸门兜底，这里再挡一层，避免状态栏与结果面板被并发刷新。
+        if (installCaBusy)
+        {
+            StatusText = "证书安装正在进行，请稍候";
+            return;
+        }
+
+        installCaBusy = true;
         StatusText = "正在安装 CA...";
         CertResult = "正在安装，请在系统“安全警告”里点“是”…";
         CertResultOk = false;
@@ -1229,6 +1336,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             CertResult = $"安装失败：{ex.Message}";
             CertResultOk = false;
             runtime.Log.Error($"安装 CA 失败：{ex}");
+        }
+        finally
+        {
+            installCaBusy = false;
         }
     }
 

@@ -56,6 +56,13 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> selectionGates = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? cts;
 
+    /// <summary>
+    /// 启停串行闸门。StopAsync 会先置空 cts 再逐个等 accept 任务收尾，收尾完才清 listeners；
+    /// 若期间 StartAsync 插进来新绑了监听，随后的 Clear 会把新监听从表里丢掉——
+    /// 端口仍在监听却再也停不掉。串行化后启停互不交错。
+    /// </summary>
+    private readonly SemaphoreSlim lifecycleGate = new(1, 1);
+
     private sealed record CachedTarget(IPAddress Address, DateTimeOffset Expires);
 
     public bool IsListening { get; private set; }
@@ -76,20 +83,27 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         this.log = log;
     }
 
-    public Task StartAsync(CancellationToken cancellationToken = default)
+    public async Task StartAsync(CancellationToken cancellationToken = default)
     {
-        if (cts is not null || !options.EnableConnectProxy)
+        await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            return Task.CompletedTask;
-        }
+            if (cts is not null || !options.EnableConnectProxy)
+            {
+                return;
+            }
 
-        cts = new CancellationTokenSource();
-        var token = cts.Token;
-        var ipv4 = TryListen(IPAddress.Loopback, options.ConnectProxyPort, token, warnOnFailure: true);
-        var ipv6 = Socket.OSSupportsIPv6
-            && TryListen(IPAddress.IPv6Loopback, options.ConnectProxyPort, token, warnOnFailure: false);
-        IsListening = ipv4 || ipv6;
-        return Task.CompletedTask;
+            cts = new CancellationTokenSource();
+            var token = cts.Token;
+            var ipv4 = TryListen(IPAddress.Loopback, options.ConnectProxyPort, token, warnOnFailure: true);
+            var ipv6 = Socket.OSSupportsIPv6
+                && TryListen(IPAddress.IPv6Loopback, options.ConnectProxyPort, token, warnOnFailure: false);
+            IsListening = ipv4 || ipv6;
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
     }
 
     private bool TryListen(IPAddress address, int port, CancellationToken token, bool warnOnFailure)
@@ -1219,52 +1233,65 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
     public async Task StopAsync()
     {
-        var source = cts;
-        if (source is null)
+        // 与 StartAsync 串行：避免「Stop 收尾中 Start 新绑监听，随后被 Clear 丢掉」的泄漏。
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            return;
+            var source = cts;
+            if (source is null)
+            {
+                return;
+            }
+
+            cts = null;
+            source.Cancel();
+
+            foreach (var listener in listeners)
+            {
+                try
+                {
+                    listener.Stop();
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            listeners.Clear();
+            foreach (var task in acceptTasks)
+            {
+                try
+                {
+                    await task;
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            acceptTasks.Clear();
+
+            // 选路闸门与目标缓存随进程停止一并释放：否则反复启停时旧 SemaphoreSlim 句柄残留。
+            foreach (var gate in selectionGates.Values)
+            {
+                gate.Dispose();
+            }
+
+            selectionGates.Clear();
+            validatedTargets.Clear();
+            source.Dispose();
+            IsListening = false;
+            log.Info("CONNECT 正向代理已停止");
         }
-
-        cts = null;
-        source.Cancel();
-
-        foreach (var listener in listeners)
+        finally
         {
-            try
-            {
-                listener.Stop();
-            }
-            catch (Exception)
-            {
-            }
+            lifecycleGate.Release();
         }
-
-        listeners.Clear();
-        foreach (var task in acceptTasks)
-        {
-            try
-            {
-                await task;
-            }
-            catch (Exception)
-            {
-            }
-        }
-
-        acceptTasks.Clear();
-
-        // 选路闸门与目标缓存随进程停止一并释放：否则反复启停时旧 SemaphoreSlim 句柄残留。
-        foreach (var gate in selectionGates.Values)
-        {
-            gate.Dispose();
-        }
-
-        selectionGates.Clear();
-        validatedTargets.Clear();
-        source.Dispose();
-        IsListening = false;
-        log.Info("CONNECT 正向代理已停止");
     }
 
-    public async ValueTask DisposeAsync() => await StopAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync();
+        lifecycleGate.Dispose();
+    }
 }

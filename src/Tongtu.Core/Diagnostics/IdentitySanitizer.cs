@@ -54,7 +54,35 @@ public static class IdentitySanitizer
         "token", "access_token", "refresh_token", "secret", "secret_key",
         "password", "passwd", "pwd", "api_key", "apikey", "access_key",
         "code", "ticket", "session", "auth",
+        // 云厂商预签名 URL：签名与凭据都在查询串里，泄露后有效期内等同密钥。
+        "x-amz-signature", "x-amz-credential", "x-amz-security-token",
+        "x-amz-server-side-encryption-customer-key",
+        "x-goog-signature", "x-goog-credential",
+        "signature", "sig", "key-pair-id", "sas-token",
     };
+
+    /// <summary>
+    /// 云厂商签名族参数的前缀：`x-amz-*` / `x-goog-*` 里只要带签名、凭据、令牌、密钥语义，
+    /// 一律按密钥处理。用前缀兜住名单没枚举到的变体（如 `X-Amz-Server-Side-Encryption-Customer-Key-Md5`）。
+    /// </summary>
+    private static readonly string[] SecretKeyPrefixes = { "x-amz-", "x-goog-" };
+
+    private static readonly string[] SecretKeyMarkers = { "signature", "credential", "token", "key", "secret" };
+
+    private static bool IsSecretQueryKey(string name)
+    {
+        if (SecretQueryKeys.Contains(name))
+        {
+            return true;
+        }
+
+        if (!SecretKeyPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        return SecretKeyMarkers.Any(marker => name.Contains(marker, StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>用当前进程的用户名 / 主机名脱敏。</summary>
     public static string Redact(string? text) =>
@@ -100,7 +128,7 @@ public static class IdentitySanitizer
         var separator = match.Groups[1].Value;
         var name = match.Groups[2].Value;
         var value = match.Groups[3].Value;
-        if (!SecretQueryKeys.Contains(name) || value == "<密钥>")
+        if (!IsSecretQueryKey(name) || value == "<密钥>")
         {
             return match.Value;
         }
