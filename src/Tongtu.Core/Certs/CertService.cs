@@ -101,6 +101,8 @@ public sealed class CertService : IDisposable
         this.cacheCapacity = cacheCapacity <= 0 ? 256 : cacheCapacity;
         this.allowLocalhost = allowLocalhost;
         Directory.CreateDirectory(certDir);
+        // 私钥目录先收紧权限：默认继承自 C:\Users，同机其他账户也可能读到。
+        FileSystemHardening.RestrictDirectory(certDir);
         CaPfxPath = Path.Combine(certDir, "tongtu-root-ca.pfx");
         CaCertPath = Path.Combine(certDir, "tongtu-root-ca.cer");
         IntermediatePfxPath = Path.Combine(certDir, "tongtu-intermediate-ca.pfx");
@@ -408,7 +410,12 @@ public sealed class CertService : IDisposable
     {
         if (File.Exists(CaPfxPath))
         {
-            var existing = new X509Certificate2(CaPfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+            if (CaKeyStore.MigratePlaintext(CaPfxPath))
+            {
+                log.Info("根 CA 私钥已从明文迁移为 DPAPI 加密存储");
+            }
+
+            var existing = CaKeyStore.Load(CaPfxPath);
             if (!File.Exists(CaCertPath))
             {
                 File.WriteAllBytes(CaCertPath, existing.Export(X509ContentType.Cert));
@@ -431,19 +438,25 @@ public sealed class CertService : IDisposable
             true));
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
 
-        var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
-        File.WriteAllBytes(CaPfxPath, certificate.Export(X509ContentType.Pfx));
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
+        // 私钥经 DPAPI 加密后落盘，不再写明文 pfx。
+        CaKeyStore.Save(CaPfxPath, certificate);
         File.WriteAllBytes(CaCertPath, certificate.Export(X509ContentType.Cert));
         log.Info($"已生成根 CA 证书：{CaCertPath}");
 
-        return new X509Certificate2(CaPfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+        return CaKeyStore.Load(CaPfxPath);
     }
 
     private X509Certificate2 LoadOrCreateIntermediate()
     {
         if (File.Exists(IntermediatePfxPath))
         {
-            var existing = new X509Certificate2(IntermediatePfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+            if (CaKeyStore.MigratePlaintext(IntermediatePfxPath))
+            {
+                log.Info("中间 CA 私钥已从明文迁移为 DPAPI 加密存储");
+            }
+
+            var existing = CaKeyStore.Load(IntermediatePfxPath);
             if (!File.Exists(IntermediateCertPath))
             {
                 File.WriteAllBytes(IntermediateCertPath, existing.Export(X509ContentType.Cert));
@@ -477,11 +490,11 @@ public sealed class CertService : IDisposable
             DateTimeOffset.UtcNow.AddYears(5),
             RandomNumberGenerator.GetBytes(16));
         using var withKey = certificate.CopyWithPrivateKey(rsa);
-        File.WriteAllBytes(IntermediatePfxPath, withKey.Export(X509ContentType.Pfx));
+        CaKeyStore.Save(IntermediatePfxPath, withKey);
         File.WriteAllBytes(IntermediateCertPath, withKey.Export(X509ContentType.Cert));
         log.Info($"已生成中间 CA 证书：{IntermediateCertPath}");
 
-        return new X509Certificate2(IntermediatePfxPath, (string?)null, X509KeyStorageFlags.Exportable);
+        return CaKeyStore.Load(IntermediatePfxPath);
     }
 
     private X509Certificate2 CreateServerCert(string domain)
@@ -913,3 +926,5 @@ public sealed class CertService : IDisposable
         }
     }
 }
+
+

@@ -12,7 +12,7 @@
 
 ## 已知限制（请按需评估）
 
-1. **根 CA 私钥以无口令 PKCS#12 形式保存在数据目录** `%LOCALAPPDATA%\Tongtu\cacert`。能以你的 Windows 账户读取该文件的程序，可以为此机器签发任意域名的证书。请勿在共用/不受信任的电脑上启用。
+1. **根 CA 私钥的落盘保护取决于平台**：Windows 上用 DPAPI（`CryptProtectData`，CurrentUser 作用域）加密存储，只有写入它的那个 Windows 用户能解开，目录权限同时收紧到「当前用户 + SYSTEM + Administrators」；Linux/macOS 上仍是无口令 PKCS#12 文件 + `0600` 权限。无论哪种，都请勿在共用/不受信任的电脑上启用本工具。
 2. **上游证书吊销状态不检查**（OCSP/CRL 关闭），链校验失败仍一律拒绝。
 3. 内置规则对 `gist.github.com`、`*.github.com`、`*.github.io`、`*.githubapp.com`、`*.githubassets.com`、`*.githubusercontent.com` 等放开"域名不匹配"校验（`RelaxNameCheck`），用于适配 SNI 改写后的边缘证书。链校验失败不会被放过。
 4. 程序默认不向外发送任何遥测；无更新源时不会发起更新请求。诊断包（用户手动导出）含脱敏配置、环境摘要与最新崩溃日志，不含证书私钥、不含 hosts 全文、不含全量日志。

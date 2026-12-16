@@ -13,6 +13,8 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Yarp.ReverseProxy" Version="2.2.0" />
     <PackageReference Include="DnsClient" Version="1.7.0" />
+    <!-- 根/中间 CA 私钥落盘前用 DPAPI（CryptProtectData）包裹；仅 Windows 生效，其他平台走文件权限。 -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
 
   <ItemGroup>
