@@ -46,21 +46,31 @@ public sealed class BranchZ12_GuardFixTests
         var gate = new SingleFlightGate();
         var winners = 0;
         var attempts = 0;
+        const int threads = 32;
 
-        Parallel.For(0, 32, _ =>
+        Parallel.For(0, threads, _ =>
         {
             Interlocked.Increment(ref attempts);
-            if (gate.TryEnter())
+            if (!gate.TryEnter())
             {
-                Interlocked.Increment(ref winners);
-
-                // 持有一段可观测的时间窗，模拟 certutil 8 秒等待确认框。
-                Thread.Sleep(20);
-                gate.Exit();
+                // 输家立即返回，正是单飞闸门要的行为：后到的安装请求不排队。
+                return;
             }
+
+            Interlocked.Increment(ref winners);
+
+            // 赢家必须停在里面直到所有线程都尝试过，否则先退出的赢家会被后来的线程二次进入，
+            // 断言就变成在测调度时序而不是互斥语义。
+            var deadline = Environment.TickCount64 + 5000;
+            while (Volatile.Read(ref attempts) < threads && Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(1);
+            }
+
+            gate.Exit();
         });
 
-        Assert.Equal(32, attempts);
+        Assert.Equal(threads, attempts);
         Assert.Equal(1, winners);
 
         // 全部退出后闸门必须回到空闲，否则「安装证书」按钮永久失效。
