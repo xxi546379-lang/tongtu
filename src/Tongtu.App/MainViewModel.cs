@@ -9,6 +9,7 @@ using Avalonia.Threading;
 using Tongtu.App.Diagnostics;
 using Tongtu.Core;
 using Tongtu.Core.Bundle;
+using Tongtu.Core.Certs;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Ui;
@@ -1943,6 +1944,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>诊断包只需知道私钥是否受保护，不放路径细节。</summary>
+    private static string DescribeCaKeyProtection()
+    {
+        if (!CaKeyStore.CanProtect)
+        {
+            return "明文（当前平台无 DPAPI，仅靠目录权限）";
+        }
+
+        return "DPAPI 加密（仅本账户可解密）";
+    }
+
     /// <summary>
     /// 诊断包里的「环境.txt」：只放复现必需的、且不含身份信息的字段。
     /// 版本带完整 informational（含 +commit 后缀），开发侧才能对上具体提交。
@@ -1967,6 +1979,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             $"配置来源：{runtime.Options.LoadedFrom ?? "内置默认值"}",
             $"日志目录：{LogFile.Directory ?? "不可用"}",
             $"安装目录：{AppContext.BaseDirectory}",
+            $"CA 私钥：{DescribeCaKeyProtection()}",
         };
     }
 

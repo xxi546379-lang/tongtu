@@ -404,9 +404,84 @@ public sealed class CertService : IDisposable
         }
     }
 
+    private X509Certificate2 LoadOrCreateRoot()
+    {
+        // 界面版、常驻版、CLI 同时首次启动会各自生成一套 CA，后写入者覆盖前者，
+        // 结果是内存里的 CA 与磁盘/已安装信任对不上（握手全崩）。用目录内互斥锁串行化。
+        using var gate = AcquireCaGate("root");
+        return LoadOrCreateRootCore();
+    }
+
+    private X509Certificate2 LoadOrCreateIntermediate()
+    {
+        using var gate = AcquireCaGate("intermediate");
+        return LoadOrCreateIntermediateCore();
+    }
+
+    /// <summary>
+    /// CA 目录级互斥：拿不到锁（网络盘、权限异常）时降级为无锁继续，宁可偶发竞态也不让启动失败。
+    /// </summary>
+    private IDisposable AcquireCaGate(string name)
+    {
+        var path = Path.Combine(certDir, $".{name}.ca.lock");
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(20);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                break;
+            }
+        }
+
+        log.Warn($"未能获取 CA 目录互斥锁（{name}），继续执行；并发首次启动可能出现两套 CA");
+        return NoopScope.Instance;
+    }
+
+    private sealed class NoopScope : IDisposable
+    {
+        public static readonly NoopScope Instance = new();
+
+        public void Dispose()
+        {
+        }
+    }
+    /// <summary>
+    /// 读 CA 私钥；读不出来（DPAPI 换了账户/机器、文件被截断、平台不支持）时隔离坏文件并返回 null，
+    /// 由调用方重建。宁可换一套新 CA 让用户重装信任，也不要整个程序起不来。
+    /// </summary>
+    private X509Certificate2? TryLoadCaKey(string path, string label)
+    {
+        try
+        {
+            return CaKeyStore.Load(path);
+        }
+        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+        {
+            var quarantine = $"{path}.broken-{DateTime.Now:yyyyMMddHHmmss}";
+            try
+            {
+                File.Move(path, quarantine, overwrite: true);
+            }
+            catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException)
+            {
+                quarantine = path + "（隔离失败，仍留在原处）";
+            }
+
+            log.Warn($"{label} 私钥无法读取（{ex.GetType().Name}: {ex.Message}），已隔离：{quarantine}；将重新生成 CA，根证书指纹会变化，需要重新安装信任");
+            return null;
+        }
+    }
+
     private sealed record CachedCert(string Domain, X509Certificate2 Certificate, SslStreamCertificateContext Context);
 
-    private X509Certificate2 LoadOrCreateRoot()
+    private X509Certificate2 LoadOrCreateRootCore()
     {
         if (File.Exists(CaPfxPath))
         {
@@ -415,7 +490,11 @@ public sealed class CertService : IDisposable
                 log.Info("根 CA 私钥已从明文迁移为 DPAPI 加密存储");
             }
 
-            var existing = CaKeyStore.Load(CaPfxPath);
+            var existing = TryLoadCaKey(CaPfxPath, "根 CA");
+            if (existing is null)
+            {
+                return CreateRootCa();
+            }
             if (!File.Exists(CaCertPath))
             {
                 File.WriteAllBytes(CaCertPath, existing.Export(X509ContentType.Cert));
@@ -425,6 +504,12 @@ public sealed class CertService : IDisposable
             return existing;
         }
 
+        return CreateRootCa();
+    }
+
+    /// <summary>生成并保存一套新的根 CA（旧私钥不可用或首次启动时走这里）。</summary>
+    private X509Certificate2 CreateRootCa()
+    {
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(
             "CN=Tongtu Root CA",
@@ -447,7 +532,7 @@ public sealed class CertService : IDisposable
         return CaKeyStore.Load(CaPfxPath);
     }
 
-    private X509Certificate2 LoadOrCreateIntermediate()
+    private X509Certificate2 LoadOrCreateIntermediateCore()
     {
         if (File.Exists(IntermediatePfxPath))
         {
@@ -456,7 +541,11 @@ public sealed class CertService : IDisposable
                 log.Info("中间 CA 私钥已从明文迁移为 DPAPI 加密存储");
             }
 
-            var existing = CaKeyStore.Load(IntermediatePfxPath);
+            var existing = TryLoadCaKey(IntermediatePfxPath, "中间 CA");
+            if (existing is null)
+            {
+                return CreateIntermediateCa();
+            }
             if (!File.Exists(IntermediateCertPath))
             {
                 File.WriteAllBytes(IntermediateCertPath, existing.Export(X509ContentType.Cert));
@@ -466,6 +555,12 @@ public sealed class CertService : IDisposable
             return existing;
         }
 
+        return CreateIntermediateCa();
+    }
+
+    /// <summary>用当前根 CA 签发一套新的中间 CA。</summary>
+    private X509Certificate2 CreateIntermediateCa()
+    {
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(
             "CN=Tongtu Intermediate CA",
@@ -926,5 +1021,9 @@ public sealed class CertService : IDisposable
         }
     }
 }
+
+
+
+
 
 
