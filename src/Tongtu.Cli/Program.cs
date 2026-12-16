@@ -268,6 +268,14 @@ if (args.Contains("--enable-git"))
     options.EnableGitProxy = true;
 }
 
+if (args.Contains("--version") || args.Contains("-v"))
+{
+    // 反馈包里最常见的第一个问题是「你装的是哪个版本」，--version 必须能单独回答，
+    // 版本号口径与界面版一致（都取程序集 informational version，去掉 +commit 后缀）。
+    Console.WriteLine($"tongtu-cli {UpdateService.CurrentVersion} ({PlatformDetector.CurrentRuntimeId})");
+    return 0;
+}
+
 if (args.Contains("--help") || args.Contains("-h") || args.Length == 0)
 {
     PrintHelp();
@@ -512,10 +520,11 @@ static async Task<int> RunServerAsync(AppRuntime runtime)
 
 static void PrintHelp()
 {
-    Console.WriteLine("""
-        Tongtu CLI
+    Console.WriteLine($"""
+        Tongtu CLI {UpdateService.CurrentVersion}
 
         用法：
+          tongtu-cli --version                  显示版本与运行时标识
           tongtu-cli --selftest                 解析并复验所有探测域名
           tongtu-cli --inspect                  执行一次自动巡检
           tongtu-cli --serve                    启动本地 MITM 反向代理 + SSH/Git 转发 + 自动巡检
