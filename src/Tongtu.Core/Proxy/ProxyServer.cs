@@ -50,6 +50,51 @@ public sealed class ProxyServer : IAsyncDisposable
         this.log = log;
     }
 
+    private static bool frontTakesHttpsPort(TongtuOptions options) =>
+        options.EnableSshOver443 || options.SniTunnel;
+
+    /// <summary>
+    /// 端口查重：配置文件里把 HttpPort 和 HttpsPort 写成同一个值时，Kestrel 绑第二个
+    /// 才抛 "address already in use"，报错完全不指向配置本身，用户会以为程序坏了。
+    /// 这里在启动前把冲突项名一股脑报出来。
+    /// </summary>
+    internal static void EnsureDistinctPorts(TongtuOptions options, bool enableHttp, bool frontTakesHttps)
+    {
+        var listeners = new List<(string Name, int Port)>();
+        if (enableHttp)
+        {
+            listeners.Add(("HttpPort", options.HttpPort));
+        }
+
+        listeners.Add((frontTakesHttps ? "HttpsBackendPort" : "HttpsPort",
+            frontTakesHttps ? options.HttpsBackendPort : options.HttpsPort));
+
+        if (options.EnableConnectProxy)
+        {
+            listeners.Add(("ConnectProxyPort", options.ConnectProxyPort));
+        }
+
+        if (options.EnableSshProxy)
+        {
+            listeners.Add(("SshPort", options.SshPort));
+        }
+
+        if (options.EnableGitProxy)
+        {
+            listeners.Add(("GitPort", options.GitPort));
+        }
+
+        var conflict = listeners
+            .GroupBy(item => item.Port)
+            .FirstOrDefault(group => group.Count() > 1);
+        if (conflict is not null)
+        {
+            var names = string.Join(" 与 ", conflict.Select(item => item.Name));
+            throw new InvalidOperationException(
+                $"{names} 配置了相同端口 {conflict.Key}，请改成互不相同的端口后重试");
+        }
+    }
+
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         if (app is not null)
@@ -58,6 +103,7 @@ public sealed class ProxyServer : IAsyncDisposable
         }
 
         ProtocolFrontServer.ValidateOptions(options);
+        EnsureDistinctPorts(options, EnableHttp, frontTakesHttpsPort(options));
 
         // 启动时先确保 CA 已生成，便于用户立即安装/导出
         _ = certs.GetCaCertificate();
