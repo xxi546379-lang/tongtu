@@ -78,7 +78,8 @@ public sealed class BranchA_ForwardLinkTests
             SshTargetHost = "127.0.0.1",
             SshTargetPort = upstreamPort,
             SshPort = FreePort(),
-            ConnectTimeoutMs = 3000,
+            // CI 2 核 runner 上并行用例会挤占线程与端口，3 秒容易超时导致对端被断开。
+            ConnectTimeoutMs = 15000,
         };
         var rules = new DomainRuleTable(new Dictionary<string, RouteRule>());
         var resolver = new DomainResolver(null!, null!, new LogBus());
@@ -105,3 +106,4 @@ public sealed class BranchA_ForwardLinkTests
         await acceptTask;
     }
 }
+

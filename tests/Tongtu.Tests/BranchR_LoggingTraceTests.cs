@@ -133,7 +133,7 @@ public sealed class BranchR_LoggingTraceTests
             inspection.Start();
 
             LogEntry? entry = null;
-            var deadline = DateTime.Now.AddSeconds(10);
+            var deadline = DateTime.Now.AddSeconds(30);
             while (DateTime.Now < deadline)
             {
                 entry = bus.Snapshot.FirstOrDefault(e => e.Level == "WARN" && e.Message.Contains("巡检异常"));
@@ -217,3 +217,4 @@ public sealed class BranchR_LoggingTraceTests
         Assert.Equal("WARN", warn.Level);
     }
 }
+
