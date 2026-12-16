@@ -78,19 +78,23 @@ public static class CaKeyStore
             DataProtectionScope.CurrentUser);
 
     /// <summary>
-    /// 读取 pfx 文件。用 EphemeralKeySet 避免私钥被写进磁盘 CNG 容器，
-    /// 否则加密文件旁边又落一份明文私钥，等于白做。
+    /// 读取 pfx 文件。能用 EphemeralKeySet 的平台（Windows/Linux）优先用它，
+    /// 避免私钥被再写进磁盘密钥容器——否则加密文件旁边又落一份明文私钥，等于白做。
+    /// macOS 的 SslStream 后端不支持该标志（会抛 PlatformNotSupportedException），只能退回默认旗标。
     /// </summary>
     public static X509Certificate2 Load(string path)
     {
         var payload = File.ReadAllBytes(path);
         var pfx = Unwrap(payload);
+        var flags = X509KeyStorageFlags.Exportable;
+        if (!OperatingSystem.IsMacOS())
+        {
+            flags |= X509KeyStorageFlags.EphemeralKeySet;
+        }
+
         try
         {
-            return new X509Certificate2(
-                pfx,
-                (string?)null,
-                X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+            return new X509Certificate2(pfx, (string?)null, flags);
         }
         finally
         {

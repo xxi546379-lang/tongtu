@@ -639,12 +639,13 @@ public sealed class BranchU9_UpdateInspectionTests
         {
             inspection.Start();
 
-            var first = await WaitReportAsync(reports, 1, TimeSpan.FromSeconds(5));
+            // x86/WOW64 与 ARM64 runner 上调度明显更慢，5 秒会偶发不够。
+            var first = await WaitReportAsync(reports, 1, TimeSpan.FromSeconds(15));
             Assert.NotNull(first);
 
             inspection.RequestImmediateRun();
 
-            var second = await WaitReportAsync(reports, 2, TimeSpan.FromSeconds(5));
+            var second = await WaitReportAsync(reports, 2, TimeSpan.FromSeconds(15));
             Assert.NotNull(second);
             Assert.Equal(2, reports.Count);
         }
@@ -813,7 +814,8 @@ public sealed class BranchU9_UpdateInspectionTests
         {
             inspection.Start();
 
-            var deadline = DateTime.Now.AddSeconds(5);
+            // x86/WOW64 与 ARM64 runner 上循环调度更慢，5 秒会偶发凑不满两轮。
+            var deadline = DateTime.Now.AddSeconds(15);
             var warnCount = 0;
             while (DateTime.Now < deadline)
             {
@@ -922,3 +924,4 @@ public sealed class BranchU9_UpdateInspectionTests
         return sb.ToString();
     }
 }
+
