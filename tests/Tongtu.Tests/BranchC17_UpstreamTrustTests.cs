@@ -53,7 +53,7 @@ public class BranchC17_UpstreamTrustTests
     }
 
     [Fact]
-    public void Observe_RevokedCertificate_RaisesCallback()
+    public async Task Observe_RevokedCertificate_RaisesCallback()
     {
         using var leaf = NewLeaf();
         var monitor = new UpstreamTrustMonitor(_ => "已吊销");
@@ -66,28 +66,11 @@ public class BranchC17_UpstreamTrustTests
             }
         };
 
-        monitor.Observe("github.com", leaf);
+        await monitor.ObserveCoreAsync("github.com", leaf);
 
-        var deadline = Stopwatch.StartNew();
-        while (deadline.Elapsed < TimeSpan.FromSeconds(5))
-        {
-            lock (messages)
-            {
-                if (messages.Count > 0)
-                {
-                    break;
-                }
-            }
-
-            Thread.Sleep(20);
-        }
-
-        lock (messages)
-        {
-            var message = Assert.Single(messages);
-            Assert.Contains("已吊销", message);
-            Assert.Contains("github.com", message);
-        }
+        var message = Assert.Single(messages);
+        Assert.Contains("已吊销", message);
+        Assert.Contains("github.com", message);
     }
 
     [Fact]

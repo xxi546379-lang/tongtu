@@ -65,28 +65,45 @@ public sealed class UpstreamTrustMonitor
         // 只留 DER 字节：调用方（CertService/握手栈）随时可能 Dispose 原证书，
         // 直接持有引用会在后台链构建里踩到已释放句柄（macOS 上表现为 SecTrustChainPal 空引用）。
         var der = x509.RawData;
-        _ = Task.Run(() =>
-        {
-            string verdict;
-            try
-            {
-                using var owned = new X509Certificate2(der);
-                verdict = probe(owned);
-            }
-            catch (Exception ex)
-            {
-                verdict = "未检查（" + ex.GetType().Name + "）";
-            }
-            if (entries.TryGetValue(key, out var current) && current.Thumbprint == thumbprint)
-            {
-                entries[key] = current with { Revocation = verdict };
-            }
+        _ = Task.Run(() => ProbeAndStore(key, thumbprint, der));
+    }
 
-            if (verdict.StartsWith("已吊销", StringComparison.Ordinal))
-            {
-                OnRevoked?.Invoke($"上游证书已吊销：{key}（指纹 {Short(thumbprint)}）；建议停止使用该域名路线");
-            }
-        });
+    /// <summary>可等待版本：测试用它拿到确定时序，生产路径走 fire-and-forget 的 <see cref="Observe"/>。</summary>
+    internal Task ObserveCoreAsync(string host, X509Certificate2 certificate)
+    {
+        var key = SslCertificateValidator.NormalizeHost(host);
+        if (key.Length == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        var thumbprint = certificate.Thumbprint;
+        entries[key] = new Entry(thumbprint, certificate.Subject, certificate.NotAfter, "待探测");
+        return Task.Run(() => ProbeAndStore(key, thumbprint, certificate.RawData));
+    }
+
+    private void ProbeAndStore(string key, string thumbprint, byte[] der)
+    {
+        string verdict;
+        try
+        {
+            using var owned = new X509Certificate2(der);
+            verdict = probe(owned);
+        }
+        catch (Exception ex)
+        {
+            verdict = "未检查（" + ex.GetType().Name + "）";
+        }
+
+        if (entries.TryGetValue(key, out var current) && current.Thumbprint == thumbprint)
+        {
+            entries[key] = current with { Revocation = verdict };
+        }
+
+        if (verdict.StartsWith("已吊销", StringComparison.Ordinal))
+        {
+            OnRevoked?.Invoke($"上游证书已吊销：{key}（指纹 {Short(thumbprint)}）；建议停止使用该域名路线");
+        }
     }
 
     /// <summary>同步观测，仅供测试与诊断自检。</summary>
