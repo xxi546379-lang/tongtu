@@ -313,7 +313,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                         await stream.WriteAsync(upstreamFirst, cancellationToken);
                         var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true);
                         var backward = PumpAsync(upstreamStream, stream, cancellationToken, UpstreamIdleTimeout, upload: false);
-                        await Task.WhenAny(forward, backward);
+                        await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
                         client.Close();
                         upstream.Close();
 
@@ -516,7 +516,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
             var forward = PumpAsync(tls, upstreamTls, cancellationToken, upload: true);
             var backward = PumpAsync(upstreamTls, tls, cancellationToken, UpstreamIdleTimeout, upload: false);
-            await Task.WhenAny(forward, backward);
+            await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
             client.Close();
             upstream.Close();
 
@@ -579,7 +579,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         var upstreamStream = upstream.GetStream();
         var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true);
         var backward = PumpAsync(upstreamStream, stream, cancellationToken, upload: false);
-        await Task.WhenAny(forward, backward);
+        await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
         client.Close();
         upstream.Close();
 

@@ -544,7 +544,7 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         var forward = clientStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(upstreamStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload), 81920, cancellationToken);
         var backward = upstreamStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(clientStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload), 81920, cancellationToken);
 
-        await Task.WhenAny(forward, backward);
+        await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
         // 两个方向都要关：只关上游时，客户端方向的 CopyTo 会一直阻塞在 Read 上，
         // 处理任务和套接字都回收不了，443 分流会随连接数累积泄漏。
         upstream.Close();

@@ -178,7 +178,7 @@ public sealed class TcpForwardServer : IAsyncDisposable
                 var forward = clientStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(upstreamStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload), 81920, cancellationToken);
                 var backward = upstreamStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(clientStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload), 81920, cancellationToken);
 
-                await Task.WhenAny(forward, backward);
+                await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
                 client.Close();
                 upstream.Close();
 
