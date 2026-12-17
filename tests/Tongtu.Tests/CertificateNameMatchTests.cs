@@ -65,6 +65,31 @@ public sealed class CertificateNameMatchTests
         Assert.False(SslCertificateValidator.Validate("evil.com", new RouteRule(), certificate, mismatch));
     }
 
+    /// <summary>
+    /// 放宽校验（SNI 伪装）时，如果证书 SAN 其实覆盖这个域名，就不该报「名称不匹配」——
+    /// 否则每次走 codeload / release-assets 这类下载域名都会刷一条 WARN，真问题被噪声埋掉。
+    /// </summary>
+    [Fact]
+    public void Validate_RelaxedModeStaysQuietWhenCertificateActuallyCoversHost()
+    {
+        using var certificate = CreateCertificate("github.com", dnsNames: ["*.github.com"]);
+        var rule = new RouteRule { RelaxNameCheck = true };
+        const System.Net.Security.SslPolicyErrors mismatch = System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch;
+
+        var warnings = new List<string>();
+
+        // 证书覆盖 codeload.github.com（*.github.com）：放行且不告警
+        Assert.True(SslCertificateValidator.Validate(
+            "codeload.github.com", rule, certificate, mismatch, warnings.Add));
+        Assert.Empty(warnings);
+
+        // 证书不覆盖 github.io：仍然放行，但必须告警提示「按配置放行了错名证书」
+        Assert.True(SslCertificateValidator.Validate(
+            "release-assets.githubusercontent.com", rule, certificate, mismatch, warnings.Add));
+        Assert.Single(warnings);
+        Assert.Contains("release-assets.githubusercontent.com", warnings[0]);
+    }
+
     [Fact]
     public void Validate_MatchesIpSanForIpLiteralHost()
     {

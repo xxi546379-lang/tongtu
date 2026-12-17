@@ -35,10 +35,24 @@ public static class SslCertificateValidator
 
         if (config.RelaxNameCheck)
         {
-            WarnRelaxed(host, certificate, onRelaxedName);
+            // .NET 报名称不匹配时先自己再判一次：放宽校验的初衷是「SNI 伪装导致对不上」，
+            // 而证书 SAN 本身往往就覆盖当前域名（例如 codeload.github.com 的 *.github.com）。
+            // 这类相符的情况静默放行，否则每走一次伪装 SNI 的下载域名就刷一条 WARN，
+            // 日志里真正的错名证书反而被淹没。
+            if (!NameMatchesCertificate(host, certificate))
+            {
+                WarnRelaxed(host, certificate, onRelaxedName);
+            }
+
             return true;
         }
 
+        return NameMatchesCertificate(host, certificate);
+    }
+
+    /// <summary>证书 SAN 是否覆盖该域名（IP 字面量只认 IP SAN）。</summary>
+    private static bool NameMatchesCertificate(string host, X509Certificate? certificate)
+    {
         var normalizedHost = NormalizeHost(host);
         if (normalizedHost.Length == 0)
         {

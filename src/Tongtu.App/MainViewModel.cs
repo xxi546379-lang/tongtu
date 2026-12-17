@@ -1295,8 +1295,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 Diagnoses.Add(item);
                 index++;
-                DiagnoseSummary = $"正在诊断 {index}/{total} · {item.Domain}";
+                // 这句说的是「批量跑到第几个」，与界面上展示的域名往往不是同一个：
+                // 原来两边共用一句「正在诊断 N/10 · 域名」，用户会以为五步卡讲的就是那个域名。
+                DiagnoseSummary = $"批量诊断 {index}/{total} · {item.Domain}";
                 SelectedDiagnosis ??= item;
+
+                // 选中域名一跑完就把结论放出来，不必等 10 个域名全跑完；
+                // 原来整个过程中结论区都停在「诊断进行中」，用户对着空框干等。
+                // 只有五步都出了结果才渲染，否则文本里全是「等待检测」，复制出来是半成品。
+                if (SelectedDiagnosis is not null
+                    && Diagnoses.Contains(SelectedDiagnosis)
+                    && SelectedDiagnosis.Steps.All(step => step.State != StepState.Pending))
+                {
+                    DiagnoseText = DiagnosisRunner.ToText(new[] { SelectedDiagnosis });
+                    // 建议区同理：选中域名一到手就给建议，别让右侧一直挂着「等待诊断结果」。
+                    DiagnoseAdvice = BuildAdvice(SelectedDiagnosis);
+                }
             });
 
             var watch = Stopwatch.StartNew();

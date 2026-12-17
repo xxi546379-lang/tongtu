@@ -224,7 +224,8 @@ internal static class Program
             ? $"{Math.Max(1, (int)previous.Ran.TotalSeconds)} 秒"
             : $"{Math.Max(1, (int)previous.Ran.TotalMinutes)} 分钟";
 
-        return $"上次运行异常结束（未走正常退出流程）：卡在「{previous.Stage}」，"
+        // 横幅标题已经写了「上次运行异常结束」，正文不再重复这半句，只讲卡在哪、跑了多久、心跳停在哪。
+        return $"卡在「{previous.Stage}」，"
                + $"从 {previous.StartedAt:MM-dd HH:mm:ss} 起共运行 {ran}，最后一次心跳 {previous.LastHeartbeat:HH:mm:ss}。";
     }
 
