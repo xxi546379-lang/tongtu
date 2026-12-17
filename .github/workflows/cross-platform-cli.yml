@@ -54,7 +54,9 @@ jobs:
           dotnet --info | Select-String -Pattern 'RID|Architecture'
 
       - name: 单元测试
-        run: dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release --nologo
+        # --blame-hang：某个用例卡住时，日志里会点名是哪一个，并留下 hang dump，
+        # 免得只能看到「测试运行了十几分钟没动静」。
+        run: dotnet test tests/Tongtu.Tests/Tongtu.Tests.csproj -c Release --nologo --blame-hang --blame-hang-timeout 6m
 
       - name: 发布自包含 CLI
         run: >

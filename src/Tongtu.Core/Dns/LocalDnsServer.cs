@@ -61,9 +61,11 @@ public sealed class LocalDnsServer : IDisposable
             var address = IPAddress.Parse(options.ListenAddress);
             socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
             socket.Bind(new IPEndPoint(address, options.LocalDnsPort));
+            // 收包线程设为 1 秒超时轮询：关停时不必依赖「另一个线程 dispose socket 能否唤醒阻塞的 recv」，
+            // 这个行为在 Windows / Linux / macOS 上并不一致（macOS 上 close 后阻塞中的 recv 可能迟迟不返回）。
+            socket.ReceiveTimeout = 1000;
             stopSource = new CancellationTokenSource();
-            // 独立线程 + 阻塞 ReceiveFrom：本服务只有系统 DNS 的少量查询，
-            // 不需要 async 收包的那点吞吐，阻塞收包在关停时由 socket.Dispose 唤醒，行为更可预测。
+            // 独立线程 + 阻塞 ReceiveFrom：本地 DNS 只有系统解析的少量查询，不需要 async 收包那点吞吐。
             receiveThread = new Thread(() => ReceiveLoop(socket, stopSource.Token))
             {
                 IsBackground = true,
@@ -81,7 +83,9 @@ public sealed class LocalDnsServer : IDisposable
 
     public void Stop()
     {
-        
+        socket?.Dispose();
+        socket = null;
+
         try
         {
             stopSource?.Cancel();
@@ -90,15 +94,20 @@ public sealed class LocalDnsServer : IDisposable
         {
         }
 
-        socket?.Dispose();
-        socket = null;
+        // 等收包线程退出（它最多阻塞 1 秒），避免关停后还留着一个在跑的线程。
+        try
+        {
+            receiveThread?.Join(TimeSpan.FromSeconds(3));
+        }
+        catch (ThreadStateException)
+        {
+        }
 
+        receiveThread = null;
         stopSource?.Dispose();
         stopSource = null;
-        receiveThread = null;
     }
 
-    
     private void ReceiveLoop(Socket listener, CancellationToken cancellationToken)
     {
         var buffer = new byte[1500];
@@ -121,6 +130,12 @@ public sealed class LocalDnsServer : IDisposable
                 if (cancellationToken.IsCancellationRequested || ex.SocketErrorCode == SocketError.OperationAborted)
                 {
                     return;
+                }
+
+                // 超时轮询：只是这一秒没包，回去看取消标记
+                if (ex.SocketErrorCode is SocketError.TimedOut or SocketError.WouldBlock)
+                {
+                    continue;
                 }
 
                 log.Warn($"本地 DNS 收包失败：{ex.SocketErrorCode}");
