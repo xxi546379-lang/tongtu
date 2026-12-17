@@ -72,9 +72,11 @@ public sealed class BranchW12_UpdateMirrorTests
         Assert.Equal(Payload, await File.ReadAllBytesAsync(path));
         Assert.NotNull(service.LastDownloadUrl);
         Assert.StartsWith("https://gh-proxy.com/https://github.com/", service.LastDownloadUrl);
-        // 直连失败后才走镜像：请求顺序必须是原始地址在前。
-        Assert.Equal(GithubUrl, handler.Requests[0]);
-        Assert.Equal(2, handler.Requests.Count);
+        // 直连失败后走镜像。现在下载前会先给每个源测速（并发 Range 请求），
+        // 所以不能再假设「第一次请求一定是原始地址、总共只有两次」。
+        Assert.Contains(GithubUrl, handler.Requests);
+        Assert.Contains("https://gh-proxy.com/" + GithubUrl, handler.Requests);
+        Assert.NotNull(service.SourceProbeReport);
     }
 
     [Fact]
@@ -154,8 +156,10 @@ public sealed class BranchW12_UpdateMirrorTests
         var path = await service.DownloadAsync(Package(GithubUrl, Sha256Of(Payload)));
 
         Assert.Equal(Payload, await File.ReadAllBytesAsync(path));
-        Assert.Equal(2, handler.Requests.Count);
-        Assert.Equal($"https://mirror.example/{GithubUrl}", handler.Requests[1]);
+        // 自定义镜像生效：下载必须走了 mirror.example（直连一律 503）。
+        // 具体请求次数不再固定：下载前的分源测速会给每个源各发一次 Range 请求。
+        Assert.Contains($"https://mirror.example/{GithubUrl}", handler.Requests);
+        Assert.DoesNotContain("https://gh-proxy.com/" + GithubUrl, handler.Requests);
     }
 
     /// <summary>
@@ -186,5 +190,36 @@ public sealed class BranchW12_UpdateMirrorTests
         var onlyUniversal = UpdateService.PickPackageForCurrentMachine(
             [new() { Name = "tongtu-0.0.0.3-universal-verified.zip" }]);
         Assert.Equal("tongtu-0.0.0.3-universal-verified.zip", onlyUniversal!.Name);
+    }
+
+    [Fact]
+    public void OrderBySpeed_PutsFastestFirst_AndKeepsOriginalOrderOnTie()
+    {
+        var direct = "https://github.com/o/r/releases/download/v1/a.zip";
+        var proxy = "https://gh-proxy.com/" + direct;
+        var fast = "https://ghfast.top/" + direct;
+        var speeds = new Dictionary<string, double>
+        {
+            [direct] = 6_000,
+            [proxy] = 34_000,
+            [fast] = 0,
+        };
+
+        var ordered = UpdateService.OrderBySpeed([direct, proxy, fast], speeds).ToList();
+
+        Assert.Equal(proxy, ordered[0]);
+        Assert.Equal(direct, ordered[1]);
+        Assert.Equal(fast, ordered[2]);
+    }
+
+    [Fact]
+    public void OrderBySpeed_UnknownSourceTreatedAsZero_NotThrown()
+    {
+        var a = "https://a.example/x.zip";
+        var b = "https://b.example/x.zip";
+
+        var ordered = UpdateService.OrderBySpeed([a, b], new Dictionary<string, double> { [b] = 12_000 }).ToList();
+
+        Assert.Equal([b, a], ordered);
     }
 }

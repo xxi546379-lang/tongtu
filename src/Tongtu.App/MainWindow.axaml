@@ -737,6 +737,10 @@
                           Click="OnSaveUpdateFeedClick" />
                 </Grid>
                 <TextBlock Text="{Binding UpdateText}" Classes="micro" TextWrapping="Wrap" />
+                <CheckBox Content="直连过慢时经公共镜像下载（内容仍按 SHA256 校验）"
+                          IsChecked="{Binding UseUpdateMirrors, Mode=TwoWay}" />
+                <TextBlock Text="关闭后只走 GitHub 直连：更私密，但国内常见几 KB/s，155 MB 的包可能下不完。"
+                           Classes="micro" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
           </Grid>

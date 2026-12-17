@@ -76,6 +76,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private CancellationTokenSource? warmupCts;
     private string updateText = "更新检查：尚未检查";
     private string updateFeedInput = string.Empty;
+    private bool useUpdateMirrors = true;
 
     // 日志记录选项（设置页可改，改完立即写回配置文件并生效，不需要重启）
     private int logKeepDays = 7;
@@ -162,6 +163,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         get => updateFeedInput;
         set => SetField(ref updateFeedInput, value);
+    }
+
+    /// <summary>
+    /// 下载更新包时是否允许经公共镜像回退。默认开（国内直连只有几 KB/s），
+    /// 关掉即只用 GitHub 直连。勾选状态直接落盘，不留「改了但没生效」的中间态。
+    /// </summary>
+    public bool UseUpdateMirrors
+    {
+        get => useUpdateMirrors;
+        set
+        {
+            if (useUpdateMirrors == value)
+            {
+                return;
+            }
+
+            SetField(ref useUpdateMirrors, value);
+            try
+            {
+                runtime.Options.UpdateUseMirrors = value;
+                if (!ConfigLoader.Save(runtime.Options))
+                {
+                    runtime.Log.Warn("镜像开关未能写入配置文件，本次仅在内存生效");
+                }
+
+                runtime.Log.Info(value
+                    ? "更新下载已允许经公共镜像回退（内容仍按 SHA256 校验）"
+                    : "更新下载已改为仅直连 GitHub（不经过任何镜像）");
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"保存镜像开关失败：{ex.Message}");
+            }
+        }
     }
 
     public string AverageLatencyValue { get => averageLatencyValue; private set => SetField(ref averageLatencyValue, value); }
@@ -814,6 +849,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         localDnsEnabled = runtime.Options.EnableLocalDns;
         connectEnabled = runtime.Options.EnableConnectProxy;
         updateFeedInput = runtime.Options.UpdateFeedUrl ?? string.Empty;
+        useUpdateMirrors = runtime.Options.UpdateUseMirrors;
 
         // 装完开一次就自动挂上开机自启，重启后不必再手动点
         try
@@ -1011,7 +1047,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         try
         {
-            using var service = new UpdateService(Path.Combine(new DataPaths().Root, "update"));
+            using var service = new UpdateService(Path.Combine(new DataPaths().Root, "update"))
+            {
+                UseMirrors = runtime.Options.UpdateUseMirrors,
+            };
             // 未填自定义更新源时走内置默认（本项目 GitHub 最新发布），所以这里不再提前返回。
             var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
 
@@ -1068,6 +1107,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             service = new UpdateService(workDirectory)
             {
                 UseMirrors = runtime.Options.UpdateUseMirrors,
+                // 逐源过程写进运行日志：换源与失败原因都要能事后追溯
+                Trace = message => runtime.Log.Info($"更新下载：{message}"),
             };
             if (runtime.Options.UpdateMirrors is { Length: > 0 } customMirrors)
             {
@@ -1154,7 +1195,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             UpdateText = $"v{check.LatestVersion} 已就绪，即将安装并重启";
             runtime.Log.Info($"更新就绪：{staging} → {installDirectory}，稍后由脚本替换并重启");
 
-            // 先把 hosts 还原：否则本进程退出到新进程接管之间，127.0.0.1 无人监听
+            // 判活端口必须跟着配置走：前端分流模式下前端也监听 HttpsPort（ValidateOptions 已强制两者相等）。
+            // 先把脚本落盘并拉起，再还原 hosts：脚本生成失败（目录只读、PowerShell 被策略拦）时
+            // hosts 还能保持接管，加速不中断；顺序反过来就会出现「更新失败、状态还显示运行中，
+            // 但 GitHub 已经不加速了」——直到用户重启才发现。
+            service.CreateApplyScript(staging, installDirectory, executable, runtime.Options.HttpsPort);
+
+            // 脚本先等 4 秒再杀进程，这段时间本进程仍在监听；还原 hosts 后到新版本接管之间
+            // 只有两三秒空窗，此时 hosts 已恢复成真实地址，访问不会断。
             try
             {
                 if (runtime.Hosts.IsApplied())
@@ -1168,9 +1216,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 runtime.Log.Warn($"更新前还原 hosts 失败（不影响替换）：{ex.Message}");
             }
 
-            // 判活端口必须跟着配置走：前端分流模式下前端也监听 HttpsPort（ValidateOptions 已强制两者相等）。
-            service.CreateApplyScript(staging, installDirectory, executable, runtime.Options.HttpsPort);
-
             // 留一秒给界面把提示画出来，然后退出让脚本接管
             await Task.Delay(1200);
             runtime.Log.Info("退出当前进程以完成更新");
@@ -1178,7 +1223,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            UpdateText = $"更新失败：{ex.Message}";
+            // 聚合了每个源的失败原因，长度可达几百字，界面上只放第一句，完整内容进日志。
+            UpdateText = $"更新失败：{FirstSentence(ex.Message, 110)}";
             runtime.Log.Error($"更新失败：{ex}");
         }
         finally
@@ -2238,6 +2284,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return failed > 0
             ? $"{failed} 个域名不通"
             : $"v{ProductInfo.VersionLabel} 使用问题";
+    }
+
+    /// <summary>
+    /// 只取第一句并限长：多源下载失败时 Message 里会串起每个源的原因，界面一行放不下。
+    /// </summary>
+    private static string FirstSentence(string text, int maxLength)
+    {
+        var cut = text.IndexOfAny(['—', '；', '\n']);
+        var head = cut > 0 ? text[..cut] : text;
+        head = head.Trim();
+        return head.Length <= maxLength ? head : head[..maxLength] + "…";
     }
 
     private static bool IsElevated()

@@ -83,11 +83,43 @@ public sealed class UpdateService : IDisposable
     /// <summary>最近一次成功下载实际使用的地址。与 <see cref="UpdatePackage.Url"/> 不同即走了镜像。</summary>
     public string? LastDownloadUrl { get; private set; }
 
+    /// <summary>最近一次下载前的分源测速结果，形如「gh-proxy.com 34 KB/s，github.com 6 KB/s」，用于写日志。</summary>
+    public string? SourceProbeReport { get; private set; }
+
+    /// <summary>
+    /// 下载过程的逐源追踪回调（换源、失败原因）。由调用方接到自己的日志里：
+    /// 否则界面上只看到「正在下载 0%」，日志里连哪个源失败过都没有，出问题无法定位。
+    /// </summary>
+    public Action<string>? Trace { get; set; }
+
     /// <summary>建连 + 拿到响应头的上限。镜像排队时会很久不响应，不能让用户干等。</summary>
     private static readonly TimeSpan ResponseHeadTimeout = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// 拉清单的上限。以前只有一个 10 分钟的 HttpClient.Timeout：检查更新能卡十分钟，
+    /// 而下载 155 MB 的包在 200 KB/s 的链路上又要 13 分钟——同一个超时两头都不合适。
+    /// </summary>
+    private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(20);
+
     /// <summary>连续多久没有新字节就换源。慢但持续的下载不受影响。</summary>
     private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// 慢速判据：低于这个吞吐就放弃该源。
+    /// 曾经写 120 KB/s + 20 秒窗口，实测当天 gh-proxy 只有 34 KB/s、ghfast 23 KB/s，
+    /// 三个源全被判「过慢」→ 界面永远停在「正在下载 0%」，155 MB 一个字节都没下来。
+    /// 能下完的慢源必须留着，只有真的接近不动（连 20 KB/s 都不到且持续 45 秒）才放弃。
+    /// </summary>
+    private static readonly TimeSpan SlowWindow = TimeSpan.FromSeconds(45);
+
+    private const double SlowBytesPerSecond = 20 * 1024;
+
+    /// <summary>分源测速：每个源最多读这么多字节、最多等这么久，用吞吐排序后先下最快的。</summary>
+    private const int ProbeBytes = 256 * 1024;
+
+    private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(8);
+
+    private static readonly TimeSpan ProbeWindow = TimeSpan.FromSeconds(4);
 
     /// <summary>
     /// 按当前机器挑安装包。清单第一条往往是 466 MB 的 universal 包，
@@ -114,8 +146,8 @@ public sealed class UpdateService : IDisposable
     {
         this.workDirectory = workDirectory;
         http = handler is null
-            ? new HttpClient { Timeout = TimeSpan.FromMinutes(10) }
-            : new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
+            ? new HttpClient { Timeout = Timeout.InfiniteTimeSpan }
+            : new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         // 更新清单与安装包来自发布端，带上 UA 便于服务端统计与排查。
         http.DefaultRequestHeaders.UserAgent.ParseAdd("Tongtu-Updater/1.0");
     }
@@ -219,15 +251,20 @@ public sealed class UpdateService : IDisposable
 
         try
         {
+            // 清单请求单独设 20 秒上限：启动时的静默检查不能因为 API 挂住而拖住整个进程，
+            // 但下载包要允许很久（大包走慢速镜像），所以整体 HttpClient.Timeout 交给下面各自控制。
+            using var checkCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            checkCts.CancelAfter(CheckTimeout);
+
             // GitHub Releases API 返回的是发布对象而不是自建清单，单独解析；
             // 这样发布端不用额外维护 update.json，标签一推就能被检查到。
             if (IsGithubReleaseApi(normalizedFeed))
             {
-                var release = await FetchGithubManifestAsync(normalizedFeed, cancellationToken).ConfigureAwait(false);
+                var release = await FetchGithubManifestAsync(normalizedFeed, checkCts.Token).ConfigureAwait(false);
                 return BuildResult(current, release, feedUri);
             }
 
-            var json = await http.GetStringAsync(feedUri, cancellationToken);
+            var json = await http.GetStringAsync(feedUri, checkCts.Token);
             var manifest = JsonSerializer.Deserialize<UpdateManifest>(json, JsonOptions);
             if (manifest is null || string.IsNullOrWhiteSpace(manifest.Version))
             {
@@ -422,10 +459,26 @@ public sealed class UpdateService : IDisposable
         }
 
         var failures = new List<string>();
+
+        // 多源先测速再下：直连 GitHub 资产常常只有几 KB/s，排第一会把 45 秒的慢速窗口
+        // 白白耗掉；而镜像之间速度也可能差几倍（实测同一天 gh-proxy 34 KB/s、ghfast 23 KB/s）。
+        // 每个源各读 256 KB 计时，按吞吐从高到低排，第一个就用最快的。
+        if (attempts.Count > 1)
+        {
+            var speeds = await ProbeAllAsync(attempts, cancellationToken);
+            attempts = OrderBySpeed(attempts, speeds).ToList();
+            SourceProbeReport = string.Join(
+                "，",
+                attempts.Select(url => $"{HostOf(url)} {(speeds.TryGetValue(url, out var speed) ? speed / 1024d : 0):F0} KB/s"));
+            // 探测完立刻落日志：卡在 0% 时这是唯一能看出「到底哪个源真有流量」的记录
+            Trace?.Invoke($"分源测速：{SourceProbeReport}");
+        }
+
         foreach (var url in attempts)
         {
             try
             {
+                Trace?.Invoke($"开始下载：{HostOf(url)}");
                 await DownloadSingleAsync(url, targetPath, package, progress, cancellationToken);
                 LastDownloadUrl = url;
                 progress?.Report(1);
@@ -442,11 +495,80 @@ public sealed class UpdateService : IDisposable
                 // 避免下次更新把残包当新包校验，然后换下一个源。
                 TryDelete(targetPath);
                 failures.Add($"{HostOf(url)}：{ex.Message}");
+                Trace?.Invoke($"放弃源 {HostOf(url)}：{ex.Message}");
             }
         }
 
         throw new InvalidOperationException(
             "所有下载源均失败 —— " + string.Join("；", failures));
+    }
+
+    /// <summary>按探测吞吐从高到低排源；速度相同的保持原有先后（直连仍排第一）。</summary>
+    internal static IEnumerable<string> OrderBySpeed(
+        IReadOnlyList<string> urls,
+        IReadOnlyDictionary<string, double> speeds) =>
+        urls.OrderByDescending(url => speeds.TryGetValue(url, out var speed) ? speed : 0);
+
+    /// <summary>并行探测各源吞吐（字节/秒）。探测失败返回 0，源仍然会作为后备被尝试。</summary>
+    private async Task<Dictionary<string, double>> ProbeAllAsync(
+        IReadOnlyList<string> urls,
+        CancellationToken cancellationToken)
+    {
+        var tasks = urls.Select(async url =>
+        {
+            var speed = await ProbeSourceAsync(url, cancellationToken);
+            return (url, speed);
+        });
+
+        var results = await Task.WhenAll(tasks);
+        return results.ToDictionary(item => item.url, item => item.speed);
+    }
+
+    /// <summary>
+    /// 单源吞吐探测：HTTP Range 只取前 256 KB，最多等 8 秒。
+    /// 返回字节/秒；任何失败都返回 0（不抛），排序时自然排到后面。
+    /// </summary>
+    private async Task<double> ProbeSourceAsync(string url, CancellationToken cancellationToken)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(ProbeBudget);
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, ProbeBytes - 1);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                return 0;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(budget.Token);
+            var buffer = new byte[16384];
+            var clock = Stopwatch.StartNew();
+            long read = 0;
+            while (read < ProbeBytes && clock.Elapsed < ProbeWindow)
+            {
+                var got = await stream.ReadAsync(buffer, budget.Token);
+                if (got <= 0)
+                {
+                    break;
+                }
+
+                read += got;
+            }
+
+            var seconds = Math.Max(0.05, clock.Elapsed.TotalSeconds);
+            return read / seconds;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // 探测只是选路，失败不该影响下载本身
+            return 0;
+        }
     }
 
     /// <summary>单源下载：流式落盘 + 边算 SHA256 + 慢速中止。</summary>
@@ -457,8 +579,23 @@ public sealed class UpdateService : IDisposable
         IProgress<double>? progress,
         CancellationToken cancellationToken)
     {
-        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .WaitAsync(ResponseHeadTimeout, cancellationToken);
+        // 建连 + 响应头的上限用 CancelAfter 而不是 WaitAsync：WaitAsync 只是「不再等」，
+        // 底层请求会继续跑（HttpClient 超时 10 分钟），换源后旧请求还在偷偷下载。
+        using var head = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        head.CancelAfter(ResponseHeadTimeout);
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, head.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"{(int)ResponseHeadTimeout.TotalSeconds} 秒内没有拿到响应头，已放弃该源");
+        }
+
+        using var _ = response;
         response.EnsureSuccessStatusCode();
 
         var total = response.Content.Headers.ContentLength ?? package.Size;
@@ -511,10 +648,11 @@ public sealed class UpdateService : IDisposable
                     }
                 }
 
-                // 慢速中止：20 秒后仍低于 120 KB/s 就换下一个源。
-                // 实测直连 GitHub 资产主机只有 6 KB/s（155 MB 要 7 小时），
-                // 干等下去不如把机会让给镜像；镜像都慢时最终会明确报「所有源失败」。
-                if (clock.Elapsed.TotalSeconds >= 20 && received / clock.Elapsed.TotalSeconds < 120_000)
+                // 慢速中止：45 秒窗口内平均低于 20 KB/s 才换源。
+                // 直连 release-assets 实测 6 KB/s（155 MB 要 7 小时）该放弃；
+                // 但 30～60 KB/s 的镜像能下完，不能当成死源——曾经 120 KB/s 的阈值
+                // 把当天唯一可用的镜像也判死，用户界面上只会看到「正在下载 0%」永远不动。
+                if (clock.Elapsed >= SlowWindow && received / clock.Elapsed.TotalSeconds < SlowBytesPerSecond)
                 {
                     throw new TimeoutException(
                         $"下载过慢（{received / 1024d / clock.Elapsed.TotalSeconds:F0} KB/s），已放弃该源");
@@ -595,7 +733,7 @@ public sealed class UpdateService : IDisposable
         }
 
         var scriptPath = Path.Combine(workDirectory, "apply-update.ps1");
-        var script = BuildApplyScriptContent(stagingDirectory, installDirectory, executableName, workDirectory, healthPort);
+        var script = BuildApplyScriptContent(stagingDirectory, installDirectory, executableName, workDirectory, healthPort, Environment.ProcessId);
 
         // 必须带 BOM：powershell.exe 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文路径就废了。
         File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
@@ -622,7 +760,8 @@ public sealed class UpdateService : IDisposable
         string installDirectory,
         string executableName,
         string workDirectory,
-        int healthPort = 0)
+        int healthPort = 0,
+        int selfPid = 0)
     {
         var logPath = Path.Combine(workDirectory, "apply-update.log");
         var processName = Path.GetFileNameWithoutExtension(executableName);
@@ -630,9 +769,28 @@ public sealed class UpdateService : IDisposable
         var backupDirectory = Path.Combine(workDirectory, "backup");
 
         // 用户改过的 appsettings.json 不能被更新包覆盖，否则端口、域名列表、更新源全被重置。
-        var excludeUserConfig = File.Exists(Path.Combine(installDirectory, "appsettings.json"))
-            ? " /XF appsettings.json"
-            : string.Empty;
+        // 更新包对 Windows 三形态共用（Tongtu.exe / Tongtu.Cli.exe / Tongtu.Resident.exe），
+        // 界面版目录原本只有自己那一个 exe；全量复制会把另外两个（45 MB + 71 MB）一起塞进来，
+        // 实测一次升级让安装目录多出 116 MB 且多了两个不该出现的可执行文件。
+        // 因此：只排除「不是当前形态、且安装目录里原本没有」的 exe——原本就在的不动。
+        var excludes = new List<string>();
+        if (File.Exists(Path.Combine(installDirectory, "appsettings.json")))
+        {
+            excludes.Add("appsettings.json");
+        }
+
+        foreach (var name in new[] { "Tongtu.exe", "Tongtu.Cli.exe", "Tongtu.Resident.exe" })
+        {
+            if (!string.Equals(name, executableName, StringComparison.OrdinalIgnoreCase)
+                && !File.Exists(Path.Combine(installDirectory, name)))
+            {
+                excludes.Add(name);
+            }
+        }
+
+        var excludeSwitch = excludes.Count == 0
+            ? string.Empty
+            : " /XF " + string.Join(" ", excludes.Select(name => $"\"{name}\""));
 
         // 用 verbatim 模板 + 占位替换：比逐行拼接直观，也不会踩原始字符串的引号/花括号坑。
         const string template = @"
@@ -642,8 +800,31 @@ function Write-Log([string] $message) {
     ""$(Get-Date -Format 'HH:mm:ss.fff') $message"" | Out-File -LiteralPath $logPath -Append -Encoding utf8
 }
 Write-Log 'apply start'
-Start-Sleep -Seconds 2
-Get-Process -Name ""__PROC__"" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# 只杀「装在这一份安装目录里」的旧进程：早先按进程名全杀，用户同时开着便携副本
+# 或另一个版本时会被一起干掉，且找不回现场。这里先按调用方给的 PID 精确收，
+# 再兜底扫同名进程、逐个比对可执行文件路径。
+function Stop-OldVersion {
+    $selfPid = __PID__
+    if ($selfPid -gt 0) {
+        Stop-Process -Id $selfPid -Force -ErrorAction SilentlyContinue
+    }
+    $target = '__EXEQUOTE__'
+    Get-Process -Name '__PROC__' -ErrorAction SilentlyContinue | ForEach-Object {
+        $path = $null
+        try { $path = $_.Path } catch { $path = $null }
+        if ($path) {
+            if ($path -ieq $target) { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+        }
+        else {
+            # 路径读不出来（受限账户/受保护进程）：无法比对，只能按名字收，否则文件被占用替换必失败
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+# 4 秒：调用方在拉起脚本之后才还原 hosts，要给「还原 + 进程退出」留出余量，
+# 否则脚本抢先杀掉旧进程，hosts 还指着 127.0.0.1、又没人监听，那几个秒内访问会直接失败。
+Start-Sleep -Seconds 4
+Stop-OldVersion
 Start-Sleep -Seconds 2
 
 $backup = ""__BACKUP__""
@@ -657,6 +838,7 @@ if ($backupCode -ge 8) {
     Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
 }
 else {
+    # robocopy 的 /LOG+ 目标路径已在前面按变量传入并整体加引号，含空格时不会被拆成额外参数
     robocopy ""__STAGING__"" ""__INSTALL__"" /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS ""/LOG+:$logPath""__XF__
     $code = $LASTEXITCODE
     Write-Log ""robocopy exit=$code""
@@ -672,7 +854,9 @@ else {
         $newProc = Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -PassThru
         $healthy = $false
         $healthPort = __HEALTHPORT__
-        for ($i = 0; $i -lt 25; $i++) {
+        # 60 秒而不是 25 秒：冷启动要加载自包含运行时 + 读证书 + 首轮巡检，
+        # 慢机/杀软全盘扫描时 25 秒不够，会误判「没起来」把新版回滚成旧版。
+        for ($i = 0; $i -lt 60; $i++) {
             Start-Sleep -Seconds 1
             if ($newProc.HasExited) {
                 Write-Log ""new version exited, code=$($newProc.ExitCode)""
@@ -694,7 +878,7 @@ else {
         else {
             Write-Log 'health check failed, rolling back'
             if (-not $newProc.HasExited) { Stop-Process -Id $newProc.Id -Force -ErrorAction SilentlyContinue }
-            Get-Process -Name ""__PROC__"" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Stop-OldVersion
             Start-Sleep -Seconds 2
             robocopy $backup ""__INSTALL__"" /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
             Write-Log ""rollback copy exit=$LASTEXITCODE""
@@ -711,13 +895,15 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             .Replace("\r\n", "\n")
             .Replace("__LOG__", logPath)
             .Replace("__PROC__", processName)
+            .Replace("__EXEQUOTE__", Quote(exePath))
+            .Replace("__PID__", selfPid.ToString())
             .Replace("__HEALTHPORT__", (healthPort > 0 ? healthPort : 0).ToString())
             .Replace("__BACKUP__", backupDirectory)
             .Replace("__WORK__", workDirectory)
             .Replace("__STAGING__", stagingDirectory)
             .Replace("__INSTALL__", installDirectory)
             .Replace("__EXE__", exePath)
-            .Replace("__XF__", excludeUserConfig)
+            .Replace("__XF__", excludeSwitch)
             .Trim()
             .Replace("\n", "\r\n") + "\r\n";
 

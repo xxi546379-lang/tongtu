@@ -101,12 +101,61 @@ public sealed class BranchC19_ApplyScriptTests
                 @"D:\临时 目录\staging", install, "Tongtu.exe", work, healthPort: 443);
 
             Assert.Contains(@"D:\临时 目录\staging", script, StringComparison.Ordinal);
-            Assert.Contains("/XF appsettings.json", script, StringComparison.Ordinal);
+            Assert.Contains("/XF \"appsettings.json\"", script, StringComparison.Ordinal);
             // 中文路径与空格只能在双引号里出现，未被引号包裹即视为脚本会断。
             Assert.Contains($"\"{install}\"", script, StringComparison.Ordinal);
             // 脚本自身要能自删，且用 CRLF（powershell 5.1 对纯 LF 的中文脚本不友好）。
             Assert.Contains("Remove-Item -LiteralPath $PSCommandPath", script, StringComparison.Ordinal);
             Assert.Contains("\r\n", script, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(work, recursive: true);
+            Directory.Delete(install, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ApplyScript_SkipsForeignExecutablesThatWereNotInstalled()
+    {
+        var work = NewTempDir();
+        var install = NewTempDir();
+        try
+        {
+            // 界面版目录只有 Tongtu.exe；更新包是三形态共用的，全量复制会塞进
+            // Tongtu.Cli.exe（45 MB）与 Tongtu.Resident.exe（71 MB），实测多出 116 MB。
+            File.WriteAllText(Path.Combine(install, "Tongtu.exe"), string.Empty);
+            var script = UpdateService.BuildApplyScriptContent(
+                @"D:\tmp\staging", install, "Tongtu.exe", work, healthPort: 443);
+
+            Assert.Contains("/XF", script, StringComparison.Ordinal);
+            Assert.Contains("\"Tongtu.Cli.exe\"", script, StringComparison.Ordinal);
+            Assert.Contains("\"Tongtu.Resident.exe\"", script, StringComparison.Ordinal);
+            // 当前形态自己不能被排除，否则升级等于什么都没装。
+            Assert.DoesNotContain("\"Tongtu.exe\"", script, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(work, recursive: true);
+            Directory.Delete(install, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ApplyScript_KeepsForeignExecutableThatAlreadyExists()
+    {
+        var work = NewTempDir();
+        var install = NewTempDir();
+        try
+        {
+            // 用户本来就装了 CLI 在一起，升级时就不能排除它，否则等于把人家文件「不更新」。
+            File.WriteAllText(Path.Combine(install, "Tongtu.exe"), string.Empty);
+            File.WriteAllText(Path.Combine(install, "Tongtu.Cli.exe"), string.Empty);
+            var script = UpdateService.BuildApplyScriptContent(
+                @"D:\tmp\staging", install, "Tongtu.exe", work, healthPort: 443);
+
+            Assert.DoesNotContain("\"Tongtu.Cli.exe\"", script, StringComparison.Ordinal);
+            Assert.Contains("\"Tongtu.Resident.exe\"", script, StringComparison.Ordinal);
         }
         finally
         {
@@ -209,6 +258,69 @@ public sealed class BranchC19_ApplyScriptTests
             Assert.Contains("超时", result.Error!, StringComparison.Ordinal);
             // 原始英文消息不能再一路冒到日志与界面上。
             Assert.DoesNotContain("canceled", result.Error!, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            TryDeleteDir(work);
+        }
+    }
+
+    // ============ 杀旧进程的范围：只收本安装目录里的那个 ============
+
+    [Fact]
+    public void ApplyScript_KillsOnlyProcessFromSameInstallDirectory()
+    {
+        var work = NewTempDir();
+        try
+        {
+            var script = UpdateService.BuildApplyScriptContent(
+                stagingDirectory: @"D:\tmp\staging",
+                installDirectory: @"D:\tmp\install",
+                executableName: "Tongtu.exe",
+                workDirectory: work,
+                healthPort: 443,
+                selfPid: 4321);
+
+            // 之前的写法是按进程名一把 Stop-Process，会把用户同时开着的便携副本一起杀掉。
+            Assert.DoesNotContain(
+                "Get-Process -Name \"Tongtu\" -ErrorAction SilentlyContinue | Stop-Process -Force",
+                script,
+                StringComparison.Ordinal);
+            // 现在按可执行文件路径比对，并保留「路径读不出来按名字收」的兜底。
+            Assert.Contains("function Stop-OldVersion", script, StringComparison.Ordinal);
+            Assert.Contains("if ($path -ieq $target)", script, StringComparison.Ordinal);
+            Assert.Contains(@"$target = 'D:\tmp\install\Tongtu.exe'", script, StringComparison.Ordinal);
+            // 调用方 PID 要写进脚本，保证发起更新的那个进程一定退出、不再占端口。
+            Assert.Contains("$selfPid = 4321", script, StringComparison.Ordinal);
+            // 回滚分支同样走 Stop-OldVersion，不能残留原来那行按名字全杀。
+            var rollback = script[script.IndexOf("health check failed", StringComparison.Ordinal)..];
+            Assert.Contains("Stop-OldVersion", rollback, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDir(work);
+        }
+    }
+
+    [Fact]
+    public void ApplyScript_QuotesInstallPathWithSpaceAndApostrophe()
+    {
+        var work = NewTempDir();
+        try
+        {
+            var script = UpdateService.BuildApplyScriptContent(
+                stagingDirectory: @"C:\tmp a\staging",
+                installDirectory: @"C:\Program Files\O'Brien 通途",
+                executableName: "Tongtu.exe",
+                workDirectory: work,
+                healthPort: 443,
+                selfPid: 0);
+
+            // 单引号字符串里的 ' 要写成 ''，否则脚本直接语法错、更新静默失败。
+            Assert.Contains(@"$target = 'C:\Program Files\O''Brien 通途\Tongtu.exe'", script, StringComparison.Ordinal);
+            // 没传 PID 时不能去 Stop-Process -Id 0。
+            Assert.Contains("$selfPid = 0", script, StringComparison.Ordinal);
+            Assert.Contains("if ($selfPid -gt 0)", script, StringComparison.Ordinal);
         }
         finally
         {
