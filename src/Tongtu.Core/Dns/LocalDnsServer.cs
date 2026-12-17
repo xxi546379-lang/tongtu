@@ -126,8 +126,12 @@ public sealed class LocalDnsServer : IDisposable
             }
             catch (SocketException ex)
             {
-                // 关停时 socket 被 Dispose，可能先收到 OperationAborted/Interrupted
-                if (cancellationToken.IsCancellationRequested || ex.SocketErrorCode == SocketError.OperationAborted)
+                // 关停时 socket 被 Dispose，可能先收到 OperationAborted/Interrupted/Shutdown。
+                // Interrupted 在 Windows 上就是「阻塞调用被本地关闭打断」，属正常关停，不能记成故障。
+                if (cancellationToken.IsCancellationRequested
+                    || ex.SocketErrorCode is SocketError.OperationAborted
+                        or SocketError.Interrupted
+                        or SocketError.Shutdown)
                 {
                     return;
                 }

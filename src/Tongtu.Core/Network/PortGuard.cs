@@ -38,6 +38,24 @@ public static class PortGuard
     public static bool IsFree(int port) => IsFree(IPAddress.Loopback, port);
 
     /// <summary>
+    /// 端口在所有本机地址上都空闲吗（IPv4 通配 + IPv6 通配都能绑才算）。
+    /// <para>
+    /// 只试绑 127.0.0.1 会得到"443 可用"的错误结论：Windows 允许别人先绑 0.0.0.0:443，
+    /// 我们再绑 127.0.0.1:443，两边分治同一端口——回环流量归我们，局域网/其它地址仍归对方。
+    /// 加速本身能用，但日志不能声称"端口检查通过"，否则出问题时没人看得出是两程序并存。
+    /// </para>
+    /// </summary>
+    public static bool IsFreeOnAllAddresses(int port)
+    {
+        if (!IsFree(IPAddress.Any, port))
+        {
+            return false;
+        }
+
+        return !Socket.OSSupportsIPv6 || IsFree(IPAddress.IPv6Any, port);
+    }
+
+    /// <summary>
     /// 端口能否由指定本地地址绑定。127.0.0.1 被占不等于 127.0.0.2 不可用，
     /// 所以环回分离判断必须带地址；直接试绑一次就是最可靠的判定。
     /// </summary>
@@ -50,7 +68,13 @@ public static class PortGuard
 
         try
         {
-            var listener = new TcpListener(address, port);
+            var listener = new TcpListener(address, port)
+            {
+                // 必须独占：Windows 上默认会带 SO_REUSEADDR，别人占着 443 时我们照样能绑上，
+                // 于是"端口可用"永远为真（第二十四轮实测踩到：0.0.0.0:443 被别人占着，
+                // 这里仍报可用，最后两个进程分治同一端口）。
+                ExclusiveAddressUse = true,
+            };
             listener.Start();
             listener.Stop();
             return true;

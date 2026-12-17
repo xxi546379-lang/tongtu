@@ -1764,15 +1764,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         // 域名行只列此刻可用的，按延迟升序，取前 6 条；内容没变就不动集合，避免每秒重建闪一下。
-        var rows = Domains
-            .Where(item => item.IsOk)
-            .OrderBy(item => item.LatencyMs ?? int.MaxValue)
-            .Take(6)
-            .Select(item => new LinkRow(
-                item.Domain,
-                item.Address,
-                item.LatencyMs is { } ms ? $"{ms} ms" : "-"))
-            .ToArray();
+        // 加速没在跑时一行都不给：此时 hosts 已还原、流量是直连，列出来的 IP 根本没被用上。
+        var rows = !IsRunning
+            ? Array.Empty<LinkRow>()
+            : Domains
+                .Where(item => item.IsOk)
+                .OrderBy(item => item.LatencyMs ?? int.MaxValue)
+                .Take(6)
+                .Select(item => new LinkRow(
+                    item.Domain,
+                    item.Address,
+                    item.LatencyMs is { } ms ? $"{ms} ms" : "-"))
+                .ToArray();
 
         var same = rows.Length == LinkRows.Count;
         for (var i = 0; same && i < rows.Length; i++)

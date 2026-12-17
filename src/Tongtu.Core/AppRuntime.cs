@@ -254,6 +254,17 @@ public sealed class AppRuntime : IAsyncDisposable
             Options.HostsWriteIpv6 = true;
             Hosts.LoopbackV4 = Options.ListenAddress;
             Hosts.WriteIpv6 = Options.HostsWriteIpv6;
+
+            // 独占试绑通过了，说明回环能抢到；但 443 上仍可能另有监听者（比如只绑了局域网地址的程序）。
+            // 那种情况是"分治同一端口"，功能能跑，但要留一条记录，否则出问题没人看得出是两程序并存。
+            var otherListener = PortGuard.FindListener(httpsPort);
+            if (otherListener is not null && otherListener.Pid != Environment.ProcessId)
+            {
+                Log.Warn(
+                    $"443 上还有 {otherListener.ProcessName}（PID {otherListener.Pid}）在监听其它地址；" +
+                    "本程序只接管 127.0.0.1 与 ::1，其余地址仍由对方响应，若对方也是代理/Web 服务会分治同一端口");
+            }
+
             Log.Info($"端口检查通过：HTTPS {httpsPort} 可用，使用 hosts 直连模式");
         }
         else if (PortGuard.IsFree(PortGuard.AliasLoopback, httpsPort))
