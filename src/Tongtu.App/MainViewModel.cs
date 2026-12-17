@@ -1765,14 +1765,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             LinkDnsText = dns;
         }
 
-        // 域名行只列此刻可用的，按延迟升序，取前 6 条；内容没变就不动集合，避免每秒重建闪一下。
-        // 加速没在跑时一行都不给：此时 hosts 已还原、流量是直连，列出来的 IP 根本没被用上。
+        // 域名行只列此刻可用的，按延迟升序，取前 4 条；内容没变就不动集合，避免每秒重建闪一下。
+        // 4 条是为了让「运行状态」卡能和左侧结论卡同高，不至于把域名状态表挤出屏幕（完整列表就在下面）。
         var rows = !IsRunning
             ? Array.Empty<LinkRow>()
             : Domains
                 .Where(item => item.IsOk)
                 .OrderBy(item => item.LatencyMs ?? int.MaxValue)
-                .Take(6)
+                .Take(4)
                 .Select(item => new LinkRow(
                     item.Domain,
                     item.Address,
