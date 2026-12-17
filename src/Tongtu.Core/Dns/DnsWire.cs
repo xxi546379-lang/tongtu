@@ -129,7 +129,10 @@ public static class DnsWire
 
         if (usable.Length == 0 && rcode == 0)
         {
-            rcode = 3; // NXDOMAIN：目标族没有可用地址
+            // 名字本身没解析出任何地址 → NXDOMAIN；
+            // 解析到了、只是没有请求的那一族地址（典型：命中域名只有 A，客户端问 AAAA）→ NODATA（NOERROR+0 条），
+            // 用 NXDOMAIN 会让部分客户端把「这个域名的 AAAA 不存在」当成「域名不存在」，IPv6 优先栈直接放弃。
+            rcode = answers.Count == 0 ? (byte)3 : (byte)0;
         }
 
         U16(id);

@@ -119,6 +119,20 @@ public sealed class BranchC23_LocalDnsTests
     }
 
     [Fact]
+    public async Task Aaaa_Query_When_Only_Avaialable_A_Returns_NoData_Not_NxDomain()
+    {
+        var handler = NewHandler(
+            _ => true,
+            (_, _) => Task.FromResult<IReadOnlyList<IPAddress>>(new[] { IPAddress.Parse("140.82.112.3") }));
+
+        var response = await handler.HandleAsync(BuildQuery("github.com", DnsWire.TypeAaaa), CancellationToken.None);
+
+        Assert.NotNull(response);
+        Assert.Equal(0, response![3] & 0x0F);                                  // NOERROR
+        Assert.Equal(0, BinaryPrimitives.ReadUInt16BigEndian(response.AsSpan(6, 2))); // ANCOUNT=0
+    }
+
+    [Fact]
     public async Task Empty_Resolution_Returns_NxDomain_Instead_Of_Empty_Answer()
     {
         var handler = NewHandler(
