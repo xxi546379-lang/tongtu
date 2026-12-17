@@ -56,14 +56,6 @@ public sealed class TrafficChart : Control
         var gridColor = Resolve("BorderBrush", DefaultGrid);
         var textColor = Resolve("Ink3", DefaultText);
 
-        var gridPen = new Pen(new SolidColorBrush(gridColor), 1);
-        const int rows = 4;
-        for (var i = 0; i <= rows; i++)
-        {
-            var y = height * i / rows;
-            context.DrawLine(gridPen, new Point(0, y), new Point(width, y));
-        }
-
         var max = 0d;
         var hasData = false;
         foreach (var value in upload)
@@ -103,6 +95,21 @@ public sealed class TrafficChart : Control
             max *= 1.15;
         }
 
+        if (!hasData && !ShowLabels)
+        {
+            // 迷你图（延迟缩略）没有采样时不画：空网格/空直线会被误读成已有一条数据
+            return;
+        }
+
+        var gridPen = new Pen(new SolidColorBrush(gridColor), 1);
+        const int rows = 4;
+        for (var i = 0; i <= rows; i++)
+        {
+            var y = height * i / rows;
+            context.DrawLine(gridPen, new Point(0, y), new Point(width, y));
+        }
+
+        // 没有任何流量时，量程只用来画网格，刻度一律显示 0；
         DrawSeries(context, upload, max, width, height, uploadColor);
         DrawSeries(context, download, max, width, height, downloadColor);
 

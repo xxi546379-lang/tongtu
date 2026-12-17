@@ -60,6 +60,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     // 证书安装重入闸门：与 Core 侧单飞闸门配合，避免并发两次 certutil。
     private bool installCaBusy;
     private bool autoInspection;
+    private bool localDnsEnabled;
     private bool autoStart;
     private bool inspectionRunning;
     private bool isRunning;
@@ -362,6 +363,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             else
             {
                 _ = runtime.Inspection.StopAsync();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 本地 DNS 接管开关。默认关闭：把系统 DNS 指到 127.0.0.1 属于改动系统网络设置，
+    /// 必须由用户主动打开；打开后应用自带的 DoH/DoT、IPv6 优先也能被 hosts 方案之外覆盖。
+    /// </summary>
+    public bool LocalDnsEnabled
+    {
+        get => localDnsEnabled;
+        set
+        {
+            if (!SetField(ref localDnsEnabled, value))
+            {
+                return;
+            }
+
+            runtime.Options.EnableLocalDns = value;
+            if (!ConfigLoader.Save(runtime.Options))
+            {
+                runtime.Log.Warn("本地 DNS 开关写入配置失败：重启后可能回到上次状态");
+            }
+
+            if (value)
+            {
+                if (runtime.Server.IsRunning)
+                {
+                    runtime.LocalDns.Start();
+                }
+            }
+            else
+            {
+                runtime.LocalDns.Stop();
             }
         }
     }
@@ -748,6 +783,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         autoInspection = runtime.Options.EnableInspection;
+        localDnsEnabled = runtime.Options.EnableLocalDns;
         connectEnabled = runtime.Options.EnableConnectProxy;
         updateFeedInput = runtime.Options.UpdateFeedUrl ?? string.Empty;
 
@@ -829,6 +865,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         busy = true;
         runtime.Options.EnableInspection = AutoInspectionEnabled;
+        runtime.Options.EnableLocalDns = LocalDnsEnabled;
         StatusText = "正在启动代理...";
         AppSession.Stage("启动代理服务");
         try

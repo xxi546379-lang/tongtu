@@ -9,15 +9,16 @@
       <ResourceDictionary.ThemeDictionaries>
 
         <ResourceDictionary x:Key="Dark">
-          <SolidColorBrush x:Key="Bg" Color="#12151A" />
-          <SolidColorBrush x:Key="Sidebar" Color="#0E1116" />
-          <SolidColorBrush x:Key="Card" Color="#1D222A" />
-          <SolidColorBrush x:Key="Panel2" Color="#272E38" />
-          <SolidColorBrush x:Key="Hover" Color="#222833" />
-          <SolidColorBrush x:Key="BorderBrush" Color="#1AFFFFFF" />
-          <SolidColorBrush x:Key="Ink1" Color="#F2F4F7" />
-          <SolidColorBrush x:Key="Ink2" Color="#B9C1CC" />
-          <SolidColorBrush x:Key="Ink3" Color="#8A94A3" />
+          <SolidColorBrush x:Key="Bg" Color="#101318" />
+          <SolidColorBrush x:Key="Sidebar" Color="#0B0E12" />
+          <SolidColorBrush x:Key="Card" Color="#181D24" />
+          <SolidColorBrush x:Key="Panel2" Color="#222932" />
+          <SolidColorBrush x:Key="Hover" Color="#20262F" />
+          <SolidColorBrush x:Key="BorderBrush" Color="#1FFFFFFF" />
+          <SolidColorBrush x:Key="Ink1" Color="#F2F5F9" />
+          <SolidColorBrush x:Key="Ink2" Color="#A7B0BE" />
+          <SolidColorBrush x:Key="Ink3" Color="#6E7787" />
+          <SolidColorBrush x:Key="ScoreArc" Color="#EAF0F7" />
           <SolidColorBrush x:Key="Accent" Color="#2FD3C5" />
           <SolidColorBrush x:Key="AccentSoft" Color="#242FD3C5" />
           <SolidColorBrush x:Key="OnAccent" Color="#07211E" />
@@ -36,15 +37,16 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="Bg" Color="#F4F5F7" />
+          <SolidColorBrush x:Key="Bg" Color="#F6F7F9" />
           <SolidColorBrush x:Key="Sidebar" Color="#FFFFFF" />
           <SolidColorBrush x:Key="Card" Color="#FFFFFF" />
-          <SolidColorBrush x:Key="Panel2" Color="#EFF1F4" />
-          <SolidColorBrush x:Key="Hover" Color="#F0F2F5" />
-          <SolidColorBrush x:Key="BorderBrush" Color="#1412161A" />
-          <SolidColorBrush x:Key="Ink1" Color="#14171C" />
-          <SolidColorBrush x:Key="Ink2" Color="#4A5361" />
-          <SolidColorBrush x:Key="Ink3" Color="#79828F" />
+          <SolidColorBrush x:Key="Panel2" Color="#EEF0F3" />
+          <SolidColorBrush x:Key="Hover" Color="#F1F2F5" />
+          <SolidColorBrush x:Key="BorderBrush" Color="#1A12161A" />
+          <SolidColorBrush x:Key="Ink1" Color="#0F1319" />
+          <SolidColorBrush x:Key="Ink2" Color="#48505C" />
+          <SolidColorBrush x:Key="Ink3" Color="#77808D" />
+          <SolidColorBrush x:Key="ScoreArc" Color="#1A2028" />
           <SolidColorBrush x:Key="Accent" Color="#0E8C82" />
           <SolidColorBrush x:Key="AccentSoft" Color="#1A0E8C82" />
           <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF" />
@@ -106,13 +108,14 @@
     </Style>
     <Style Selector="TextBlock.big">
       <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
-      <Setter Property="FontSize" Value="50" />
+      <Setter Property="FontSize" Value="58" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
-      <Setter Property="LineHeight" Value="52" />
+      <Setter Property="LineHeight" Value="60" />
+      <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="TextBlock.value">
       <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
-      <Setter Property="FontSize" Value="22" />
+      <Setter Property="FontSize" Value="24" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
     </Style>
     <Style Selector="TextBlock.value.ok">
@@ -147,19 +150,22 @@
     </Style>
 
     <!-- 卡片 -->
+    <!-- 卡片：去掉描边，层级交给留白与底色差 -->
     <Style Selector="Border.card">
       <Setter Property="Background" Value="{DynamicResource Card}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="12" />
-      <Setter Property="Padding" Value="18" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="14" />
+      <Setter Property="Padding" Value="20" />
     </Style>
     <Style Selector="Border.tile">
-      <Setter Property="Background" Value="{DynamicResource Card}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="12" />
-      <Setter Property="Padding" Value="16,14" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Padding" Value="0" />
+    </Style>
+    <!-- 细分隔线：竖线放在 KPI 之间，代替卡片框 -->
+    <Style Selector="Border.rule">
+      <Setter Property="Background" Value="{DynamicResource BorderBrush}" />
     </Style>
     <Style Selector="Border.pill">
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
