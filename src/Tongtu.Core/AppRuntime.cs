@@ -471,6 +471,8 @@ public sealed class AppRuntime : IAsyncDisposable
         }
 
         var done = 0;
+        // 预热是「主动试连」，连不上属常态：期间把连接失败降级为明细，避免每次启动都刷一片黄色 WARN
+        using var quiet = Log.QuietConnectFailures();
         await Parallel.ForEachAsync(
             targets,
             new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = cancellationToken },
@@ -486,7 +488,8 @@ public sealed class AppRuntime : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn($"预热 {host} 失败：{ex.Message}");
+                    // 同样是「试连失败」，放在明细里即可
+                    Log.Detail($"预热 {host} 失败：{ex.Message}");
                 }
             });
 

@@ -50,7 +50,37 @@ public sealed class LogBus
     public void Detail(string message) => Write("DEBUG", message);
 
     /// <summary>记录一条连接链路失败，落到连接失败日志。</summary>
-    public void ConnectFail(string message) => Write("WARN", message, LogCategory.Connect);
+    public void ConnectFail(string message) =>
+        Write(Volatile.Read(ref quietDepth) > 0 ? "DEBUG" : "WARN", message, LogCategory.Connect);
+
+    /// <summary>
+    /// 预热阶段降噪：后台预热会主动拿一批域名挨个试连，连不上是常态（16 个目标里
+    /// githubstatus.com、release-assets 经常整组超时）。这些失败若按 WARN 进「关键事件」，
+    /// 用户每次启动都会看到一片黄，把真正的故障淹掉。预热期间降级为明细。
+    /// </summary>
+    public IDisposable QuietConnectFailures() => new QuietScope(this);
+
+    private int quietDepth;
+
+    private sealed class QuietScope : IDisposable
+    {
+        private readonly LogBus bus;
+        private int disposed;
+
+        public QuietScope(LogBus bus)
+        {
+            this.bus = bus;
+            Interlocked.Increment(ref bus.quietDepth);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                Interlocked.Decrement(ref bus.quietDepth);
+            }
+        }
+    }
 
     /// <summary>记录一条程序自身故障，落到故障日志。</summary>
     public void Fault(string message, Exception? exception = null)
