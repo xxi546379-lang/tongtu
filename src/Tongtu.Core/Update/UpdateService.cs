@@ -460,6 +460,10 @@ public sealed class UpdateService : IDisposable
 
         var failures = new List<string>();
 
+        // 去重：用户在配置里把同一个镜像写了两次（或写了自己的 gh-proxy 地址与内置默认重复）时，
+        // 后面按 URL 建字典会直接抛「已添加相同键的项」，整个更新在这行失败。
+        attempts = attempts.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
         // 多源先测速再下：直连 GitHub 资产常常只有几 KB/s，排第一会把 45 秒的慢速窗口
         // 白白耗掉；而镜像之间速度也可能差几倍（实测同一天 gh-proxy 34 KB/s、ghfast 23 KB/s）。
         // 每个源各读 256 KB 计时，按吞吐从高到低排，第一个就用最快的。
@@ -507,7 +511,8 @@ public sealed class UpdateService : IDisposable
     internal static IEnumerable<string> OrderBySpeed(
         IReadOnlyList<string> urls,
         IReadOnlyDictionary<string, double> speeds) =>
-        urls.OrderByDescending(url => speeds.TryGetValue(url, out var speed) ? speed : 0);
+        urls.OrderByDescending(url => speeds.TryGetValue(url, out var speed) ? speed : 0)
+            .ToList();
 
     /// <summary>并行探测各源吞吐（字节/秒）。探测失败返回 0，源仍然会作为后备被尝试。</summary>
     private async Task<Dictionary<string, double>> ProbeAllAsync(
@@ -521,7 +526,10 @@ public sealed class UpdateService : IDisposable
         });
 
         var results = await Task.WhenAll(tasks);
-        return results.ToDictionary(item => item.url, item => item.speed);
+        // 理论上已去重；这里仍按分组取第一个，避免任何残留重复把更新流程炸掉
+        return results
+            .GroupBy(item => item.url, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First().speed, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -193,6 +193,40 @@ public sealed class BranchW12_UpdateMirrorTests
     }
 
     [Fact]
+    public async Task DuplicateMirrorEntries_DoNotBreakDownload()
+    {
+        // 用户把同一个镜像写了两次（或与内置默认重复）时，曾经会在按 URL 建字典那一步抛
+        // 「已添加相同键的项」，整个更新直接失败。
+        var handler = new StubHandler(request =>
+            request.RequestUri!.ToString().StartsWith("https://mirror.example/", StringComparison.Ordinal)
+                ? Ok(Payload)
+                : Status(HttpStatusCode.ServiceUnavailable));
+
+        var workDir = NewWorkDir();
+        try
+        {
+            using var service = new UpdateService(workDir, handler)
+            {
+                Mirrors = ["https://mirror.example/", "https://mirror.example/"],
+            };
+
+            var path = await service.DownloadAsync(Package(GithubUrl, Sha256Of(Payload)));
+
+            Assert.Equal(Payload, await File.ReadAllBytesAsync(path));
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(workDir, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    [Fact]
     public void OrderBySpeed_PutsFastestFirst_AndKeepsOriginalOrderOnTie()
     {
         var direct = "https://github.com/o/r/releases/download/v1/a.zip";
