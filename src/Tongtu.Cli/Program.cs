@@ -222,6 +222,13 @@ static UpdatePackage? PickPackageForThisMachine(IReadOnlyList<UpdatePackage> pac
         ?? packages.FirstOrDefault(package => !package.Name.Contains("universal", StringComparison.OrdinalIgnoreCase))
         ?? packages[0];
 }
+
+/// <summary>
+/// 自检/巡检行尾备注：证书名覆盖不到该域名时明确标出来（运行期是靠 RelaxNameCheck 放行的）。
+/// </summary>
+static string MismatchNote(ProbeResult result) =>
+    result.NameMismatch ? "  !证书名不符（按配置放行）" : string.Empty;
+
 if (args.Contains("--resolve"))
 {
     // 排障入口：同一域名分别走 DoH、传统 DNS、系统 DNS，
@@ -470,7 +477,7 @@ static async Task<int> RunSelfTestAsync(AppRuntime runtime)
         if (best is not null)
         {
             success++;
-            Console.WriteLine($"✓ {host,-40} {best.Address,-16} {best.ConnectMs,5}ms  {best.Subject}");
+            Console.WriteLine($"✓ {host,-40} {best.Address,-16} {best.ConnectMs,5}ms  {best.Subject}{MismatchNote(best)}");
         }
         else
         {
@@ -491,7 +498,7 @@ static async Task<int> RunInspectionAsync(AppRuntime runtime)
     {
         if (result.TlsOk)
         {
-            Console.WriteLine($"✓ {result.Host,-40} {result.Address,-16} {result.ConnectMs,5}ms  {result.Subject}");
+            Console.WriteLine($"✓ {result.Host,-40} {result.Address,-16} {result.ConnectMs,5}ms  {result.Subject}{MismatchNote(result)}");
         }
         else
         {
@@ -652,4 +659,5 @@ static void AppendCliFault(string dataRoot, string label, Exception? ex)
         // 故障留痕写不进去不能影响主流程
     }
 }
+
 

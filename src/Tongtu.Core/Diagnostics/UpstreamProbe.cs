@@ -21,7 +21,10 @@ public sealed record ProbeResult(
     // 这样界面上的延迟口径保持不变，而「正常」同时意味着数据面已验证。
     int? HttpMs = null,
     // ScoreMs：延迟 + 稳定性惩罚。选路按它排序，界面仍显示 ConnectMs。
-    int? ScoreMs = null);
+    int? ScoreMs = null,
+    // NameMismatch：TLS 通了，但证书 SAN 不覆盖该域名（GitHub 边缘常见的错名证书）。
+    // 运行期按 RelaxNameCheck 放行，自检输出要标注，避免「✓ + 错名 CN」被当成证书正常。
+    bool NameMismatch = false);
 
 /// <summary>
 /// 探测抽象，便于巡检使用替身做无网络测试。
@@ -129,13 +132,26 @@ public sealed class UpstreamProbe : IUpstreamProbe
 
             using var network = new NetworkStream(socket, ownsSocket: false);
             using var ssl = new SslStream(network, leaveInnerStreamOpen: false);
+
+            // TLS 通了不等于证书名对得上：GitHub 边缘常给 objects/raw 返回 *.github.io / *.githubassets.com
+            // 这类错名证书，运行期靠 RelaxNameCheck 放行。这里把「名不符」记下来，自检输出要如实标注，
+            // 否则用户看到 ✓ 会以为证书链名匹配。
+            var nameMismatch = false;
             await ssl.AuthenticateAsClientAsync(
                 new SslClientAuthenticationOptions
                 {
                     TargetHost = UpstreamConnector.GetTargetHost(host, config, candidate.Address),
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                        SslCertificateValidator.Validate(host, config, certificate, errors),
+                    {
+                        if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None
+                            && !SslCertificateValidator.NameMatchesCertificate(host, certificate))
+                        {
+                            nameMismatch = true;
+                        }
+
+                        return SslCertificateValidator.Validate(host, config, certificate, errors);
+                    },
                 },
                 timeoutSource.Token).ConfigureAwait(false);
 
@@ -146,7 +162,7 @@ public sealed class UpstreamProbe : IUpstreamProbe
             await resolver.MarkValidatedAsync(host, candidate.Address, connectMs).ConfigureAwait(false);
             reliability.Record(candidate.Address, success: true);
             var score = reliability.Score(candidate.Address, connectMs);
-            return new ProbeResult(host, candidate.Address.ToString(), connectMs, true, ssl.RemoteCertificate?.Subject, null, httpMs, score);
+            return new ProbeResult(host, candidate.Address.ToString(), connectMs, true, ssl.RemoteCertificate?.Subject, null, httpMs, score, nameMismatch);
         }
         catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {

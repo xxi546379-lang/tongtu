@@ -50,8 +50,12 @@ public static class SslCertificateValidator
         return NameMatchesCertificate(host, certificate);
     }
 
-    /// <summary>证书 SAN 是否覆盖该域名（IP 字面量只认 IP SAN）。</summary>
-    private static bool NameMatchesCertificate(string host, X509Certificate? certificate)
+    /// <summary>
+    /// 证书 SAN 是否覆盖该域名（IP 字面量只认 IP SAN）。
+    /// 对外暴露是为了让自检/巡检如实标注「TLS 通了但证书名对不上」，
+    /// 否则用户看到 CN=*.github.io 通过 objects.githubusercontent.com 会以为证书是好的。
+    /// </summary>
+    public static bool NameMatchesCertificate(string host, X509Certificate? certificate)
     {
         var normalizedHost = NormalizeHost(host);
         if (normalizedHost.Length == 0)
