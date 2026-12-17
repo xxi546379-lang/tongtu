@@ -69,6 +69,38 @@ if (args.Length > 0 && valueFlags.Contains(args[^1]))
     return 2;
 }
 
+// 未知开关必须报错：拼错一个字母（如 --htps-port）时旧逻辑会静默忽略，
+// 程序照常按默认配置运行，用户以为改成功、自动化也拿不到失败信号。
+var knownFlags = new HashSet<string>(StringComparer.Ordinal)
+{
+    "--version", "-v", "--help", "-h", "--runtime-id", "--selftest", "--inspect", "--serve",
+    "--apply-hosts", "--restore-hosts", "--install-ca", "--clean-certs", "--resolve",
+    "--check-update", "--download-update", "--config", "--http-port", "--https-port",
+    "--ssh-port", "--ssh443-port", "--https-backend-port", "--sniff-timeout", "--git-port",
+    "--inspect-interval", "--connect-port", "--enable-ssh443", "--enable-connect",
+    "--disable-ssh", "--enable-git", "--verbose",
+};
+for (var i = 0; i < args.Length; i++)
+{
+    var arg = args[i];
+    if (!arg.StartsWith('-'))
+    {
+        continue;
+    }
+
+    if (!knownFlags.Contains(arg))
+    {
+        Console.WriteLine($"未知参数：{arg}。用 --help 查看用法。");
+        return 2;
+    }
+
+    // 跳过需要取值的开关后面那个 token（可能是路径、URL，甚至负数端口）。
+    if (valueFlags.Contains(arg) || arg == "--check-update")
+    {
+        i++;
+    }
+}
+
 if (args.Contains("--runtime-id"))
 {
     Console.WriteLine(PlatformDetector.CurrentRuntimeId);

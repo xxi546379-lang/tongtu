@@ -281,6 +281,29 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     cancellationToken);
                 log.Detail($"CONNECT {remote} {host}:{port} -> {target}");
 
+                // 22/9418 不是 TLS，不能等客户端首字节：SSH 服务端会先发 banner，
+                // 客户端收到后才发标识，等 clientFirst 会让双方互等，banner 永远到不了客户端。
+                if (port is not (443 or 80))
+                {
+                    var rawUpstream = upstream.GetStream();
+                    var rawForward = PumpAsync(stream, rawUpstream, cancellationToken, upload: true);
+                    var rawBackward = PumpAsync(rawUpstream, stream, cancellationToken, UpstreamIdleTimeout, upload: false);
+                    await TunnelDrain.AwaitAsync(rawForward, rawBackward, upstream.Client, client.Client);
+                    client.Close();
+                    upstream.Close();
+
+                    try
+                    {
+                        await Task.WhenAll(rawForward, rawBackward);
+                    }
+                    catch (Exception)
+                    {
+                        // 任一方向关闭后另一端被取消属于正常现象
+                    }
+
+                    return;
+                }
+
                 // 先 Peek 不消费：裸隧道失败改走 MITM 时，ClientHello 仍留在套接字里可直接交给 SslStream。
                 var clientFirst = await PeekFirstChunkAsync(client, ClientFirstByteTimeout, cancellationToken);
                 if (clientFirst is null)
