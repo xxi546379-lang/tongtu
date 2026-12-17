@@ -45,6 +45,14 @@ public sealed class CertService : IDisposable
     private readonly Lazy<X509Certificate2> intermediatePublic;
 
     private readonly object cacheGate = new();
+
+    /// <summary>
+    /// 构建证书链的串行闸门。Linux/OpenSSL 下多个线程同时调
+    /// <c>SslStreamCertificateContext.Create</c> 会在 <c>OpenSslX509ChainProcessor.FindFirstChain</c>
+    /// 里抛 NullReferenceException（CI 在 ubuntu-latest 上实测到），
+    /// 一次并发就足以让某个 HTTPS 握手直接失败；构建一次只要几毫秒，串行化代价可以忽略。
+    /// </summary>
+    private readonly object chainGate = new();
     private readonly Dictionary<string, LinkedListNode<CachedCert>> cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CachedCert> cacheOrder = new();
     private readonly ConcurrentQueue<(DateTimeOffset Due, X509Certificate2 Certificate)> pendingDisposals = new();
@@ -326,20 +334,54 @@ public sealed class CertService : IDisposable
         // 表现为 SslStreamCertificateContext.Create 抛 "unknown chain building error"，
         // 后果是所有 HTTPS MITM 握手全挂。这里显式声明只信任自己的根。
         SslStreamCertificateContext context;
+        lock (chainGate)
+        {
+            context = BuildContext(domain, certificate, chain);
+        }
+
+        return new CachedCert(domain, certificate, context);
+    }
+
+    /// <summary>
+    /// 先在自定义信任下构建链，失败退回系统信任，再失败重试一次。
+    /// 任何异常都不能漏出去：调用方在握手路径上，抛出去就是一条连接被重置。
+    /// </summary>
+    private SslStreamCertificateContext BuildContext(
+        string domain,
+        X509Certificate2 certificate,
+        X509Certificate2Collection chain)
+    {
         try
         {
             var trust = SslCertificateTrust.CreateForX509Collection(
                 new X509Certificate2Collection(rootPublic.Value),
                 sendTrustInHandshake: false);
-            context = SslStreamCertificateContext.Create(certificate, chain, offline: true, trust: trust);
+            return SslStreamCertificateContext.Create(certificate, chain, offline: true, trust: trust);
         }
-        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or ArgumentException)
+        catch (Exception ex)
         {
+            // Linux/OpenSSL 并发构建链时实测会抛 NullReferenceException，
+            // 这里不能只接 CryptographicException，否则异常直接冒到握手层。
             log.Warn($"为 {domain} 按自定义信任构建证书上下文失败，退回默认信任：{ex.Message}");
-            context = SslStreamCertificateContext.Create(certificate, chain, offline: true);
         }
 
-        return new CachedCert(domain, certificate, context);
+        Exception? last = null;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                return SslStreamCertificateContext.Create(certificate, chain, offline: true);
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+            }
+        }
+
+        certificate.Dispose();
+        throw new CryptographicException(
+            $"为 {domain} 构建证书上下文失败（已重试）：{last?.Message}",
+            last);
     }
 
     private static string Normalize(string domain)
