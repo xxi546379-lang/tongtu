@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -62,10 +63,59 @@ public sealed class UpdateService : IDisposable
     private readonly HttpClient http;
     private readonly string workDirectory;
 
-    public UpdateService(string workDirectory)
+    /// <summary>
+    /// 内置公共镜像前缀。实测国内直连 release-assets / objects 只有几 KB/s～几十 KB/s，
+    /// 155 MB 的包要下几小时，用户等于拿不到更新；同一 URL 经镜像通常几分钟内下完。
+    /// 镜像不可信，所以只在清单带 SHA256 时才用，并且下载后必须校验通过才落盘。
+    /// </summary>
+    public static readonly string[] DefaultMirrors =
+    [
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+    ];
+
+    /// <summary>是否允许镜像回退。默认允许；关掉后只走原始地址。</summary>
+    public bool UseMirrors { get; set; } = true;
+
+    /// <summary>镜像前缀列表，默认 <see cref="DefaultMirrors"/>。</summary>
+    public string[] Mirrors { get; set; } = DefaultMirrors;
+
+    /// <summary>最近一次成功下载实际使用的地址。与 <see cref="UpdatePackage.Url"/> 不同即走了镜像。</summary>
+    public string? LastDownloadUrl { get; private set; }
+
+    /// <summary>建连 + 拿到响应头的上限。镜像排队时会很久不响应，不能让用户干等。</summary>
+    private static readonly TimeSpan ResponseHeadTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>连续多久没有新字节就换源。慢但持续的下载不受影响。</summary>
+    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// 按当前机器挑安装包。清单第一条往往是 466 MB 的 universal 包，
+    /// GUI/CLI 若直接取第一个，只想升级的人要多下 4 倍体积（实测界面版就是这样下的）。
+    /// 这里优先本机 RID，其次非 CLI 的 win-x64 包，最后才退到非 universal 包。
+    /// </summary>
+    public static UpdatePackage? PickPackageForCurrentMachine(IReadOnlyList<UpdatePackage> packages)
+    {
+        if (packages.Count == 0)
+        {
+            return null;
+        }
+
+        var rid = RuntimeInformation.RuntimeIdentifier;
+        return packages.FirstOrDefault(package => package.Name.Contains(rid, StringComparison.OrdinalIgnoreCase))
+            ?? packages.FirstOrDefault(package =>
+                package.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)
+                && !package.Name.Contains("cli-", StringComparison.OrdinalIgnoreCase))
+            ?? packages.FirstOrDefault(package => !package.Name.Contains("universal", StringComparison.OrdinalIgnoreCase))
+            ?? packages[0];
+    }
+
+    public UpdateService(string workDirectory, HttpMessageHandler? handler = null)
     {
         this.workDirectory = workDirectory;
-        http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        http = handler is null
+            ? new HttpClient { Timeout = TimeSpan.FromMinutes(10) }
+            : new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
         // 更新清单与安装包来自发布端，带上 UA 便于服务端统计与排查。
         http.DefaultRequestHeaders.UserAgent.ParseAdd("Tongtu-Updater/1.0");
     }
@@ -338,6 +388,8 @@ public sealed class UpdateService : IDisposable
     /// <summary>
     /// 下载安装包到工作目录，边下边算 SHA256。
     /// 校验不通过时删除文件并抛异常，绝不把不可信的包交给安装流程。
+    /// 原始地址过慢（国内常见）或失败时，按 <see cref="Mirrors"/> 依次回退；
+    /// 镜像只有在清单带 SHA256 时才会被使用，且同样必须校验通过。
     /// </summary>
     public async Task<string> DownloadAsync(
         UpdatePackage package,
@@ -351,61 +403,150 @@ public sealed class UpdateService : IDisposable
 
         // 每次都重新下，避免残留的旧包被当成新包安装
         TryDelete(targetPath);
+        LastDownloadUrl = null;
 
-        try
+        var hasHash = !string.IsNullOrWhiteSpace(package.Sha256);
+        var attempts = new List<string> { package.Url };
+        if (UseMirrors && hasHash && IsGithubAssetUrl(package.Url))
         {
-            using var response = await http.GetAsync(package.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            response.EnsureSuccessStatusCode();
-
-            var total = response.Content.Headers.ContentLength ?? package.Size;
-            string? hashError = null;
-
-            await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
-            await using (var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var sha = SHA256.Create())
-            await using (var crypto = new CryptoStream(target, sha, CryptoStreamMode.Write))
+            foreach (var mirror in Mirrors ?? [])
             {
-                var buffer = new byte[81920];
-                long received = 0;
-                int read;
-                while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+                var prefix = mirror?.Trim();
+                if (string.IsNullOrEmpty(prefix))
                 {
-                    await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                    received += read;
-                    if (total > 0 && progress is not null)
+                    continue;
+                }
+
+                attempts.Add(prefix.TrimEnd('/') + "/" + package.Url);
+            }
+        }
+
+        var failures = new List<string>();
+        foreach (var url in attempts)
+        {
+            try
+            {
+                await DownloadSingleAsync(url, targetPath, package, progress, cancellationToken);
+                LastDownloadUrl = url;
+                progress?.Report(1);
+                return targetPath;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                TryDelete(targetPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 中途断网 / 连接中断 / 流读取失败 / 校验不过：清理半截文件，
+                // 避免下次更新把残包当新包校验，然后换下一个源。
+                TryDelete(targetPath);
+                failures.Add($"{HostOf(url)}：{ex.Message}");
+            }
+        }
+
+        throw new InvalidOperationException(
+            "所有下载源均失败 —— " + string.Join("；", failures));
+    }
+
+    /// <summary>单源下载：流式落盘 + 边算 SHA256 + 慢速中止。</summary>
+    private async Task DownloadSingleAsync(
+        string url,
+        string targetPath,
+        UpdatePackage package,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
+    {
+        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .WaitAsync(ResponseHeadTimeout, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        var total = response.Content.Headers.ContentLength ?? package.Size;
+        var clock = Stopwatch.StartNew();
+        var reported = 0d;
+        string? hashError = null;
+
+        // 无数据看门狗：镜像/上游常常建连成功却迟迟不吐数据（实测 gh-proxy 对小包快、
+        // 对 466 MB 的包直接挂住），而 HttpClient.Timeout 要 10 分钟才抛。
+        // 每次读到数据就把计时重新压到 StallTimeout，超过这个时间还没有新字节就换源。
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        stall.CancelAfter(StallTimeout);
+
+        await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
+        await using (var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var sha = SHA256.Create())
+        await using (var crypto = new CryptoStream(target, sha, CryptoStreamMode.Write))
+        {
+            var buffer = new byte[81920];
+            long received = 0;
+            int read;
+            while (true)
+            {
+                try
+                {
+                    read = await source.ReadAsync(buffer, stall.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"{(int)StallTimeout.TotalSeconds} 秒没有收到新数据（已收 {received / 1024d / 1024d:F1} MB），已放弃该源");
+                }
+
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                stall.CancelAfter(StallTimeout);
+                await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                received += read;
+                if (total > 0 && progress is not null)
+                {
+                    // 换源时进度会从头算，用单调递增避免界面上的百分比倒退。
+                    var fraction = Math.Clamp((double)received / total, 0, 1);
+                    if (fraction > reported)
                     {
-                        progress.Report(Math.Clamp((double)received / total, 0, 1));
+                        reported = fraction;
+                        progress.Report(fraction);
                     }
                 }
 
-                await crypto.FlushFinalBlockAsync(cancellationToken);
-
-                var actual = Convert.ToHexString(sha.Hash ?? []);
-                if (!string.IsNullOrWhiteSpace(package.Sha256) &&
-                    !string.Equals(actual, package.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                // 慢速中止：20 秒后仍低于 120 KB/s 就换下一个源。
+                // 实测直连 GitHub 资产主机只有 6 KB/s（155 MB 要 7 小时），
+                // 干等下去不如把机会让给镜像；镜像都慢时最终会明确报「所有源失败」。
+                if (clock.Elapsed.TotalSeconds >= 20 && received / clock.Elapsed.TotalSeconds < 120_000)
                 {
-                    // 只记录，删除动作必须放到 using 之外：此处 FileStream 尚未释放，
-                    // 直接删会抛 "file is being used by another process"，脏包留在磁盘上导致后续更新永久失败。
-                    hashError = $"安装包校验失败：期望 {package.Sha256}，实际 {actual}。";
+                    throw new TimeoutException(
+                        $"下载过慢（{received / 1024d / clock.Elapsed.TotalSeconds:F0} KB/s），已放弃该源");
                 }
             }
 
-            if (hashError is not null)
+            await crypto.FlushFinalBlockAsync(cancellationToken);
+
+            var actual = Convert.ToHexString(sha.Hash ?? []);
+            if (!string.IsNullOrWhiteSpace(package.Sha256) &&
+                !string.Equals(actual, package.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                TryDelete(targetPath);
-                throw new InvalidDataException(hashError + "已删除下载文件。");
+                // 只记录，删除动作必须放到 using 之外：此处 FileStream 尚未释放，
+                // 直接删会抛 "file is being used by another process"，脏包留在磁盘上导致后续更新永久失败。
+                hashError = $"安装包校验失败：期望 {package.Sha256}，实际 {actual}。";
             }
         }
-        catch
-        {
-            // 中途断网 / 连接中断 / 流读取失败：清理半截文件，避免下次更新把残包当新包校验。
-            TryDelete(targetPath);
-            throw;
-        }
 
-        progress?.Report(1);
-        return targetPath;
+        if (hashError is not null)
+        {
+            throw new InvalidDataException(hashError + "已删除下载文件。");
+        }
     }
+
+    /// <summary>只有 GitHub 资产主机上的地址才拼镜像前缀，用户自建清单里的地址原样使用。</summary>
+    private static bool IsGithubAssetUrl(string url) =>
+        url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase)
+        || url.StartsWith("https://objects.githubusercontent.com/", StringComparison.OrdinalIgnoreCase)
+        || url.StartsWith("https://release-assets.githubusercontent.com/", StringComparison.OrdinalIgnoreCase);
+
+    private static string HostOf(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : url;
 
     /// <summary>
     /// 解压到暂存目录。返回暂存目录路径。

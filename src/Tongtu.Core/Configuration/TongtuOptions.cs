@@ -167,6 +167,16 @@ public sealed class TongtuOptions
     /// </summary>
     public string? UpdateFeedUrl { get; set; }
 
+    /// <summary>
+    /// 下载更新包时是否允许经公共镜像回退。国内直连 GitHub 资产主机常年只有几十 KB/s，
+    /// 大包实际下不完；镜像只用来「取同一个 URL 的字节」，内容仍以清单 SHA256 为准，
+    /// 校验不过直接丢弃，不会安装。关闭后只走原始地址。
+    /// </summary>
+    public bool UpdateUseMirrors { get; set; } = true;
+
+    /// <summary>自定义镜像前缀（如 <c>https://gh-proxy.com/</c>）。为空时使用内置列表。</summary>
+    public string[]? UpdateMirrors { get; set; }
+
     /// <summary>自定义 hosts 文件路径，仅用于测试或特殊环境。</summary>
     public string? HostsPath { get; set; }
 

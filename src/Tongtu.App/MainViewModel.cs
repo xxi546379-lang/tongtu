@@ -1065,12 +1065,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             var workDirectory = Path.Combine(new DataPaths().Root, "update");
-            service = new UpdateService(workDirectory);
+            service = new UpdateService(workDirectory)
+            {
+                UseMirrors = runtime.Options.UpdateUseMirrors,
+            };
+            if (runtime.Options.UpdateMirrors is { Length: > 0 } customMirrors)
+            {
+                service.Mirrors = customMirrors;
+            }
 
             UpdateText = $"检查更新中（当前 v{ProductInfo.VersionLabel}）...";
             var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
 
-            var package = check.Manifest?.Packages.FirstOrDefault();
+            var package = UpdateService.PickPackageForCurrentMachine(check.Manifest?.Packages ?? []);
             var prompt = UpdatePromptStateMachine.Evaluate(new UpdatePromptInput(
                 check,
                 IsSilent: false,
@@ -1115,7 +1122,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 runtime.Log.Warn($"更新源使用明文 http（{feedUri.Host}），清单与安装包在链路上可被替换，建议改成 https");
             }
-            UpdateText = $"发现 v{check.LatestVersion}，开始下载...";
+            UpdateText = $"发现 v{check.LatestVersion}，开始下载 {package!.Name}（直连过慢会自动切镜像）";
 
             // 下载进度回主线程更新界面
             var progress = new Progress<double>(value =>
@@ -1123,6 +1130,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
             var packagePath = await service.DownloadAsync(package!, progress, CancellationToken.None);
             UpdateText = "下载完成，校验通过，正在解压...";
+            if (service.LastDownloadUrl is { } usedUrl &&
+                !string.Equals(usedUrl, package.Url, StringComparison.OrdinalIgnoreCase))
+            {
+                var mirrorHost = Uri.TryCreate(usedUrl, UriKind.Absolute, out var mirrorUri) ? mirrorUri.Host : usedUrl;
+                runtime.Log.Info($"直连过慢，已改用镜像 {mirrorHost} 下载，SHA256 校验通过");
+            }
+
             runtime.Log.Info($"安装包下载完成并通过 SHA256 校验：{packagePath}");
 
             var staging = service.Extract(packagePath);

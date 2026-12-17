@@ -156,7 +156,15 @@ if (args.Contains("--check-update"))
 
     var feedUrl = feedArg ?? options.UpdateFeedUrl ?? string.Empty;
     var workDir = Path.Combine(Path.GetTempPath(), "tongtu-update-check");
-    using var updateService = new UpdateService(workDir);
+    using var updateService = new UpdateService(workDir)
+    {
+        UseMirrors = options.UpdateUseMirrors,
+    };
+    if (options.UpdateMirrors is { Length: > 0 } customMirrors)
+    {
+        updateService.Mirrors = customMirrors;
+    }
+
     var check = await updateService.CheckAsync(feedUrl);
     if (check.Error is not null)
     {
@@ -173,7 +181,7 @@ if (args.Contains("--check-update"))
     // 顺手把安装包下载下来校验 SHA256，用来端到端验证更新链路，不触发安装。
     if (args.Contains("--download-update"))
     {
-        var package = PickPackageForThisMachine(check.Manifest?.Packages ?? []);
+        var package = UpdateService.PickPackageForCurrentMachine(check.Manifest?.Packages ?? []);
         if (package is null)
         {
             Console.WriteLine("清单里没有安装包");
@@ -190,6 +198,13 @@ if (args.Contains("--check-update"))
         try
         {
             var path = await updateService.DownloadAsync(package);
+            var used = updateService.LastDownloadUrl;
+            if (used is not null && !string.Equals(used, package.Url, StringComparison.OrdinalIgnoreCase))
+            {
+                var mirrorHost = Uri.TryCreate(used, UriKind.Absolute, out var mirrorUri) ? mirrorUri.Host : used;
+                Console.WriteLine($"（直连过慢，已改用镜像 {mirrorHost}，SHA256 校验通过）");
+            }
+
             Console.WriteLine($"下载完成：{path}（{new FileInfo(path).Length} 字节）");
             return 0;
         }
@@ -201,26 +216,6 @@ if (args.Contains("--check-update"))
     }
 
     return check.HasUpdate ? 0 : 1;
-}
-
-/// <summary>
-/// 按当前机器挑安装包。以前直接取清单第一个，而第一个往往是 466 MB 的 universal 包，
-/// 只想验一下更新链路的人会被迫下最快的那个大包；这里优先本机 RID、其次非 CLI 包。
-/// </summary>
-static UpdatePackage? PickPackageForThisMachine(IReadOnlyList<UpdatePackage> packages)
-{
-    if (packages.Count == 0)
-    {
-        return null;
-    }
-
-    var rid = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier;
-    return packages.FirstOrDefault(package => package.Name.Contains(rid, StringComparison.OrdinalIgnoreCase))
-        ?? packages.FirstOrDefault(package =>
-            package.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)
-            && !package.Name.Contains("cli-", StringComparison.OrdinalIgnoreCase))
-        ?? packages.FirstOrDefault(package => !package.Name.Contains("universal", StringComparison.OrdinalIgnoreCase))
-        ?? packages[0];
 }
 
 /// <summary>
