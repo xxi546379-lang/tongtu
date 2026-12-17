@@ -102,6 +102,19 @@ public sealed class TongtuOptions
     /// <summary>巡检发现 hosts 条目缺失时是否自动重写。</summary>
     public bool AutoRepairHosts { get; set; } = true;
 
+    /// <summary>
+    /// 是否在本地监听 DNS（默认关闭）。开启后把系统 DNS 指向 127.0.0.1 即可：
+    /// 命中 RouteRules 的域名回优选 IP，其余原样转发上游。
+    /// 这条链路解决 hosts 方案的结构性短板——应用自带 DoH/DoT、或安全软件回写 hosts 时接管不到。
+    /// </summary>
+    public bool EnableLocalDns { get; set; }
+
+    /// <summary>本地 DNS 监听端口（默认 53，仅监听回环地址）。</summary>
+    public int LocalDnsPort { get; set; } = 53;
+
+    /// <summary>未命中规则的域名转发到哪个上游 DNS（纯 UDP，不走 DoH）。</summary>
+    public string LocalDnsUpstream { get; set; } = "223.5.5.5:53";
+
     public string[] DohServers { get; set; } =
     [
         "https://doh.pub/dns-query",

@@ -1,0 +1,217 @@
+using System.Net;
+using System.Net.Sockets;
+using Tongtu.Core.Configuration;
+using Tongtu.Core.Diagnostics;
+using Tongtu.Core.DomainResolve;
+
+namespace Tongtu.Core.LocalDns;
+
+/// <summary>
+/// 本地 DNS 服务：只监听回环地址的 UDP，命中 RouteRules 的域名回优选 IP，其余转发上游。
+///
+/// hosts 方案管不到三类流量：应用自带 DoH/DoT、IPv6 优先、安全软件回写 hosts。
+/// 把系统 DNS 指到 127.0.0.1 就能覆盖这三类，这也是 FastGithub 一直在用的路子。
+/// 默认不启动，配置里显式打开才监听——改 DNS 属于系统网络设置，必须由用户自己决定。
+/// </summary>
+public sealed class LocalDnsServer : IDisposable
+{
+    private static readonly TimeSpan UpstreamTimeout = TimeSpan.FromSeconds(3);
+
+    private readonly TongtuOptions options;
+    private readonly DomainResolver resolver;
+    private readonly DomainRuleTable rules;
+    private readonly LogBus log;
+    private readonly LocalDnsHandler handler;
+    private readonly IPEndPoint upstream;
+
+    private Socket? socket;
+    private CancellationTokenSource? stopSource;
+    private Thread? receiveThread;
+
+    public LocalDnsServer(
+        TongtuOptions options,
+        DomainResolver resolver,
+        DomainRuleTable rules,
+        LogBus log)
+    {
+        this.options = options;
+        this.resolver = resolver;
+        this.rules = rules;
+        this.log = log;
+        upstream = ParseUpstream(options.LocalDnsUpstream);
+        handler = new LocalDnsHandler(
+            name => rules.TryGet(name, out var rule) && rule is not null,
+            ResolveManagedAsync,
+            ForwardAsync);
+    }
+
+    /// <summary>实际监听端口；0 表示没起来。</summary>
+    public int Port => socket is null ? 0 : ((IPEndPoint)socket.LocalEndPoint!).Port;
+
+    public void Start()
+    {
+        
+        if (socket is not null)
+        {
+            return;
+        }
+
+        try
+        {
+            var address = IPAddress.Parse(options.ListenAddress);
+            socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(address, options.LocalDnsPort));
+            stopSource = new CancellationTokenSource();
+            // 独立线程 + 阻塞 ReceiveFrom：本服务只有系统 DNS 的少量查询，
+            // 不需要 async 收包的那点吞吐，阻塞收包在关停时由 socket.Dispose 唤醒，行为更可预测。
+            receiveThread = new Thread(() => ReceiveLoop(socket, stopSource.Token))
+            {
+                IsBackground = true,
+                Name = "tongtu-local-dns",
+            };
+            receiveThread.Start();
+            log.Info($"本地 DNS 已监听 {options.ListenAddress}:{Port}（命中 {rules.Patterns.Count} 条规则，上游 {upstream}）");
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"本地 DNS 启动失败（{options.ListenAddress}:{options.LocalDnsPort}）：{ex.Message.TrimEnd('。', '.')}。可改 LocalDnsPort 避让占用端口。");
+            Stop();
+        }
+    }
+
+    public void Stop()
+    {
+        
+        try
+        {
+            stopSource?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        socket?.Dispose();
+        socket = null;
+
+        stopSource?.Dispose();
+        stopSource = null;
+        receiveThread = null;
+    }
+
+    
+    private void ReceiveLoop(Socket listener, CancellationToken cancellationToken)
+    {
+        var buffer = new byte[1500];
+        EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            int received;
+            try
+            {
+                received = listener.ReceiveFrom(buffer, ref remote);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (SocketException ex)
+            {
+                // 关停时 socket 被 Dispose，可能先收到 OperationAborted/Interrupted
+                if (cancellationToken.IsCancellationRequested || ex.SocketErrorCode == SocketError.OperationAborted)
+                {
+                    return;
+                }
+
+                log.Warn($"本地 DNS 收包失败：{ex.SocketErrorCode}");
+                continue;
+            }
+
+            if (received <= 0)
+            {
+                continue;
+            }
+
+            var query = buffer.AsSpan(0, received).ToArray();
+            var client = remote;
+            _ = RespondAsync(listener, query, client, cancellationToken);
+        }
+    }
+
+    private async Task RespondAsync(Socket listener, byte[] query, EndPoint client, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var response = await handler.HandleAsync(query, cancellationToken);
+            if (response is null)
+            {
+                return;
+            }
+
+            await listener.SendToAsync(response, SocketFlags.None, client, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"本地 DNS 回包失败：{ex.Message}");
+        }
+    }
+
+    private async Task<IReadOnlyList<IPAddress>> ResolveManagedAsync(string host, CancellationToken cancellationToken)
+    {
+        if (!rules.TryGet(host, out var rule) || rule is null)
+        {
+            return Array.Empty<IPAddress>();
+        }
+
+        // 用 443 而不是本地监听端口：DNS 回答的是「客户端接下来要连哪里」，
+        // 上游探测也必须量到真实服务端口，拿 HttpsPort 去测会把候选全判死。
+        var addresses = await resolver.ResolveAsync(host, 443, rule, cancellationToken);
+        return addresses.Select(item => item.Address).ToArray();
+    }
+
+    /// <summary>未命中规则的域名原样转发，保持「本地 DNS 就是个透明代理」的语义。</summary>
+    private async Task<byte[]?> ForwardAsync(byte[] query, CancellationToken cancellationToken)
+    {
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutSource.CancelAfter(UpstreamTimeout);
+        using var udp = new Socket(upstream.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+
+        try
+        {
+            await udp.SendToAsync(query, SocketFlags.None, upstream, timeoutSource.Token);
+            var buffer = new byte[1500];
+            var received = await udp.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), timeoutSource.Token);
+            return buffer.AsSpan(0, received.ReceivedBytes).ToArray();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            log.Detail($"本地 DNS 上游 {upstream} 超时，丢弃该查询");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"本地 DNS 上游 {upstream} 转发失败：{ex.Message}");
+            return null;
+        }
+    }
+
+    private static IPEndPoint ParseUpstream(string value)
+    {
+        var parts = value.Split(':', 2, StringSplitOptions.TrimEntries);
+        if (parts.Length == 2 && IPAddress.TryParse(parts[0], out var address) &&
+            int.TryParse(parts[1], out var port) && port is > 0 and <= 65535)
+        {
+            return new IPEndPoint(address, port);
+        }
+
+        return new IPEndPoint(IPAddress.Parse("223.5.5.5"), 53);
+    }
+
+    public void Dispose() => Stop();
+}

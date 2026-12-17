@@ -360,6 +360,12 @@ public static class ConfigLoader
         options.HttpsBackendPort = ClampPort(options.HttpsBackendPort, 18443);
         options.SshOver443UpstreamPort = ClampPort(options.SshOver443UpstreamPort, 443);
         options.ConnectProxyPort = ClampPort(options.ConnectProxyPort, 38457);
+        options.LocalDnsPort = ClampPort(options.LocalDnsPort, 53);
+        if (string.IsNullOrWhiteSpace(options.LocalDnsUpstream) ||
+            !options.LocalDnsUpstream.Contains(':'))
+        {
+            options.LocalDnsUpstream = "223.5.5.5:53";
+        }
 
         if (options.ProtocolSniffTimeoutMs is < 100 or > 10_000)
         {

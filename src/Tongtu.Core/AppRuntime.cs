@@ -2,6 +2,7 @@ using Tongtu.Core.Bundle;
 using Tongtu.Core.Certs;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
+using Tongtu.Core.LocalDns;
 using Tongtu.Core.DomainResolve;
 using Tongtu.Core.Hosts;
 using Tongtu.Core.Http;
@@ -58,6 +59,9 @@ public sealed class AppRuntime : IAsyncDisposable
     public ProtocolFrontServer FrontServer { get; }
 
     public ConnectProxyServer ConnectServer { get; }
+
+    /// <summary>可选的本地 DNS 接管（配置 EnableLocalDns 才真正监听）。</summary>
+    public LocalDnsServer LocalDns { get; }
 
     public InspectionService Inspection { get; }
 
@@ -128,6 +132,7 @@ public sealed class AppRuntime : IAsyncDisposable
         TcpServer = new TcpForwardServer(options, Rules, Resolver, Log);
         FrontServer = new ProtocolFrontServer(options, Rules, Resolver, Log);
         ConnectServer = new ConnectProxyServer(options, Rules, Resolver, Certs, Log);
+        LocalDns = new LocalDnsServer(options, Resolver, Rules, Log);
         Probe = new UpstreamProbe(Rules, Resolver, Reliability);
         Inspection = new InspectionService(options, Probe, Resolver, Hosts, Log, () => Server.IsRunning);
         Network = new NetworkWatcher();
@@ -196,6 +201,13 @@ public sealed class AppRuntime : IAsyncDisposable
         if (Options.EnableInspection)
         {
             Inspection.Start();
+        }
+
+        // 本地 DNS 是可选接管：默认关闭，打开后才监听回环端口。
+        // 放在服务全部起来之后启动，避免起不来时留下半开状态。
+        if (Options.EnableLocalDns)
+        {
+            LocalDns.Start();
         }
 
         // 网络监听放在服务起来之后：切换网络时才有正在运行的代理可救
@@ -341,6 +353,7 @@ public sealed class AppRuntime : IAsyncDisposable
     private async Task StopServerGroupAsync(CancellationToken cancellationToken)
     {
         Network.Stop();
+        LocalDns.Stop();
         await StopStepAsync("巡检", () => Inspection.StopAsync());
         await StopStepAsync("CONNECT 代理", () => ConnectServer.StopAsync());
         await StopStepAsync("SSH/Git 转发", () => TcpServer.StopAsync());
