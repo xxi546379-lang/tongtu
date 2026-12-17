@@ -227,6 +227,49 @@ public sealed class InspectionService : IAsyncDisposable
                     ? result
                     : new ProbeResult(host, string.Empty, null, false, null, "未完成"))
                 .ToArray();
+            // 本轮失败的多半是「慢」而不是「死」：并行巡检（多域名 × 多候选）在慢链路上互相排队，
+            // 一个 6–16 秒抖动的 CDN 域名很容易被挤到超时。等其它域名都跑完，对这类域名单独串行重测一次，
+            // 这时并发只有 1，最接近用户真实单请求的情况；重测通过就按真实结果记，不再冤枉可用节点。
+            var retried = 0;
+            for (var index = 0; index < ordered.Length; index++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                var item = ordered[index];
+                if (item.TlsOk || string.IsNullOrEmpty(item.Error) || !item.Error.Contains("超时", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var list = await probe.ProbeAsync(item.Host, cancellationToken).ConfigureAwait(false);
+                    var best = list.Where(entry => entry.TlsOk && entry.ConnectMs.HasValue).FirstOrDefault()
+                        ?? list.FirstOrDefault(entry => entry.TlsOk);
+                    if (best is not null)
+                    {
+                        ordered[index] = best;
+                        retried++;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch
+                {
+                    // 复测本身失败就保持原判定，不额外升级错误
+                }
+            }
+
+            if (retried > 0)
+            {
+                log.Info($"复测：{retried} 个超时域名单独重测后可用（并发巡检时被挤超时）");
+            }
+
             var success = ordered.Count(item => item.TlsOk);
             var hostsRepaired = TryRepairHosts();
 
