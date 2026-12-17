@@ -28,6 +28,8 @@
           <SolidColorBrush x:Key="SeriesDown" Color="#3FCB86" />
           <SolidColorBrush x:Key="SeriesUp" Color="#4FA8D8" />
           <SolidColorBrush x:Key="Scrim" Color="#99101418" />
+          <SolidColorBrush x:Key="LogWarnBg" Color="#1AE8A33D" />
+          <SolidColorBrush x:Key="LogErrorBg" Color="#1AF0716B" />
           <!-- 让开关跟着品牌色走，不用系统蓝 -->
           <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#2FD3C5" />
           <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#2FD3C5" />
@@ -56,6 +58,8 @@
           <SolidColorBrush x:Key="SeriesDown" Color="#1E8A5F" />
           <SolidColorBrush x:Key="SeriesUp" Color="#1F6E8C" />
           <SolidColorBrush x:Key="Scrim" Color="#6614171C" />
+          <SolidColorBrush x:Key="LogWarnBg" Color="#14E8A33D" />
+          <SolidColorBrush x:Key="LogErrorBg" Color="#14C0453C" />
           <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#0E8C82" />
           <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#0E8C82" />
           <SolidColorBrush x:Key="ToggleSwitchStrokeOn" Color="#0E8C82" />
@@ -129,6 +133,36 @@
     </Style>
     <Style Selector="TextBlock.micro.warn">
       <Setter Property="Foreground" Value="{DynamicResource Warn}" />
+    </Style>
+
+    <!-- 日志行：级别决定颜色，ERROR/FATAL 额外加底色，扫一眼就能找到故障 -->
+    <Style Selector="TextBlock.logline">
+      <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
+      <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+    <Style Selector="TextBlock.logline.debug">
+      <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
+    </Style>
+    <Style Selector="TextBlock.logline.warn">
+      <Setter Property="Foreground" Value="{DynamicResource Warn}" />
+    </Style>
+    <Style Selector="TextBlock.logline.error">
+      <Setter Property="Foreground" Value="{DynamicResource Down}" />
+    </Style>
+    <Style Selector="TextBlock.logline.fatal">
+      <Setter Property="Foreground" Value="{DynamicResource Down}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="Border.logrow.warn">
+      <Setter Property="Background" Value="{DynamicResource LogWarnBg}" />
+    </Style>
+    <Style Selector="Border.logrow.error">
+      <Setter Property="Background" Value="{DynamicResource LogErrorBg}" />
+    </Style>
+    <Style Selector="Border.logrow.fatal">
+      <Setter Property="Background" Value="{DynamicResource LogErrorBg}" />
     </Style>
 
     <!-- 状态点 -->

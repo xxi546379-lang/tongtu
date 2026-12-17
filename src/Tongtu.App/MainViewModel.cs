@@ -46,6 +46,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string statusText = "就绪";
     private string logText = string.Empty;
     private string modeText = "hosts 重定向";
+    private string linkModeText = "未接管";
+    private string linkDnsText = "本地 DNS 未启用";
     private string averageLatency = "-";
     private string hostsWarningText = string.Empty;
     private string connectText = "CONNECT 关闭";
@@ -121,6 +123,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     /// <summary>诊断页的域名结果，按探测域名顺序排列。</summary>
     public ObservableCollection<DomainDiagnosis> Diagnoses { get; } = new();
+
+    /// <summary>
+    /// 日志页的着色数据源：每行带级别，模板按级别选颜色。
+    /// LogText 仍然保留，复制按钮和诊断包都读它。
+    /// </summary>
+    public ObservableCollection<LogLine> LogLines { get; } = new();
+
+    /// <summary>主页「当前链路」卡：此刻真正生效的接管方式，而不是配置里写的。</summary>
+    public ObservableCollection<LinkRow> LinkRows { get; } = new();
+
+    /// <summary>接管方式一行文案，如「hosts → 127.0.0.1:443 · CONNECT 38457」。</summary>
+    public string LinkModeText
+    {
+        get => linkModeText;
+        private set => SetField(ref linkModeText, value);
+    }
+
+    /// <summary>本地 DNS 一行文案，含监听端口与上游。</summary>
+    public string LinkDnsText
+    {
+        get => linkDnsText;
+        private set => SetField(ref linkDnsText, value);
+    }
 
     /// <summary>版本号与更新进度提示，显示在工具栏右侧。</summary>
     public string UpdateText
@@ -1659,6 +1684,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             runtime.ConnectServer.IsListening,
             runtime.Options.ConnectProxyPort);
 
+        RefreshLink(hostsApplied);
+
         // 延迟口径：主数字用中位数，副行给样本数 + 最快 + 最慢。
         // 原先只显示"有值样本的算术平均"，一个慢域名就能把典型体感拉高，失败域名被静默剔除后
         // 分母也看不见，于是顶部和底部必然对不上。中位数抗尖峰，副行把分布和不达数摆出来。
@@ -1684,6 +1711,84 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (HasHostsWarning)
         {
             StatusText = "hosts 残留，代理未运行";
+        }
+    }
+
+    /// <summary>
+    /// 「当前链路」卡：只说此刻真正在生效的东西。
+    /// 原来界面只有一个「hosts 重定向」药丸，用户看不出流量到底走哪条路、
+    /// 本地 DNS 有没有接管、每个域名最后连的是哪个 IP。
+    /// </summary>
+    private void RefreshLink(bool hostsApplied)
+    {
+        var options = runtime.Options;
+        var pieces = new List<string>();
+
+        if (!IsRunning)
+        {
+            pieces.Add("未接管（加速未运行）");
+        }
+        else if (runtime.ListenMode == ProxyListenMode.PortDegraded)
+        {
+            pieces.Add($"备用端口 {options.HttpsBackendPort}（{options.HttpsPort} 被占用，本轮不接管）");
+        }
+        else if (hostsApplied)
+        {
+            pieces.Add($"hosts → 127.0.0.1:{options.HttpsPort}");
+        }
+        else
+        {
+            pieces.Add($"未写 hosts（{options.HttpsPort} 空闲，点启动即接管）");
+        }
+
+        if (runtime.ConnectServer.IsListening)
+        {
+            pieces.Add($"CONNECT {options.ConnectProxyPort}");
+        }
+
+        var mode = string.Join("  ·  ", pieces);
+        if (LinkModeText != mode)
+        {
+            LinkModeText = mode;
+        }
+
+        var dnsPort = runtime.LocalDns.Port;
+        var dns = !options.EnableLocalDns
+            ? "未启用（走系统 DNS）"
+            : dnsPort > 0
+                ? $"{options.ListenAddress}:{dnsPort} → 上游 {options.LocalDnsUpstream}"
+                : $"已开启但未监听（端口 {options.LocalDnsPort} 不可用）";
+        if (LinkDnsText != dns)
+        {
+            LinkDnsText = dns;
+        }
+
+        // 域名行只列此刻可用的，按延迟升序，取前 6 条；内容没变就不动集合，避免每秒重建闪一下。
+        var rows = Domains
+            .Where(item => item.IsOk)
+            .OrderBy(item => item.LatencyMs ?? int.MaxValue)
+            .Take(6)
+            .Select(item => new LinkRow(
+                item.Domain,
+                item.Address,
+                item.LatencyMs is { } ms ? $"{ms} ms" : "-"))
+            .ToArray();
+
+        var same = rows.Length == LinkRows.Count;
+        for (var i = 0; same && i < rows.Length; i++)
+        {
+            same = LinkRows[i].Equals(rows[i]);
+        }
+
+        if (same)
+        {
+            return;
+        }
+
+        LinkRows.Clear();
+        foreach (var row in rows)
+        {
+            LinkRows.Add(row);
         }
     }
 
@@ -1849,6 +1954,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private void RebuildLogText()
     {
         logBuilder.Clear();
+        LogLines.Clear();
         foreach (var entry in runtime.Log.Snapshot)
         {
             AppendLogLine(entry);
@@ -1868,6 +1974,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (logBuilder.Length > 60_000)
         {
             logBuilder.Remove(0, logBuilder.Length - 60_000);
+        }
+
+        LogLines.Add(new LogLine(entry.Time.ToString("HH:mm:ss"), entry.Level, entry.Message));
+        // 着色列表上限比文本宽松一点（1200 行，滚起来不吃内存），超出从头丢。
+        while (LogLines.Count > 1200)
+        {
+            LogLines.RemoveAt(0);
         }
     }
 
@@ -2147,6 +2260,59 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void Raise(string propertyName)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+}
+
+/// <summary>
+/// 日志页的一行。不可变对象，级别决定颜色，不重新着色就不需要通知。
+/// </summary>
+public sealed class LogLine
+{
+    public LogLine(string time, string level, string message)
+    {
+        Time = time;
+        Level = level;
+        Message = message;
+    }
+
+    public string Time { get; }
+
+    public string Level { get; }
+
+    public string Message { get; }
+
+    public bool IsDebug => Level == "DEBUG";
+
+    public bool IsInfo => Level == "INFO";
+
+    public bool IsWarn => Level == "WARN";
+
+    public bool IsError => Level == "ERROR";
+
+    public bool IsFatal => Level == "FATAL";
+}
+
+/// <summary>「当前链路」卡里的一行：域名 → 选中的出口 IP · 延迟。</summary>
+public sealed class LinkRow
+{
+    public LinkRow(string domain, string address, string latency)
+    {
+        Domain = domain;
+        Address = address;
+        Latency = latency;
+    }
+
+    public string Domain { get; }
+
+    public string Address { get; }
+
+    public string Latency { get; }
+
+    public bool Equals(LinkRow? other)
+        => other is not null && Domain == other.Domain && Address == other.Address && Latency == other.Latency;
+
+    public override bool Equals(object? obj) => Equals(obj as LinkRow);
+
+    public override int GetHashCode() => HashCode.Combine(Domain, Address, Latency);
 }
 
 public sealed class DomainStatus : INotifyPropertyChanged

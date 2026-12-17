@@ -27,7 +27,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = viewModel;
 
-        LogBox.PropertyChanged += OnLogBoxPropertyChanged;
+        viewModel.LogLines.CollectionChanged += OnLogLinesChanged;
 
         // 文件订阅已在 MainViewModel 构造期挂上（早于启动自检），这里只补一次初始化兜底。
         LogFile.Initialize(viewModel.Runtime.Paths.Root);
@@ -263,6 +263,11 @@ public partial class MainWindow : Window
             // 打开日志页时默认停在最新一行，否则看到的是启动时的旧日志
             if (page == 3)
             {
+                // Background 优先级仍在布局之前跑，列表此刻 extent 还是 0，滚不动。
+                // Loaded 之后再补一次，保证进页面就停在最新一行。
+                Dispatcher.UIThread.Post(
+                    () => FindLogScrollViewer()?.ScrollToEnd(),
+                    DispatcherPriority.Loaded);
                 Dispatcher.UIThread.Post(
                     () => FindLogScrollViewer()?.ScrollToEnd(),
                     DispatcherPriority.Background);
@@ -272,12 +277,12 @@ public partial class MainWindow : Window
 
     // ---------- 日志跟随 ----------
 
-    private ScrollViewer? FindLogScrollViewer()
-        => LogBox.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
+    private ScrollViewer? FindLogScrollViewer() => LogScroll;
 
-    private void OnLogBoxPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    // 日志改成按级别着色的列表后，"新增一行"从 Text 变更变成集合变更，跟随逻辑挂到集合上。
+    private void OnLogLinesChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
     {
-        if (e.Property != TextBox.TextProperty)
+        if (e.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Add)
         {
             return;
         }

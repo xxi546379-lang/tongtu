@@ -195,6 +195,29 @@
                   <TextBlock Grid.Column="0" Text="正向代理" Classes="label" VerticalAlignment="Center" />
                   <TextBlock Grid.Column="1" Text="{Binding ConnectText}" Classes="mono" />
                 </Grid>
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <TextBlock Text="当前链路" Classes="label"
+                           ToolTip.Tip="只说此刻真正在生效的东西：接管方式来自实际写没写 hosts、端口有没有占用，域名行是各探测域名本轮选中的出口 IP。" />
+                <TextBlock Text="{Binding LinkModeText}" Classes="mono" FontSize="11"
+                           Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" />
+                <Grid ColumnDefinitions="Auto,*">
+                  <TextBlock Grid.Column="0" Text="本地 DNS" Classes="label" VerticalAlignment="Top" />
+                  <TextBlock Grid.Column="1" Text="{Binding LinkDnsText}" Classes="micro"
+                             HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" Margin="8,0,0,0" />
+                </Grid>
+                <ItemsControl ItemsSource="{Binding LinkRows}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Grid ColumnDefinitions="*,Auto" Margin="0,1,0,0">
+                        <TextBlock Grid.Column="0" Text="{Binding Domain}" FontSize="11"
+                                   Foreground="{DynamicResource Ink3}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="1" Text="{Binding Address}" FontSize="11"
+                                   FontFamily="Cascadia Mono, Consolas" Foreground="{DynamicResource Ink2}"
+                                   Margin="8,0,0,0" />
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
               </StackPanel>
             </Border>
           </Grid>
@@ -396,20 +419,24 @@
                 </StackPanel>
               </Border>
 
-              <Border Grid.Row="2" Classes="card" Padding="16" VerticalAlignment="Top">
-                <StackPanel Spacing="10">
-                  <TextBlock Text="峰值" Classes="h2" />
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="下行峰值" Classes="label" />
-                    <TextBlock Text="{Binding PeakText}" Classes="value" Foreground="{DynamicResource Up}" />
+              <Border Grid.Row="2" Classes="card" Padding="16">
+                <Grid RowDefinitions="Auto,*,Auto">
+                  <StackPanel Grid.Row="0" Spacing="10">
+                    <TextBlock Text="峰值" Classes="h2" />
+                    <StackPanel Spacing="2">
+                      <TextBlock Text="下行峰值" Classes="label" />
+                      <TextBlock Text="{Binding PeakText}" Classes="value" Foreground="{DynamicResource Up}" />
+                    </StackPanel>
+                    <StackPanel Spacing="2">
+                      <TextBlock Text="上行峰值" Classes="label" />
+                      <TextBlock Text="{Binding UploadPeakText}" Classes="value" Foreground="{DynamicResource SeriesUp}" />
+                    </StackPanel>
                   </StackPanel>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="上行峰值" Classes="label" />
-                    <TextBlock Text="{Binding UploadPeakText}" Classes="value" Foreground="{DynamicResource SeriesUp}" />
+                  <StackPanel Grid.Row="2" Spacing="12">
+                    <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                    <Button Content="清零" Classes="ghost" HorizontalAlignment="Stretch" Click="OnResetTrafficClick" />
                   </StackPanel>
-                  <Border Height="1" Background="{DynamicResource BorderBrush}" />
-                  <Button Content="清零" Classes="ghost" HorizontalAlignment="Stretch" Click="OnResetTrafficClick" />
-                </StackPanel>
+                </Grid>
               </Border>
             </Grid>
           </Grid>
@@ -471,11 +498,11 @@
                   <TextBlock Grid.Column="0" Text="诊断结论" Classes="h2" />
                   <Button Grid.Column="1" Content="复制" Classes="plain" Click="OnCopyDiagnosisClick" />
                 </Grid>
-                <TextBox Grid.Row="2" Text="{Binding DiagnoseText}" IsReadOnly="True" AcceptsReturn="True"
-                         TextWrapping="NoWrap" VerticalAlignment="Stretch"
-                         Background="{DynamicResource Card}" BorderThickness="0" Padding="0"
-                         ScrollViewer.VerticalScrollBarVisibility="Auto"
-                         ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                  <SelectableTextBlock Text="{Binding DiagnoseText}" FontFamily="Cascadia Mono, Consolas"
+                                       FontSize="12" LineHeight="19" Foreground="{DynamicResource Ink2}"
+                                       TextWrapping="NoWrap" />
+                </ScrollViewer>
               </Grid>
             </Border>
 
@@ -507,12 +534,36 @@
             <Button Grid.Column="3" Content="打开目录" Classes="ghost" Click="OnOpenLogFolderClick" />
           </Grid>
 
-          <Border Grid.Row="2" Classes="card" Padding="18,14">
-            <TextBox x:Name="LogBox" Text="{Binding LogText}" IsReadOnly="True" AcceptsReturn="True"
-                     TextWrapping="Wrap"
-                     Background="{DynamicResource Card}" BorderThickness="0" Padding="0"
-                     ScrollViewer.VerticalScrollBarVisibility="Auto"
-                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
+          <Border Grid.Row="2" Classes="card" Padding="12,10">
+            <ScrollViewer x:Name="LogScroll" VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+              <ItemsControl ItemsSource="{Binding LogLines}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Classes="logrow"
+                            Classes.warn="{Binding IsWarn}"
+                            Classes.error="{Binding IsError}"
+                            Classes.fatal="{Binding IsFatal}"
+                            Padding="6,2" CornerRadius="4">
+                      <Grid ColumnDefinitions="60,52,*">
+                        <TextBlock Grid.Column="0" Text="{Binding Time}" Classes="logline"
+                                   Classes.debug="{Binding IsDebug}" Foreground="{DynamicResource Ink3}" />
+                        <TextBlock Grid.Column="1" Text="{Binding Level}" Classes="logline"
+                                   Classes.debug="{Binding IsDebug}"
+                                   Classes.warn="{Binding IsWarn}"
+                                   Classes.error="{Binding IsError}"
+                                   Classes.fatal="{Binding IsFatal}" />
+                        <TextBlock Grid.Column="2" Text="{Binding Message}" Classes="logline"
+                                   Classes.debug="{Binding IsDebug}"
+                                   Classes.warn="{Binding IsWarn}"
+                                   Classes.error="{Binding IsError}"
+                                   Classes.fatal="{Binding IsFatal}" />
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
           </Border>
         </Grid>
 
