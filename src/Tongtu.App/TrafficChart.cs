@@ -22,8 +22,10 @@ public sealed class TrafficChart : Control
     /// <summary>颜色跟着主题走：从应用资源里取令牌，取不到用默认值。</summary>
     private static Color Resolve(string key, Color fallback)
     {
+        // FB-360：显式传 ActualThemeVariant，别依赖 null 的解析语义，
+        // 否则浅色主题可能拿到深色令牌（0 B/s 网格线在白底上黑得像边框）。
         if (Application.Current is { } app
-            && app.TryGetResource(key, null, out var value)
+            && app.TryGetResource(key, app.ActualThemeVariant, out var value)
             && value is ISolidColorBrush brush)
         {
             return brush.Color;
@@ -53,7 +55,7 @@ public sealed class TrafficChart : Control
 
         var uploadColor = Resolve("SeriesUp", DefaultUpload);
         var downloadColor = Resolve("SeriesDown", DefaultDownload);
-        var gridColor = Resolve("BorderBrush", DefaultGrid);
+        var gridColor = Resolve("ChartGrid", DefaultGrid);
         var textColor = Resolve("Ink3", DefaultText);
 
         var max = 0d;
@@ -143,10 +145,24 @@ public sealed class TrafficChart : Control
         {
             context.DrawText(Scale("0 B/s"), new Point(8, 6));
 
-            var hint = Scale("暂无流量，浏览器走一次 GitHub 就会实时显示");
-            var hintBrush = new SolidColorBrush(Resolve("Ink2", textColor));
-            hint.SetForegroundBrush(hintBrush);
-            context.DrawText(hint, new Point(Math.Max(8, (width - hint.Width) / 2), height / 2 - hint.Height / 2));
+            var hint = new FormattedText(
+                "暂无流量",
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                new Typeface("Microsoft YaHei UI, Segoe UI"),
+                14,
+                new SolidColorBrush(Resolve("Ink2", textColor)));
+            // FB-356：600px 高的图表区只放一行 10.5px 小字，空得像没画完；改成主副两行，主行给结论
+            var hintSub = new FormattedText(
+                "浏览器走一次 GitHub 就会实时显示",
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                new Typeface("Microsoft YaHei UI, Segoe UI"),
+                11.5,
+                new SolidColorBrush(Resolve("Ink3", textColor)));
+            var hintTop = height / 2 - (hint.Height + 6 + hintSub.Height) / 2;
+            context.DrawText(hint, new Point(Math.Max(8, (width - hint.Width) / 2), hintTop));
+            context.DrawText(hintSub, new Point(Math.Max(8, (width - hintSub.Width) / 2), hintTop + hint.Height + 6));
         }
 
         // X 轴补上中间刻度，60 秒的跨度才有参照

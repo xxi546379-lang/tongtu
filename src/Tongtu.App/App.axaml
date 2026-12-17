@@ -18,7 +18,15 @@
           <SolidColorBrush x:Key="Card" Color="#181D24" />
           <SolidColorBrush x:Key="Panel2" Color="#222932" />
           <SolidColorBrush x:Key="Hover" Color="#20262F" />
-          <SolidColorBrush x:Key="BorderBrush" Color="#1FFFFFFF" />
+          <!-- FB-353：发丝线按产品 register 收到 9% alpha，原来的 12% 在深底上偏硬 -->
+          <SolidColorBrush x:Key="BorderBrush" Color="#17FFFFFF" />
+          <!-- 滚动条：默认 Fluent 深色轨道是亮白，压在卡片上比内容还显眼，收到 25%/40% 墨色 -->
+          <SolidColorBrush x:Key="ScrollThumb" Color="#40A7B0BE" />
+          <SolidColorBrush x:Key="ScrollThumbHover" Color="#66A7B0BE" />
+          <!-- 图表网格线：深色用白 8% 抬亮；浅色另给黑 7%，避免浅色主题出现黑网格（FB-360） -->
+          <SolidColorBrush x:Key="ChartGrid" Color="#14FFFFFF" />
+          <!-- 深色不用黑影（压在染色底上发脏），层级交给明度：page 950 → card 900 → panel 800 -->
+          <BoxShadows x:Key="CardShadow">0 0 0 0 #00000000</BoxShadows>
           <SolidColorBrush x:Key="Ink1" Color="#F2F5F9" />
           <SolidColorBrush x:Key="Ink2" Color="#A7B0BE" />
           <!-- FB-347：Ink3 承 11px 副文本，原 #6E7787 在卡片上只有 3.75:1，低于 WCAG AA 4.5:1 -->
@@ -50,6 +58,11 @@
           <SolidColorBrush x:Key="Panel2" Color="#EEF0F3" />
           <SolidColorBrush x:Key="Hover" Color="#F1F2F5" />
           <SolidColorBrush x:Key="BorderBrush" Color="#1A12161A" />
+          <SolidColorBrush x:Key="ScrollThumb" Color="#40889096" />
+          <SolidColorBrush x:Key="ScrollThumbHover" Color="#66889096" />
+          <SolidColorBrush x:Key="ChartGrid" Color="#12101820" />
+          <!-- FB-353：浅色白卡贴浅灰底没有边界，原来单层纯黑影是「模板感」最大来源，改三层带底色色相 -->
+          <BoxShadows x:Key="CardShadow">0 1 2 0 #0C101820, 0 6 14 0 #0A101820, 0 18 36 0 #08101820</BoxShadows>
           <SolidColorBrush x:Key="Ink1" Color="#0F1319" />
           <SolidColorBrush x:Key="Ink2" Color="#48505C" />
           <SolidColorBrush x:Key="Ink3" Color="#5C6572" />
@@ -164,6 +177,8 @@
     <Style Selector="Border.logrow">
       <Setter Property="BorderThickness" Value="2,0,0,0" />
       <Setter Property="BorderBrush" Value="Transparent" />
+      <!-- FB-358：连续三条 WARN 的底色连成一块看不出边界，行间留 1px 让每条各自成块 -->
+      <Setter Property="Margin" Value="0,1" />
     </Style>
     <Style Selector="Border.logrow.warn">
       <Setter Property="Background" Value="{DynamicResource LogWarnBg}" />
@@ -197,14 +212,14 @@
     </Style>
 
     <!-- 卡片 -->
-    <!-- 卡片：去掉描边，层级交给留白与底色差；圆角收敛为 12（容器）/ 8（控件）/ 999（胶囊）三档 -->
+    <!-- 卡片：去掉描边，层级交给留白与底色差；圆角收敛为 14（卡片）/ 8（控件）/ 6（行内 chip）/ 999（胶囊）四档 -->
     <Style Selector="Border.card">
       <Setter Property="Background" Value="{DynamicResource Card}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="12" />
+      <Setter Property="CornerRadius" Value="14" />
       <Setter Property="Padding" Value="20" />
-      <!-- 浅色主题下白卡贴浅灰底几乎无边界，加一层极淡投影让卡片浮起来；深色底上几乎不可见 -->
-      <Setter Property="BoxShadow" Value="0 1 2 0 #0D000000" />
+      <!-- FB-353：浅色三层带相影、深色无影（主题字典里给透明值），不再是单层纯黑影 -->
+      <Setter Property="BoxShadow" Value="{DynamicResource CardShadow}" />
     </Style>
     <Style Selector="Border.tile">
       <Setter Property="Background" Value="Transparent" />
@@ -373,6 +388,18 @@
       <Setter Property="Background" Value="{DynamicResource AccentSoft}" />
     </Style>
 
+    <!-- 滚动条：Fluent 默认深色 Thumb 是亮白，压在卡片上比内容还抢眼，收到 25% 墨色、hover 40%（FB-354） -->
+    <Style Selector="ScrollBar">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="ScrollBar /template/ Thumb">
+      <Setter Property="Background" Value="{DynamicResource ScrollThumb}" />
+      <Setter Property="CornerRadius" Value="4" />
+    </Style>
+    <Style Selector="ScrollBar:pointerover /template/ Thumb">
+      <Setter Property="Background" Value="{DynamicResource ScrollThumbHover}" />
+    </Style>
+
     <!-- 输入/日志 -->
     <Style Selector="TextBox">
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
@@ -415,6 +442,9 @@
     <Style Selector="Button.seg.active">
       <Setter Property="Background" Value="{DynamicResource AccentSoft}" />
       <Setter Property="Foreground" Value="{DynamicResource Accent}" />
+      <!-- FB-359：浅色主题下 18% 青压在白壳容器上几乎读不出选中，补 1px 品牌描边 -->
+      <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
+      <Setter Property="BorderThickness" Value="1" />
     </Style>
   </Application.Styles>
 </Application>

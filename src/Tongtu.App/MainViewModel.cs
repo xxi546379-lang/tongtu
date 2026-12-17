@@ -101,6 +101,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string latencySpreadText = "等待首次测速";
     private double healthSweep;
     private string healthScoreText = "-";
+    // FB-355：空态时 58px 的 "-" 在界面上就是一道粗横杠，用显隐把「待测速」文案顶上去
+    private bool hasSamples;
     private string healthSentence = "尚未测速";
     private string availableDomainsText = "-";
     private string domainsSummary = "等待首次测速";
@@ -111,7 +113,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string certResult = string.Empty;
     private bool certResultOk;
     private string uptimeText = "已运行 0 分钟";
-    private string inspectionTimeText = "-";
+    private string inspectionTimeText = "尚未巡检";
     private DomainStatus? selectedDomain;
     private bool isDrawerOpen;
     private bool isLightTheme;
@@ -208,6 +210,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public double HealthSweep { get => healthSweep; private set => SetField(ref healthSweep, value); }
 
     public string HealthScoreText { get => healthScoreText; private set => SetField(ref healthScoreText, value); }
+
+    /// <summary>本轮是否已经有延迟样本；false 时界面走空态文案，不画大号横杠。</summary>
+    public bool HasSamples { get => hasSamples; private set => SetField(ref hasSamples, value); }
 
     public string HealthSentence { get => healthSentence; private set => SetField(ref healthSentence, value); }
 
@@ -1898,6 +1903,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var score = HealthStatusText.ComputeScore(total, ok, measured, latencies);
 
         HealthScoreText = HealthStatusText.HealthScoreText(measured, score);
+        HasSamples = measured > 0;
         HealthSweep = measured == 0 ? 0 : score * 3.6;
         AvailableDomainsText = HealthStatusText.AvailableDomainsText(total, ok);
         DomainsSummary = HealthStatusText.DomainsSummary(measured, total, ok);
