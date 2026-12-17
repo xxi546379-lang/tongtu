@@ -170,20 +170,27 @@ if (args.Contains("--check-update"))
         Console.WriteLine($"  包 {package.Name}  {Math.Round(package.Size / 1024d / 1024d, 1)} MB");
     }
 
-    // 顺手把第一个包下载下来校验 SHA256，用来端到端验证更新链路，不触发安装。
+    // 顺手把安装包下载下来校验 SHA256，用来端到端验证更新链路，不触发安装。
     if (args.Contains("--download-update"))
     {
-        var package = check.Manifest?.Packages.FirstOrDefault();
+        var package = PickPackageForThisMachine(check.Manifest?.Packages ?? []);
         if (package is null)
         {
             Console.WriteLine("清单里没有安装包");
             return 2;
         }
 
+        Console.WriteLine($"选择包 {package.Name}（{Math.Round(package.Size / 1024d / 1024d, 1)} MB）");
+        if (string.IsNullOrWhiteSpace(package.Sha256))
+        {
+            // 没有 SHA256 时 DownloadAsync 不做内容校验，这里必须说清楚，别让人以为验过了。
+            Console.WriteLine("注意：该发布没有提供 SHA256（GitHub 未返回 digest），本次下载不做内容校验");
+        }
+
         try
         {
             var path = await updateService.DownloadAsync(package);
-            Console.WriteLine($"下载并校验通过：{path}（{new FileInfo(path).Length} 字节）");
+            Console.WriteLine($"下载完成：{path}（{new FileInfo(path).Length} 字节）");
             return 0;
         }
         catch (Exception ex)
@@ -194,6 +201,26 @@ if (args.Contains("--check-update"))
     }
 
     return check.HasUpdate ? 0 : 1;
+}
+
+/// <summary>
+/// 按当前机器挑安装包。以前直接取清单第一个，而第一个往往是 466 MB 的 universal 包，
+/// 只想验一下更新链路的人会被迫下最快的那个大包；这里优先本机 RID、其次非 CLI 包。
+/// </summary>
+static UpdatePackage? PickPackageForThisMachine(IReadOnlyList<UpdatePackage> packages)
+{
+    if (packages.Count == 0)
+    {
+        return null;
+    }
+
+    var rid = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier;
+    return packages.FirstOrDefault(package => package.Name.Contains(rid, StringComparison.OrdinalIgnoreCase))
+        ?? packages.FirstOrDefault(package =>
+            package.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)
+            && !package.Name.Contains("cli-", StringComparison.OrdinalIgnoreCase))
+        ?? packages.FirstOrDefault(package => !package.Name.Contains("universal", StringComparison.OrdinalIgnoreCase))
+        ?? packages[0];
 }
 if (args.Contains("--resolve"))
 {

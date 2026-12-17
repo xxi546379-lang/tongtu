@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -119,6 +120,13 @@ public sealed class UpdateService : IDisposable
             return uri.ToString();
         }
 
+        // GitHub Releases API 本身就是「清单」，再拼 /update.json 会变成 404 路径
+        // （之前就是靠随后一个宽松的兜底请求碰巧拿到结果，属于不该依赖的巧合）。
+        if (IsGithubReleaseApi(value))
+        {
+            return uri.ToString();
+        }
+
         if (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
         {
             var segments = path.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -135,6 +143,14 @@ public sealed class UpdateService : IDisposable
         return builder.Uri.ToString();
     }
 
+    /// <summary>
+    /// 内置默认更新源：本项目 GitHub 上「最新发布」的列表首条。
+    /// 为什么要列表而不是 /releases/latest：latest 只挑正式版，而本项目的版本号曾经回退过
+    /// （早期发过 v0.3.0，后来从 0.0.0.3 重新开始），按版本序列挑出来的是更旧的构建，
+    /// 会让所有用户被引导去下旧包。列表首条按发布时间倒序，正好等于"我们最后推上去的那个构建"。
+    /// </summary>
+    public const string DefaultFeedUrl = "https://api.github.com/repos/xxi546379-lang/tongtu/releases?per_page=1";
+
     /// <summary>拉取清单并比较版本。</summary>
     public async Task<UpdateCheckResult> CheckAsync(string feedUrl, CancellationToken cancellationToken = default)
     {
@@ -142,7 +158,7 @@ public sealed class UpdateService : IDisposable
 
         if (string.IsNullOrWhiteSpace(feedUrl))
         {
-            return UpdateCheckResult.Fail(current, "未配置更新源地址");
+            feedUrl = DefaultFeedUrl;
         }
 
         var normalizedFeed = NormalizeFeedUrl(feedUrl);
@@ -153,6 +169,14 @@ public sealed class UpdateService : IDisposable
 
         try
         {
+            // GitHub Releases API 返回的是发布对象而不是自建清单，单独解析；
+            // 这样发布端不用额外维护 update.json，标签一推就能被检查到。
+            if (IsGithubReleaseApi(normalizedFeed))
+            {
+                var release = await FetchGithubManifestAsync(normalizedFeed, cancellationToken).ConfigureAwait(false);
+                return BuildResult(current, release, feedUri);
+            }
+
             var json = await http.GetStringAsync(feedUri, cancellationToken);
             var manifest = JsonSerializer.Deserialize<UpdateManifest>(json, JsonOptions);
             if (manifest is null || string.IsNullOrWhiteSpace(manifest.Version))
@@ -160,24 +184,7 @@ public sealed class UpdateService : IDisposable
                 return UpdateCheckResult.Fail(current, "更新清单格式无效");
             }
 
-            // 清单显式写 "Packages": null 时反序列化得到 null，后续枚举会抛 NRE。
-            manifest.Packages ??= [];
-
-            if (!Version.TryParse(manifest.Version, out var latest))
-            {
-                return UpdateCheckResult.Fail(current, $"清单版本号无法解析：{manifest.Version}");
-            }
-
-            Version.TryParse(current, out var local);
-            var hasUpdate = local is null || latest > local;
-
-            var packageError = ValidatePackageUrls(manifest, feedUri);
-            if (packageError is not null)
-            {
-                return UpdateCheckResult.Fail(current, packageError);
-            }
-
-            return new UpdateCheckResult(hasUpdate, current, manifest.Version, manifest, null);
+            return BuildResult(current, manifest, feedUri);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -193,6 +200,139 @@ public sealed class UpdateService : IDisposable
         {
             return UpdateCheckResult.Fail(current, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// 清单比较与安装包地址校验（自建 update.json 与 GitHub Releases 共用）。
+    /// </summary>
+    private static UpdateCheckResult BuildResult(string current, UpdateManifest manifest, Uri feedUri)
+    {
+        // 清单显式写 "Packages": null 时反序列化得到 null，后续枚举会抛 NRE。
+        manifest.Packages ??= [];
+
+        if (!Version.TryParse(manifest.Version, out var latest))
+        {
+            return UpdateCheckResult.Fail(current, $"清单版本号无法解析：{manifest.Version}");
+        }
+
+        Version.TryParse(current, out var local);
+        var hasUpdate = local is null || latest > local;
+
+        var packageError = ValidatePackageUrls(manifest, feedUri);
+        if (packageError is not null)
+        {
+            return UpdateCheckResult.Fail(current, packageError);
+        }
+
+        return new UpdateCheckResult(hasUpdate, current, manifest.Version, manifest, null);
+    }
+
+    /// <summary>
+    /// 是否是 GitHub Releases API 地址（列表 /releases?per_page=N 或单条 /releases/latest）。
+    /// 这两类返回的是发布对象，不是自建清单，必须走专用解析。
+    /// </summary>
+    internal static bool IsGithubReleaseApi(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (!uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var path = uri.AbsolutePath.TrimEnd('/');
+        return path.EndsWith("/releases", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith("/releases/latest", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 把 GitHub 发布翻译成内部清单。地址既可以是列表（取首条）也可以是 /releases/latest；
+    /// latest 在没有正式版时返回 404，这里退回列表再取首条，避免「检查更新」永远失败。
+    /// </summary>
+    private async Task<UpdateManifest> FetchGithubManifestAsync(string apiUrl, CancellationToken cancellationToken)
+    {
+        string json;
+        try
+        {
+            json = await http.GetStringAsync(apiUrl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            var builder = new UriBuilder(apiUrl)
+            {
+                Path = new Uri(apiUrl).AbsolutePath.Replace("/releases/latest", "/releases", StringComparison.OrdinalIgnoreCase),
+                Query = "per_page=1",
+            };
+            json = await http.GetStringAsync(builder.Uri, cancellationToken).ConfigureAwait(false);
+        }
+
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            if (root.GetArrayLength() == 0)
+            {
+                throw new InvalidOperationException("GitHub 上还没有任何发布");
+            }
+
+            root = root[0];
+        }
+
+        var tag = root.TryGetProperty("tag_name", out var tagElement) ? tagElement.GetString() ?? string.Empty : string.Empty;
+        var manifest = new UpdateManifest
+        {
+            Version = tag.TrimStart('v', 'V'),
+            Notes = root.TryGetProperty("body", out var bodyElement) && bodyElement.ValueKind == JsonValueKind.String
+                ? bodyElement.GetString()
+                : null,
+            ReleasedAt = root.TryGetProperty("published_at", out var published) && published.ValueKind == JsonValueKind.String
+                ? published.GetString()
+                : null,
+        };
+
+        var packages = new List<UpdatePackage>();
+        if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var asset in assets.EnumerateArray())
+            {
+                var name = asset.TryGetProperty("name", out var nameElement) ? nameElement.GetString() ?? string.Empty : string.Empty;
+                var url = asset.TryGetProperty("browser_download_url", out var urlElement) ? urlElement.GetString() ?? string.Empty : string.Empty;
+                if (name.Length == 0 || url.Length == 0)
+                {
+                    continue;
+                }
+
+                // 清单/校验文件不是程序包，留着会让「发现新版本」指向一个不能装的附件。
+                if (name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var size = asset.TryGetProperty("size", out var sizeElement) && sizeElement.TryGetInt64(out var bytes) ? bytes : 0;
+                var sha = string.Empty;
+
+                // GitHub 新版 API 会带 digest（形如 "sha256:abcd..."），有就直接拿来校验，
+                // 比"清单没给 SHA256 就不校验"安全得多。
+                if (asset.TryGetProperty("digest", out var digestElement) && digestElement.ValueKind == JsonValueKind.String)
+                {
+                    var digest = digestElement.GetString() ?? string.Empty;
+                    if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sha = digest[7..].ToLowerInvariant();
+                    }
+                }
+
+                packages.Add(new UpdatePackage { Name = name, Url = url, Sha256 = sha, Size = size });
+            }
+        }
+
+        manifest.Packages = [.. packages];
+        return manifest;
     }
 
     /// <summary>

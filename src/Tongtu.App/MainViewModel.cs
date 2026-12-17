@@ -1009,22 +1009,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// </summary>
     private async Task SilentUpdateCheckAsync()
     {
-        if (string.IsNullOrWhiteSpace(runtime.Options.UpdateFeedUrl))
-        {
-            return;
-        }
-
         try
         {
             using var service = new UpdateService(Path.Combine(new DataPaths().Root, "update"));
-            var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl);
+            // 未填自定义更新源时走内置默认（本项目 GitHub 最新发布），所以这里不再提前返回。
+            var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
 
             // 提示分支抽到 Core UpdatePromptStateMachine：静默失败只记日志、不动界面文案。
             var prompt = UpdatePromptStateMachine.Evaluate(new UpdatePromptInput(
                 check,
                 IsSilent: true,
                 IsBusy: false,
-                FeedConfigured: !string.IsNullOrWhiteSpace(runtime.Options.UpdateFeedUrl),
+                // 内置默认源始终可用，这里不再按「有没有填自定义地址」判否，否则会误报未配置。
+                FeedConfigured: true,
                 HasPackage: check.Manifest?.Packages.FirstOrDefault() is not null,
                 IgnoredVersion: null));
             if (prompt.Text is not null)
@@ -1078,7 +1075,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 check,
                 IsSilent: false,
                 IsBusy: false,
-                FeedConfigured: !string.IsNullOrWhiteSpace(runtime.Options.UpdateFeedUrl),
+                // 内置默认源始终可用，这里不再按「有没有填自定义地址」判否，否则会误报未配置。
+                FeedConfigured: true,
                 HasPackage: package is not null,
                 IgnoredVersion: null));
 
@@ -2424,6 +2422,7 @@ public sealed class DomainStatus : INotifyPropertyChanged
 
     private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
+
 
 
 
