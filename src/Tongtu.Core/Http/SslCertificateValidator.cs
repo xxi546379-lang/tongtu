@@ -77,11 +77,16 @@ public static class SslCertificateValidator
 
         var key = NormalizeHost(host);
         var now = Environment.TickCount64;
-        var last = LastRelaxedWarn.GetOrAdd(key, 0);
-        if (now - last < 60_000 || !LastRelaxedWarn.TryUpdate(key, now, last))
+
+        // 这里不能把字典的默认值当成「上次告警时间」：TickCount64 是开机以来的毫秒数，
+        // 开机不满 60 秒时 now < 60000，`now - 0 < 60000` 会把开机后头一分钟的告警全部吞掉。
+        // 用「表里没有这个 key」表示从未告警。
+        if (LastRelaxedWarn.TryGetValue(key, out var last) && now - last < 60_000)
         {
             return;
         }
+
+        LastRelaxedWarn[key] = now;
 
         var subject = certificate is X509Certificate2 x509
             ? x509.Subject

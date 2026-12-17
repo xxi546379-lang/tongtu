@@ -83,11 +83,19 @@ public sealed class CertificateNameMatchTests
             "codeload.github.com", rule, certificate, mismatch, warnings.Add));
         Assert.Empty(warnings);
 
-        // 证书不覆盖 github.io：仍然放行，但必须告警提示「按配置放行了错名证书」
+        // 告警去重是进程级静态状态，这里用带随机后缀的主机名，避免被同进程其它用例的限流吞掉。
+        var uncoveredHost = $"release-assets-{Guid.NewGuid():N}.githubusercontent.com";
+
+        // 证书不覆盖：仍然放行，但必须告警提示「按配置放行了错名证书」
         Assert.True(SslCertificateValidator.Validate(
-            "release-assets.githubusercontent.com", rule, certificate, mismatch, warnings.Add));
+            uncoveredHost, rule, certificate, mismatch, warnings.Add));
         Assert.Single(warnings);
-        Assert.Contains("release-assets.githubusercontent.com", warnings[0]);
+        Assert.Contains(uncoveredHost, warnings[0]);
+
+        // 同一主机 60 秒内第二次不再重复刷日志
+        Assert.True(SslCertificateValidator.Validate(
+            uncoveredHost, rule, certificate, mismatch, warnings.Add));
+        Assert.Single(warnings);
     }
 
     [Fact]
