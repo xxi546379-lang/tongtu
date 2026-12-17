@@ -273,9 +273,10 @@ public sealed class BranchC19_ApplyScriptTests
         var work = NewTempDir();
         try
         {
+            var install = Path.Combine(work, "install");
             var script = UpdateService.BuildApplyScriptContent(
-                stagingDirectory: @"D:\tmp\staging",
-                installDirectory: @"D:\tmp\install",
+                stagingDirectory: Path.Combine(work, "staging"),
+                installDirectory: install,
                 executableName: "Tongtu.exe",
                 workDirectory: work,
                 healthPort: 443,
@@ -289,7 +290,8 @@ public sealed class BranchC19_ApplyScriptTests
             // 现在按可执行文件路径比对，并保留「路径读不出来按名字收」的兜底。
             Assert.Contains("function Stop-OldVersion", script, StringComparison.Ordinal);
             Assert.Contains("if ($path -ieq $target)", script, StringComparison.Ordinal);
-            Assert.Contains(@"$target = 'D:\tmp\install\Tongtu.exe'", script, StringComparison.Ordinal);
+            // 路径用 Path.Combine 生成，Linux/macOS 的 CI 上同样成立
+            Assert.Contains($"$target = '{Path.Combine(install, "Tongtu.exe")}'", script, StringComparison.Ordinal);
             // 调用方 PID 要写进脚本，保证发起更新的那个进程一定退出、不再占端口。
             Assert.Contains("$selfPid = 4321", script, StringComparison.Ordinal);
             // 回滚分支同样走 Stop-OldVersion，不能残留原来那行按名字全杀。
@@ -308,16 +310,18 @@ public sealed class BranchC19_ApplyScriptTests
         var work = NewTempDir();
         try
         {
+            var install = Path.Combine(work, "Program Files", "O'Brien 通途");
             var script = UpdateService.BuildApplyScriptContent(
-                stagingDirectory: @"C:\tmp a\staging",
-                installDirectory: @"C:\Program Files\O'Brien 通途",
+                stagingDirectory: Path.Combine(work, "staging a"),
+                installDirectory: install,
                 executableName: "Tongtu.exe",
                 workDirectory: work,
                 healthPort: 443,
                 selfPid: 0);
 
             // 单引号字符串里的 ' 要写成 ''，否则脚本直接语法错、更新静默失败。
-            Assert.Contains(@"$target = 'C:\Program Files\O''Brien 通途\Tongtu.exe'", script, StringComparison.Ordinal);
+            var quoted = Path.Combine(install, "Tongtu.exe").Replace("'", "''");
+            Assert.Contains($"$target = '{quoted}'", script, StringComparison.Ordinal);
             // 没传 PID 时不能去 Stop-Process -Id 0。
             Assert.Contains("$selfPid = 0", script, StringComparison.Ordinal);
             Assert.Contains("if ($selfPid -gt 0)", script, StringComparison.Ordinal);
