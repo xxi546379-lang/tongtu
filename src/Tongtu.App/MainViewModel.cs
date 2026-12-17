@@ -1734,7 +1734,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         else if (hostsApplied)
         {
-            pieces.Add($"hosts → 127.0.0.1:{options.HttpsPort}");
+            // 必须读实际监听地址：443 被别人占着时会走环回分离，监听和 hosts 都是 127.0.0.2，
+            // 这里写死 127.0.0.1 会把用户引到别人的服务上。
+            pieces.Add($"hosts → {options.ListenAddress}:{options.HttpsPort}");
         }
         else
         {

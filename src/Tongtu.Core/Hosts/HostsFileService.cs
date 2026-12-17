@@ -17,6 +17,10 @@ public sealed class HostsFileService
     /// <summary>hosts 是全局资源，进程内所有实例共用一把锁，串行化读改写。</summary>
     private static readonly object FileGate = new();
 
+    /// <summary>hosts 读写的重试次数与间隔：吃掉「上一个实例刚被强杀、句柄未释放」这类瞬时占用。</summary>
+    private const int IoRetryCount = 4;
+    private const int IoRetryDelayMs = 250;
+
     private readonly string hostsPath;
 
     public HostsFileService(string? overridePath = null)
@@ -49,7 +53,7 @@ public sealed class HostsFileService
         // 轻则后写的覆盖先写的，重则撞上文件被占用直接失败。整段读改写必须串行。
         lock (FileGate)
         {
-            var lines = File.Exists(hostsPath) ? File.ReadAllLines(hostsPath).ToList() : new List<string>();
+            var lines = File.Exists(hostsPath) ? ReadAllLinesRetrying(hostsPath) : new List<string>();
             // 文件已被历史问题清空（0 字节）时，先用系统默认内容打底，
             // 否则这次写进去的标记块会成为文件里唯一的内容，下次还原又变成空文件。
             if (IsBlank(lines))
@@ -103,7 +107,7 @@ public sealed class HostsFileService
 
         lock (FileGate)
         {
-            var lines = RemoveBlock(File.ReadAllLines(hostsPath).ToList());
+            var lines = RemoveBlock(ReadAllLinesRetrying(hostsPath));
             for (var i = 0; i < lines.Count; i++)
             {
                 if (lines[i].StartsWith(ConflictPrefix, StringComparison.Ordinal))
@@ -139,7 +143,11 @@ public sealed class HostsFileService
             return false;
         }
 
-        var lines = File.ReadAllLines(hostsPath).ToList();
+        var lines = TryReadAllLines(hostsPath);
+        if (lines is null)
+        {
+            return false;
+        }
         var begin = lines.FindIndex(line => line.Trim() == BeginMark);
         if (begin < 0)
         {
@@ -174,7 +182,13 @@ public sealed class HostsFileService
         var appliedV6 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var hasIpv6Entry = false;
         var inBlock = false;
-        foreach (var line in File.ReadAllLines(hostsPath))
+        var snapshot = TryReadAllLines(hostsPath);
+        if (snapshot is null)
+        {
+            return false;
+        }
+
+        foreach (var line in snapshot)
         {
             var trimmed = line.Trim();
             if (trimmed == BeginMark)
@@ -254,6 +268,57 @@ public sealed class HostsFileService
     }
 
     /// <summary>
+    /// 读 hosts：文件被别的进程独占（刚关掉上一个实例、杀毒软件正在扫）时重试三次。
+    /// </summary>
+    private List<string> ReadAllLinesRetrying(string path)
+    {
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= IoRetryCount; attempt++)
+        {
+            try
+            {
+                return File.ReadAllLines(path).ToList();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lastError = ex;
+                if (attempt < IoRetryCount)
+                {
+                    Thread.Sleep(IoRetryDelayMs);
+                }
+            }
+        }
+
+        throw DescribeIoError(lastError!, "hosts");
+    }
+
+    /// <summary>
+    /// 只读路径用：读不到就当「未生效」，不要让 UI 与巡检因为瞬时占用抛异常。
+    /// </summary>
+    private List<string>? TryReadAllLines(string path)
+    {
+        try
+        {
+            return ReadAllLinesRetrying(path);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static InvalidOperationException DescribeIoError(Exception error, string what)
+    {
+        return error is UnauthorizedAccessException
+            ? new InvalidOperationException(
+                $"没有读取写入 {what} 的权限，请以管理员身份（Windows）或 sudo（Linux/macOS）运行",
+                error)
+            : new InvalidOperationException(
+                $"{what} 被其它程序占用，操作失败（刚关闭上一个实例、杀毒软件扫描时常见），稍后重试或点「写入 hosts」",
+                error);
+    }
+
+    /// <summary>
     /// 临时文件 + 原子替换，避免写到一半崩溃留下空 hosts。
     /// </summary>
     private void WriteAllLinesAtomic(List<string> lines)
@@ -271,37 +336,57 @@ public sealed class HostsFileService
         }
 
         var tempPath = Path.Combine(directory, $".{Path.GetFileName(hostsPath)}.tongtu.tmp");
-        try
+
+        // 写失败最常见的两种情况都是瞬时的：刚被强杀的上一个实例还握着句柄、杀毒软件正在扫 hosts。
+        // 重试三次（间隔 200ms）能吃掉绝大多数，真失败时再按原因给不同的提示。
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= IoRetryCount; attempt++)
         {
-            File.WriteAllLines(tempPath, lines);
-            if (File.Exists(hostsPath))
+            try
             {
-                try
+                File.WriteAllLines(tempPath, lines);
+                if (File.Exists(hostsPath))
                 {
-                    File.Replace(tempPath, hostsPath, null);
+                    try
+                    {
+                        File.Replace(tempPath, hostsPath, null);
+                    }
+                    catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+                    {
+                        File.Move(tempPath, hostsPath, overwrite: true);
+                    }
                 }
-                catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+                else
                 {
                     File.Move(tempPath, hostsPath, overwrite: true);
                 }
+
+                return;
             }
-            else
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
-                File.Move(tempPath, hostsPath, overwrite: true);
+                lastError = ex;
+                if (attempt < IoRetryCount)
+                {
+                    Thread.Sleep(IoRetryDelayMs);
+                }
+            }
+            catch
+            {
+                SafeFile.TryDeleteTemp(tempPath);
+                throw;
             }
         }
-        catch (UnauthorizedAccessException ex)
-        {
-            SafeFile.TryDeleteTemp(tempPath);
-            throw new InvalidOperationException(
+
+        SafeFile.TryDeleteTemp(tempPath);
+
+        throw lastError is UnauthorizedAccessException
+            ? new InvalidOperationException(
                 "没有写入 hosts 的权限，请以管理员身份（Windows）或 sudo（Linux/macOS）运行",
-                ex);
-        }
-        catch
-        {
-            SafeFile.TryDeleteTemp(tempPath);
-            throw;
-        }
+                lastError)
+            : new InvalidOperationException(
+                "hosts 被其它程序占用，写入失败（刚关闭上一个实例、杀毒软件扫描时常见），稍后重试或点「写入 hosts」",
+                lastError);
     }
 
     /// <summary>

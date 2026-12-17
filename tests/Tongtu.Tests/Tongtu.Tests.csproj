@@ -23,6 +23,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Tongtu.Core\Tongtu.Core.csproj" />
+    <!-- C26：LogLine 的级别映射决定日志页配色，属于纯数据类，引用界面工程只为拿到这个类型。 -->
+    <ProjectReference Include="..\..\src\Tongtu.App\Tongtu.App.csproj" />
   </ItemGroup>
 
   <ItemGroup>
