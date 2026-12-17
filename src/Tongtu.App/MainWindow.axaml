@@ -210,6 +210,8 @@
                            ToolTip.Tip="只说此刻真正在生效的东西：接管方式来自实际写没写 hosts、端口有没有占用，域名行是各探测域名本轮选中的出口 IP。" />
                 <TextBlock Text="{Binding LinkModeText}" Classes="mono" FontSize="11"
                            Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" />
+                <!-- 三段信息（状态 / 链路 / 各域名出口）之间拉一条细线，避免七行字糊成一块 -->
+                <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,4,0,2" />
                 <ItemsControl ItemsSource="{Binding LinkRows}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate>
@@ -412,7 +414,7 @@
               </Grid>
             </Border>
 
-            <Grid Grid.Column="2" RowDefinitions="Auto,16,*">
+            <Grid Grid.Column="2" RowDefinitions="Auto,16,Auto">
               <Border Grid.Row="0" Classes="card" Padding="16">
                 <StackPanel Spacing="10">
                   <TextBlock Text="连接" Classes="h2" />
@@ -422,7 +424,7 @@
                 </StackPanel>
               </Border>
 
-              <Border Grid.Row="2" Classes="card" Padding="16">
+              <Border Grid.Row="2" Classes="card" Padding="16" VerticalAlignment="Top">
                 <Grid RowDefinitions="Auto,*,Auto">
                   <StackPanel Grid.Row="0" Spacing="10">
                     <TextBlock Text="峰值" Classes="h2" />
@@ -509,7 +511,7 @@
               </Grid>
             </Border>
 
-            <Border Grid.Column="2" Classes="card" Padding="16">
+            <Border Grid.Column="2" Classes="card" Padding="16" VerticalAlignment="Top">
               <StackPanel Spacing="10">
                 <TextBlock Text="建议" Classes="h2" />
                 <TextBlock Text="{Binding DiagnoseAdvice}" Classes="muted" TextWrapping="Wrap" />
@@ -524,11 +526,10 @@
 
         <!-- ================= 日志 ================= -->
         <Grid IsVisible="{Binding IsLogPage}" RowDefinitions="Auto,20,*">
+          <!-- 顶栏已有页面标题「日志」，这里不再重复一行大标题，只留一句口径说明 -->
           <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto">
-            <StackPanel Grid.Column="0" Spacing="2">
-              <TextBlock Text="运行日志" FontSize="16" FontWeight="SemiBold" />
-              <TextBlock Text="{Binding LogFileHintText}" Classes="micro" />
-            </StackPanel>
+            <TextBlock Grid.Column="0" Text="{Binding LogFileHintText}" Classes="micro"
+                       VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" Margin="0,0,12,0" VerticalAlignment="Center">
               <TextBlock Text="显示明细" Classes="micro" VerticalAlignment="Center" />
               <ToggleSwitch IsChecked="{Binding ShowLogDetails, Mode=TwoWay}" OnContent="" OffContent="" />
@@ -547,7 +548,7 @@
                             Classes.warn="{Binding IsWarn}"
                             Classes.error="{Binding IsError}"
                             Classes.fatal="{Binding IsFatal}"
-                            Padding="6,2" CornerRadius="4">
+                            Padding="8,3" CornerRadius="4">
                       <Grid ColumnDefinitions="60,52,*">
                         <TextBlock Grid.Column="0" Text="{Binding Time}" Classes="logline"
                                    Classes.debug="{Binding IsDebug}" Foreground="{DynamicResource Ink3}" />
@@ -602,7 +603,7 @@
               </StackPanel>
             </Border>
 
-            <Border Grid.Row="0" Grid.Column="2" Classes="card">
+            <Border Grid.Row="0" Grid.Column="2" Classes="card" VerticalAlignment="Top">
               <StackPanel Spacing="14">
                 <TextBlock Text="端口" Classes="h2" />
                 <Grid ColumnDefinitions="*,Auto">
@@ -645,7 +646,7 @@
               </StackPanel>
             </Border>
 
-            <Border Grid.Row="2" Grid.Column="2" Classes="card">
+            <Border Grid.Row="2" Grid.Column="2" Classes="card" VerticalAlignment="Top">
               <StackPanel Spacing="14">
                 <TextBlock Text="外观" Classes="h2" />
                 <Grid ColumnDefinitions="*,Auto">
@@ -675,22 +676,25 @@
                   <Button Grid.Column="1" Content="反馈问题" Classes="ghost" Click="OnOpenFeedbackClick" />
                 </Grid>
 
-                <!-- 上次异常退出的提示：程序自己崩了、被强杀、卡死，都会在这里浮出来 -->
-                <Border IsVisible="{Binding HasStartupNotice}" Background="#26FFB020"
-                        BorderBrush="#55FFB020" BorderThickness="1" CornerRadius="8" Padding="12">
+                <!-- 上次异常退出的提示：程序自己崩了、被强杀、卡死，都会在这里浮出来；
+                     用左侧 3px 品牌警示条代替整块高饱和底，避免抢走整页注意力 -->
+                <Border IsVisible="{Binding HasStartupNotice}" Background="{DynamicResource LogWarnBg}"
+                        BorderBrush="{DynamicResource Warn}" BorderThickness="3,0,0,0" CornerRadius="8" Padding="12,10">
                   <Grid ColumnDefinitions="*,Auto">
                     <StackPanel Grid.Column="0" Spacing="4">
-                      <TextBlock Text="上次运行异常结束" FontSize="12" FontWeight="SemiBold" />
+                      <TextBlock Text="上次运行异常结束" FontSize="12.5" FontWeight="SemiBold"
+                                 Foreground="{DynamicResource Warn}" />
                       <TextBlock Text="{Binding StartupNoticeText}" Classes="micro" TextWrapping="Wrap" />
                     </StackPanel>
-                    <Button Grid.Column="1" Content="知道了" Classes="plain" VerticalAlignment="Top"
+                    <Button Grid.Column="1" Content="知道了" Classes="plain" VerticalAlignment="Center"
                             Click="OnDismissStartupNoticeClick" />
                   </Grid>
                 </Border>
 
                 <Border Height="1" Background="{DynamicResource BorderBrush}" />
 
-                <Grid ColumnDefinitions="Auto,*,Auto">
+                <!-- 两个设置拆成两行：一行两语义会让「保留天数」和「异常自动记录」看起来像同一组 -->
+                <Grid ColumnDefinitions="Auto,*">
                   <TextBlock Grid.Column="0" Text="保留天数" Classes="muted" VerticalAlignment="Center" />
                   <Border Grid.Column="1" CornerRadius="8" Background="{DynamicResource Panel2}"
                           Padding="2" HorizontalAlignment="Left" Margin="12,0,0,0">
@@ -700,11 +704,15 @@
                       <Button Content="90 天" Classes="seg" Classes.active="{Binding Keep90Active}" Click="OnKeep90Click" />
                     </StackPanel>
                   </Border>
-                  <Grid Grid.Column="2" ColumnDefinitions="Auto,Auto">
-                    <TextBlock Grid.Column="0" Text="异常自动记录" Classes="muted" VerticalAlignment="Center" />
-                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding RecordCrashes, Mode=TwoWay}"
-                                  OnContent="" OffContent="" Margin="10,0,0,0" />
-                  </Grid>
+                </Grid>
+
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="异常自动记录" Classes="muted" />
+                    <TextBlock Text="崩溃、卡死、被强杀时自动落一份故障日志，下次启动提示" Classes="micro" TextWrapping="Wrap" />
+                  </StackPanel>
+                  <ToggleSwitch Grid.Column="1" IsChecked="{Binding RecordCrashes, Mode=TwoWay}"
+                                OnContent="" OffContent="" VerticalAlignment="Center" Margin="10,0,0,0" />
                 </Grid>
 
                 <Border Height="1" Background="{DynamicResource BorderBrush}" />

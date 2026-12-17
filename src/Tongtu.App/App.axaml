@@ -6,6 +6,10 @@
   <!-- 设计令牌：深/浅两套，切换主题只换字典，不写两套界面 -->
   <Application.Resources>
     <ResourceDictionary>
+      <!-- Fluent 默认焦点环是系统白/黑，这里换成本项目的品牌青，键盘导航时才不跳系统色 -->
+      <SolidColorBrush x:Key="FocusStrokeColorOuter" Color="#2FD3C5" />
+      <SolidColorBrush x:Key="FocusStrokeColorInner" Color="#0B0E12" />
+
       <ResourceDictionary.ThemeDictionaries>
 
         <ResourceDictionary x:Key="Dark">
@@ -17,10 +21,11 @@
           <SolidColorBrush x:Key="BorderBrush" Color="#1FFFFFFF" />
           <SolidColorBrush x:Key="Ink1" Color="#F2F5F9" />
           <SolidColorBrush x:Key="Ink2" Color="#A7B0BE" />
-          <SolidColorBrush x:Key="Ink3" Color="#6E7787" />
+          <!-- FB-347：Ink3 承 11px 副文本，原 #6E7787 在卡片上只有 3.75:1，低于 WCAG AA 4.5:1 -->
+          <SolidColorBrush x:Key="Ink3" Color="#8A94A6" />
           <SolidColorBrush x:Key="ScoreArc" Color="#EAF0F7" />
           <SolidColorBrush x:Key="Accent" Color="#2FD3C5" />
-          <SolidColorBrush x:Key="AccentSoft" Color="#242FD3C5" />
+          <SolidColorBrush x:Key="AccentSoft" Color="#2E2FD3C5" />
           <SolidColorBrush x:Key="OnAccent" Color="#07211E" />
           <SolidColorBrush x:Key="Up" Color="#3FCB86" />
           <SolidColorBrush x:Key="Warn" Color="#E8A33D" />
@@ -28,8 +33,8 @@
           <SolidColorBrush x:Key="SeriesDown" Color="#3FCB86" />
           <SolidColorBrush x:Key="SeriesUp" Color="#4FA8D8" />
           <SolidColorBrush x:Key="Scrim" Color="#99101418" />
-          <SolidColorBrush x:Key="LogWarnBg" Color="#1AE8A33D" />
-          <SolidColorBrush x:Key="LogErrorBg" Color="#1AF0716B" />
+          <SolidColorBrush x:Key="LogWarnBg" Color="#14E8A33D" />
+          <SolidColorBrush x:Key="LogErrorBg" Color="#14F0716B" />
           <!-- 让开关跟着品牌色走，不用系统蓝 -->
           <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#2FD3C5" />
           <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#2FD3C5" />
@@ -47,10 +52,10 @@
           <SolidColorBrush x:Key="BorderBrush" Color="#1A12161A" />
           <SolidColorBrush x:Key="Ink1" Color="#0F1319" />
           <SolidColorBrush x:Key="Ink2" Color="#48505C" />
-          <SolidColorBrush x:Key="Ink3" Color="#77808D" />
+          <SolidColorBrush x:Key="Ink3" Color="#5C6572" />
           <SolidColorBrush x:Key="ScoreArc" Color="#1A2028" />
           <SolidColorBrush x:Key="Accent" Color="#0E8C82" />
-          <SolidColorBrush x:Key="AccentSoft" Color="#1A0E8C82" />
+          <SolidColorBrush x:Key="AccentSoft" Color="#2E0E8C82" />
           <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF" />
           <SolidColorBrush x:Key="Up" Color="#1E8A5F" />
           <SolidColorBrush x:Key="Warn" Color="#B77A16" />
@@ -58,8 +63,8 @@
           <SolidColorBrush x:Key="SeriesDown" Color="#1E8A5F" />
           <SolidColorBrush x:Key="SeriesUp" Color="#1F6E8C" />
           <SolidColorBrush x:Key="Scrim" Color="#6614171C" />
-          <SolidColorBrush x:Key="LogWarnBg" Color="#14E8A33D" />
-          <SolidColorBrush x:Key="LogErrorBg" Color="#14C0453C" />
+          <SolidColorBrush x:Key="LogWarnBg" Color="#12E8A33D" />
+          <SolidColorBrush x:Key="LogErrorBg" Color="#12C0453C" />
           <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#0E8C82" />
           <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#0E8C82" />
           <SolidColorBrush x:Key="ToggleSwitchStrokeOn" Color="#0E8C82" />
@@ -97,7 +102,7 @@
       <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
     </Style>
     <Style Selector="TextBlock.h2">
-      <Setter Property="FontSize" Value="14" />
+      <Setter Property="FontSize" Value="15" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
     </Style>
@@ -155,14 +160,22 @@
       <Setter Property="Foreground" Value="{DynamicResource Down}" />
       <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
+    <!-- 日志行：级别色块 + 左侧 2px 色条，扫一眼就能定位故障行 -->
+    <Style Selector="Border.logrow">
+      <Setter Property="BorderThickness" Value="2,0,0,0" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+    </Style>
     <Style Selector="Border.logrow.warn">
       <Setter Property="Background" Value="{DynamicResource LogWarnBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Warn}" />
     </Style>
     <Style Selector="Border.logrow.error">
       <Setter Property="Background" Value="{DynamicResource LogErrorBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Down}" />
     </Style>
     <Style Selector="Border.logrow.fatal">
       <Setter Property="Background" Value="{DynamicResource LogErrorBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Down}" />
     </Style>
 
     <!-- 状态点 -->
@@ -184,12 +197,14 @@
     </Style>
 
     <!-- 卡片 -->
-    <!-- 卡片：去掉描边，层级交给留白与底色差 -->
+    <!-- 卡片：去掉描边，层级交给留白与底色差；圆角收敛为 12（容器）/ 8（控件）/ 999（胶囊）三档 -->
     <Style Selector="Border.card">
       <Setter Property="Background" Value="{DynamicResource Card}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="14" />
+      <Setter Property="CornerRadius" Value="12" />
       <Setter Property="Padding" Value="20" />
+      <!-- 浅色主题下白卡贴浅灰底几乎无边界，加一层极淡投影让卡片浮起来；深色底上几乎不可见 -->
+      <Setter Property="BoxShadow" Value="0 1 2 0 #0D000000" />
     </Style>
     <Style Selector="Border.tile">
       <Setter Property="Background" Value="Transparent" />
@@ -210,13 +225,15 @@
     </Style>
 
     <!-- 按钮 -->
+    <!-- 按钮：MinHeight 对齐 Fluent 控件 32px，避免与输入框、下拉框基线不齐 -->
     <Style Selector="Button">
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
       <Setter Property="CornerRadius" Value="8" />
-      <Setter Property="Padding" Value="14,7" />
+      <Setter Property="Padding" Value="14,6" />
+      <Setter Property="MinHeight" Value="32" />
       <Setter Property="FontSize" Value="13" />
       <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI" />
     </Style>
@@ -226,6 +243,29 @@
     </Style>
     <Style Selector="Button:pressed /template/ ContentPresenter">
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
+    </Style>
+
+    <!-- hover / pressed 之间加 120ms 过渡，去掉硬切；背景在模板的 ContentPresenter 上，绑事件源 -->
+    <Style Selector="Button /template/ ContentPresenter">
+      <Setter Property="Transitions">
+        <Transitions>
+          <BrushTransition Property="Background" Duration="0:0:0.12" />
+        </Transitions>
+      </Setter>
+    </Style>
+
+    <!-- FB-348：键盘 Tab 时必须看得见焦点（WCAG 2.4.7），品牌色 2px 描边，对比度 > 3:1 -->
+    <Style Selector="Button:focus-visible /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="Button.plain:focus-visible">
+      <Setter Property="BorderThickness" Value="2" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
+    </Style>
+    <Style Selector="Button.link:focus-visible">
+      <Setter Property="BorderThickness" Value="2" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
     </Style>
 
     <Style Selector="Button.primary">
@@ -261,6 +301,7 @@
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="Foreground" Value="{DynamicResource Accent}" />
       <Setter Property="Padding" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
       <Setter Property="FontSize" Value="12" />
     </Style>
 
@@ -323,7 +364,7 @@
     <Style Selector="ListBoxItem">
       <Setter Property="Padding" Value="0" />
       <Setter Property="MinHeight" Value="36" />
-      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="CornerRadius" Value="8" />
     </Style>
     <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="{DynamicResource Hover}" />
@@ -337,10 +378,11 @@
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
       <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="MinHeight" Value="32" />
       <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
       <Setter Property="FontSize" Value="11.5" />
-      <Setter Property="Padding" Value="12,10" />
+      <Setter Property="Padding" Value="12,8" />
     </Style>
 
     <!-- 诊断步骤卡 -->
@@ -360,13 +402,14 @@
       <Setter Property="BorderThickness" Value="3,1,1,1" />
     </Style>
 
-    <!-- 主题分段控件 -->
+    <!-- 主题分段控件：扁平小号按钮，不跟随全局 32 高 -->
     <Style Selector="Button.seg">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
       <Setter Property="CornerRadius" Value="6" />
-      <Setter Property="Padding" Value="14,5" />
+      <Setter Property="Padding" Value="14,4" />
+      <Setter Property="MinHeight" Value="26" />
       <Setter Property="FontSize" Value="12" />
     </Style>
     <Style Selector="Button.seg.active">
