@@ -16,6 +16,12 @@ public sealed class BranchC24_PortGuardTests
     [Fact]
     public void WildcardOwner_IsInvisibleToBindCheck_ButVisibleToNetstatScan()
     {
+        // 这条事实是 Windows 的套接字语义：Linux/macOS 上通配与回环互相冲突，绑定直接失败。
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
         using var squatter = new TcpListener(IPAddress.Any, 0);
         squatter.Start();
         var port = ((IPEndPoint)squatter.LocalEndpoint).Port;
