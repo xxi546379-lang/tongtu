@@ -40,8 +40,20 @@ public interface IUpstreamProbe
 /// </summary>
 public sealed class UpstreamProbe : IUpstreamProbe
 {
-    /// <summary>单个候选从建连到拿到 HTTP 状态行的总预算。</summary>
-    private static readonly TimeSpan TotalProbeTimeout = TimeSpan.FromSeconds(12);
+    /// <summary>
+    /// 单个候选从建连到拿到 HTTP 状态行的总预算。
+    /// 12 秒对国内到 Fastly/GitHub CDN 的慢链路太紧：实测 githubstatus.com 握手就要 6 秒、
+    /// objects.githubusercontent.com 单请求 0.9–16 秒抖动，12 秒会把「慢」判成「死」，
+    /// 于是可用域名被标成失败、健康分被误伤。放宽到 20 秒。
+    /// </summary>
+    private static readonly TimeSpan TotalProbeTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// 单个域名内的候选并发上限。一个域名最多 6 个候选、巡检同时跑 4 个域名，
+    /// 全并行就是 24 条 TLS 同时在慢链路上排队，越排队越超时，形成"越测越差"。
+    /// 限到 3 条后并发峰值减半，结果更接近真实单请求体验。
+    /// </summary>
+    private const int CandidateConcurrency = 3;
 
     /// <summary>TLS 已通后，等 HTTP 状态行的预算。半死节点在这里必然超时。</summary>
     private static readonly TimeSpan HttpResponseTimeout = TimeSpan.FromSeconds(5);
@@ -72,9 +84,21 @@ public sealed class UpstreamProbe : IUpstreamProbe
             return Array.Empty<ProbeResult>();
         }
 
-        // 并行探测：串行 6 个候选最坏要 6 × 12 秒，加一级 HTTP 预验后必须并行才不会拖慢巡检。
-        var probed = await Task.WhenAll(targets.Select(target => ProbeOneAsync(host, config, target, cancellationToken)))
-            .ConfigureAwait(false);
+        // 并行探测：串行 6 个候选最坏要 6 × 20 秒，加一级 HTTP 预验后必须并行才不会拖慢巡检。
+        // 但并行度要压住：并发过高会让慢链路自己把自己挤超时（见 CandidateConcurrency 注释）。
+        using var gate = new SemaphoreSlim(CandidateConcurrency, CandidateConcurrency);
+        var probed = await Task.WhenAll(targets.Select(async target =>
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await ProbeOneAsync(host, config, target, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        })).ConfigureAwait(false);
 
         // 按「延迟 + 稳定性惩罚」升序返回，调用方直接取第一个即可
         return probed
@@ -135,7 +159,7 @@ public sealed class UpstreamProbe : IUpstreamProbe
             // 原来这类异常落到下面的通用分支，日志里只剩英文 "The operation was canceled."，
             // 既看不出是「超时」还是「被取消」，也看不出超时多久，巡检 WARN 会变成无法归因的噪声。
             var reason = timeoutSource.IsCancellationRequested
-                ? $"探测超时：{TotalProbeTimeout.TotalSeconds:F0} 秒内未完成 TLS/HTTP 验证（该节点在此网络下不可用）"
+                ? $"探测超时：{TotalProbeTimeout.TotalSeconds:F0} 秒内未完成 TLS/HTTP 验证（该节点可能只是慢，本轮跳过）"
                 : $"探测被中断：{ex.Message}";
             await resolver.RemoveValidatedAsync(host, candidate.Address).ConfigureAwait(false);
             reliability.Record(candidate.Address, success: false);

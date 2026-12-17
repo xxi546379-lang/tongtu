@@ -66,6 +66,20 @@ public sealed class BranchV10_AppLogicTests
         Assert.Equal(expected, RuntimeStatusText.ModeText(degraded, hostsApplied, connectListening, port));
     }
 
+    /// <summary>
+    /// 启动瞬间（正写 hosts）不能先说「未接管」，否则用户以为启动失败；写完后仍是真值优先。
+    /// </summary>
+    [Theory]
+    [InlineData(false, false, true, "hosts 接管中…")]
+    [InlineData(false, false, false, "hosts 未接管")]
+    [InlineData(false, true, true, "hosts 已接管")]
+    [InlineData(true, false, true, "端口降级：443 被占用")]
+    public void ModeText_SettlingOnlyShowsTransitionWhenHostsPending(bool degraded, bool hostsApplied, bool settling, string expected)
+    {
+        Assert.Equal(expected, RuntimeStatusText.ModeText(degraded, hostsApplied, false, 38457, settling));
+        Assert.StartsWith(expected, RuntimeStatusText.ModeText(degraded, hostsApplied, true, 38457, settling));
+    }
+
     [Fact]
     public void HostsWarningText_IsConstantOriginal()
     {

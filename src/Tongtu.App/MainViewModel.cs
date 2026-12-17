@@ -54,6 +54,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool connectEnabled;
     private bool busy;
 
+    // 启动流程正在写 hosts（UI 线程读、启动任务写）：这段时间状态栏给「接管中…」过渡文案。
+    private volatile bool hostsSettling;
+
     // CONNECT 开关串行落地：执行中重复点击只记最后一次目标值。
     private bool connectApplyBusy;
     private bool connectApplyPending;
@@ -920,7 +923,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (runtime.ListenMode == ProxyListenMode.Hosts && !SafeIsHostsApplied())
             {
                 AppSession.Stage("写入 hosts");
-                await ApplyHostsAsync();
+                hostsSettling = true;
+                try
+                {
+                    await ApplyHostsAsync();
+                }
+                finally
+                {
+                    hostsSettling = false;
+                }
             }
 
             // 后台预热：接管集里有 16 个域名不在测速集里（README 图片、Release 落点、Pages），
@@ -1678,11 +1689,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         HostsWarningText = RuntimeStatusText.HostsWarningText;
 
         // 状态栏文案统一在刷新时按真实现状生成，避免出现"灯是绿的但 hosts 没写"。
+        // 启动流程正在写 hosts 的这几秒给过渡文案，否则会先亮一下「未接管」，看着像启动失败。
         ModeText = RuntimeStatusText.ModeText(
             runtime.ListenMode == ProxyListenMode.PortDegraded,
             hostsApplied,
             runtime.ConnectServer.IsListening,
-            runtime.Options.ConnectProxyPort);
+            runtime.Options.ConnectProxyPort,
+            hostsSettling);
 
         RefreshLink(hostsApplied);
 

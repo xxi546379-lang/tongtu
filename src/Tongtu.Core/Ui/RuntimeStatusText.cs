@@ -19,15 +19,21 @@ public static class RuntimeStatusText
 
     /// <summary>
     /// 对应原 RefreshRuntimeState 里的 ModeText：
-    /// 端口降级 / hosts 已接管 / hosts 未接管 三选一；CONNECT 在监听时追加 " + CONNECT {port}"。
+    /// 端口降级 / hosts 已接管 / hosts 接管中 / hosts 未接管 四选一；CONNECT 在监听时追加 " + CONNECT {port}"。
     /// </summary>
-    public static string ModeText(bool portDegraded, bool hostsApplied, bool connectListening, int connectPort)
+    /// <param name="hostsSettling">
+    /// 启动流程正在写 hosts。此时按「已接管 / 未接管」二选一都会说错话：
+    /// 写之前显示「未接管」像是失败了，写完之后才有真值，所以单独给一个过渡文案。
+    /// </param>
+    public static string ModeText(bool portDegraded, bool hostsApplied, bool connectListening, int connectPort, bool hostsSettling = false)
     {
         var mode = portDegraded
             ? "端口降级：443 被占用"
             : hostsApplied
                 ? "hosts 已接管"
-                : "hosts 未接管";
+                : hostsSettling
+                    ? "hosts 接管中…"
+                    : "hosts 未接管";
         return connectListening ? $"{mode} + CONNECT {connectPort}" : mode;
     }
 
