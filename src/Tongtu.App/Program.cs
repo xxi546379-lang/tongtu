@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using Avalonia;
 using Tongtu.Core;
+using Tongtu.Core.Ui;
 
 namespace Tongtu.App;
 
@@ -66,7 +67,8 @@ internal static class Program
             var crashed = HasNativeCrashEvidence(paths.Root, previous);
             if (crashed || previous.Ran >= TimeSpan.FromSeconds(30))
             {
-                StartupNotice = Describe(previous);
+                StartupNotice = SessionNotice.Describe(
+                    previous.Stage, previous.StartedAt, previous.LastHeartbeat, crashed);
                 LogFile.AppendFault(StartupNotice);
             }
         }
@@ -216,17 +218,6 @@ internal static class Program
         }
 
         return false;
-    }
-
-    private static string Describe(PreviousSession previous)
-    {
-        var ran = previous.Ran < TimeSpan.FromMinutes(1)
-            ? $"{Math.Max(1, (int)previous.Ran.TotalSeconds)} 秒"
-            : $"{Math.Max(1, (int)previous.Ran.TotalMinutes)} 分钟";
-
-        // 横幅标题已经写了「上次运行异常结束」，正文不再重复这半句，只讲卡在哪、跑了多久、心跳停在哪。
-        return $"卡在「{previous.Stage}」，"
-               + $"从 {previous.StartedAt:MM-dd HH:mm:ss} 起共运行 {ran}，最后一次心跳 {previous.LastHeartbeat:HH:mm:ss}。";
     }
 
     private static void WriteCrashLog(Exception? exception)

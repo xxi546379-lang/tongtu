@@ -95,14 +95,16 @@ internal static class AppSession
                     && string.Equals(
                         process.ProcessName,
                         System.Diagnostics.Process.GetCurrentProcess().ProcessName,
-                        StringComparison.OrdinalIgnoreCase))
+                        StringComparison.OrdinalIgnoreCase)
+                    && LooksLikeSameRun(process, previous.StartedAt))
                 {
                     return null;
                 }
             }
-            catch (ArgumentException)
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+                or System.ComponentModel.Win32Exception or NotSupportedException)
             {
-                // 进程已不存在，确实是异常退出
+                // 进程已不存在（或读不到状态），确实是异常退出
             }
 
             return previous;
@@ -110,6 +112,27 @@ internal static class AppSession
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 进程启动时间与会话起点是否吻合，用来挡住 PID 复用：上一实例早已退出，
+    /// PID 被另一个同名实例复用（同时开着便携版），只看 PID 和进程名会误判成「还活着」，
+    /// 于是跳过 hosts 残留还原，用户就带着指向 127.0.0.1 的 hosts 断在网里。
+    /// </summary>
+    private static bool LooksLikeSameRun(System.Diagnostics.Process process, DateTimeOffset startedAt)
+    {
+        try
+        {
+            var delta = (process.StartTime.ToUniversalTime() - startedAt.UtcDateTime).Duration();
+            return delta <= TimeSpan.FromMinutes(2);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException
+            or System.ComponentModel.Win32Exception)
+        {
+            // 读不到启动时间时保守认为仍是同一实例：漏报一次异常退出的代价，
+            // 比把真正在运行的实例当成残留去还原 hosts 小。
+            return true;
         }
     }
 
