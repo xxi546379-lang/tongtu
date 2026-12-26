@@ -60,6 +60,26 @@ public sealed class LocalDnsHandler
             return DnsWire.BuildResponse(id, question, Array.Empty<IPAddress>(), rcode: 2, ttlSeconds);
         }
 
+        // 命中的域名本来就应该有地址：拿到空结果说明上游没解析出来（超时、被污染、缓存刚被清空），
+        // 不是「这个域名真的没有 A 记录」。这时候回 NOERROR 空应答，Windows 会当成 NODATA 记住，
+        // 用户要干等到 TTL 过期才能再解析；回 SERVFAIL 客户端才会按标准去重试或改用备用 DNS。
+        if (addresses.Count == 0)
+        {
+            return DnsWire.BuildResponse(id, question, Array.Empty<IPAddress>(), rcode: 2, ttlSeconds);
+        }
+
+        // 只拿到另一族的地址（例如 IPv4 候选被临时标记失败、只剩 IPv6）：这时回空应答是错的。
+        // 实测 raw.githubusercontent.com / avatars.githubusercontent.com 的 A 查询就长期回「NOERROR 0 条」，
+        // Windows 会当成 NODATA 负缓存，客户端于是再也不走 IPv4，表现成「域名解析不出来」。
+        // 交回上游按原样回答，至少不会把这一族解析打断。
+        var family = question.Type == DnsWire.TypeAaaa
+            ? System.Net.Sockets.AddressFamily.InterNetworkV6
+            : System.Net.Sockets.AddressFamily.InterNetwork;
+        if (!addresses.Any(address => address.AddressFamily == family))
+        {
+            return await forward(query, cancellationToken).ConfigureAwait(false);
+        }
+
         return DnsWire.BuildResponse(id, question, addresses, rcode: 0, ttlSeconds);
     }
 }

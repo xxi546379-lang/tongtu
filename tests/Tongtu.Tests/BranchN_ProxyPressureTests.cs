@@ -17,7 +17,9 @@ namespace Tongtu.Tests;
 /// 在进程内以本地回环桩 + 不可达上游驱动 CONNECT/转发/上游竞速各通道，
 /// 校验开闭计数配对、drain 后 gauge 归零、无残留监听端口、无未观测异常与挂死。
 /// 断言只依赖稳定不变量（计数有界、归零、端口释放），不做毫秒级时序断言。
+/// 但 TrafficMeter.Shared 是进程级单例，与会 Reset() 全表的用例必须串行，否则基线被清掉。
 /// </summary>
+[Collection("HostTrafficLedger")]
 public sealed class BranchN_ProxyPressureTests
 {
     private static int FreePort()
@@ -320,12 +322,38 @@ public sealed class BranchN_ProxyPressureTests
         Assert.Empty(clientErrors);
     }
 
+    /// <summary>
+    /// 本机回环连接的重试：全量并行跑时，前一秒刚打完几十条连接，Windows 的临时端口
+    /// 还在 TIME_WAIT 里，偶发 10048（AddressAlreadyInUse）或监听队列被瞬间打满导致的
+    /// 10061（ConnectionRefused）。这两种都是本机资源抖动，不是被测代码的问题，
+    /// 重试即可；其余错误照旧上报。
+    /// </summary>
+    private static async Task ConnectLoopbackWithRetryAsync(TcpClient client, int port)
+    {
+        const int attempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                return;
+            }
+            catch (SocketException ex) when (attempt < attempts
+                && ex.SocketErrorCode is SocketError.AddressAlreadyInUse
+                    or SocketError.AddressNotAvailable
+                    or SocketError.ConnectionRefused)
+            {
+                await Task.Delay(50 * attempt);
+            }
+        }
+    }
+
     private static async Task RunConnectClientAsync(int port, int behavior, List<Exception> errors)
     {
         var client = new TcpClient();
         try
         {
-            await client.ConnectAsync(IPAddress.Loopback, port);
+            await ConnectLoopbackWithRetryAsync(client, port);
             var stream = client.GetStream();
             switch (behavior)
             {

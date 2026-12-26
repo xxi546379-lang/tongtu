@@ -17,17 +17,84 @@ namespace Tongtu.Core.Http;
 /// </summary>
 public sealed class UpstreamConnector
 {
-    /// <summary>错峰间隔：给最快的那条一点先手优势，避免一上来就开满连接把上游打醒。</summary>
+    /// <summary>错峰间隔缺省值：没有可用延迟测量时用它。</summary>
     private const int StaggerDelayMs = 200;
+
+    /// <summary>错峰间隔下限：再快也不低于 100ms，避免高丢包网络下同时灌出多条连接。</summary>
+    private const int MinStaggerDelayMs = 100;
+
+    /// <summary>错峰间隔上限：再慢也不超过 400ms，否则第二候选要等太久。</summary>
+    private const int MaxStaggerDelayMs = 400;
+
+    /// <summary>
+    /// 单个候选的建连预算上限（含 TLS 握手）。实测正常 GitHub 边缘 200～400 毫秒就能连上并握手，
+    /// 通不了就是十几秒黑洞；旧口径直接吃配置里的 10 秒，四个候选轮完再清缓存重解析一轮，
+    /// 最坏 20 秒才吐 502，比浏览器自己的超时还长。
+    /// </summary>
+    internal const int PerAttemptConnectMs = 4000;
+
+    /// <summary>
+    /// 一次请求的总建连预算（两轮竞速加起来）。用完立刻按「连不上」失败，让客户端重试，
+    /// 而不是让用户盯着转圈等 20 秒。配置的 connectTimeout 更小时以配置为准。
+    /// </summary>
+    internal const int TotalConnectBudgetMs = 9000;
+
+    /// <summary>
+    /// 「候选全在失败缓存里」时的短探测预算：只用来确认某个已知死地址是否已恢复。
+    /// 真恢复时 TCP/TLS 握手几百毫秒就通；探不到就尽快失败，别把整轮预算耗在死地址上。
+    /// </summary>
+    internal static readonly TimeSpan SeedProbeBudget = TimeSpan.FromMilliseconds(2500);
+
+    /// <summary>建连超时的轻度降级：抖动期不该让候选被拉黑整整一分钟。</summary>
+    internal static readonly TimeSpan TimeoutFailureTtl = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 解析阶段单独封顶：DoH + 传统 DNS + 逐候选 TCP 复测在坏网络下会超过整次请求的预算，
+    /// 让请求连一次真实连接都没试就失败。超了就交给内置边缘池兜底。
+    /// </summary>
+    internal static readonly TimeSpan ResolveBudget = TimeSpan.FromMilliseconds(3500);
+
+    /// <summary>
+    /// 按最快候选的实测延迟决定错峰间隔（RFC 8305 建议接近首包重传时间，也就是约 1 倍 RTT）。
+    /// 固定 200ms 在快网络里太保守（首选族坏掉要白等），在慢网络里又太激进（一次性开多条打醒上游）。
+    /// </summary>
+    internal static int ComputeStaggerDelayMs(IReadOnlyList<ResolvedAddress> candidates)
+    {
+        var fastest = int.MaxValue;
+        foreach (var candidate in candidates)
+        {
+            if (candidate.LatencyMs is { } ms && ms < fastest)
+            {
+                fastest = ms;
+            }
+        }
+
+        if (fastest == int.MaxValue)
+        {
+            return StaggerDelayMs;
+        }
+
+        return Math.Clamp(fastest, MinStaggerDelayMs, MaxStaggerDelayMs);
+    }
 
     private readonly DomainResolver resolver;
     private readonly TimeSpan connectTimeout;
+    private readonly TimeSpan totalBudget;
     private readonly Action<string>? warn;
+
+    /// <summary>
+    /// 前端（反向代理）真实连上某个地址后回馈，把「刚刚确实能用」的地址交给隧道选路缓存。
+    /// 隧道选路本身要先跑一轮预验（6 秒起），而同一时刻前端早已证明某地址可用；
+    /// 不回馈的话就会出现「浏览器打得开、git clone 报无可用上游」。
+    /// </summary>
+    public Action<string, IPAddress, int>? OnUsable { get; set; }
 
     public UpstreamConnector(DomainResolver resolver, int connectTimeoutMs, Action<string>? warn = null)
     {
         this.resolver = resolver;
-        connectTimeout = TimeSpan.FromMilliseconds(connectTimeoutMs);
+        // 单候选最多 4 秒：正常边缘 200～400 毫秒，4 秒已有十倍余量；黑洞场景不再白等 10 秒。
+        connectTimeout = TimeSpan.FromMilliseconds(Math.Clamp(connectTimeoutMs, 1, PerAttemptConnectMs));
+        totalBudget = TimeSpan.FromMilliseconds(Math.Clamp(connectTimeoutMs, 1, TotalConnectBudgetMs));
         this.warn = warn;
     }
 
@@ -39,8 +106,39 @@ public sealed class UpstreamConnector
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        // 总预算：两轮竞速共用。用完就按超时失败，别让请求一直挂到客户端自己掐断。
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(totalBudget);
+        var token = budget.Token;
+
         var failures = new ConcurrentBag<Exception>();
-        var addresses = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
+        var addresses = await ResolveAsync(host, port, config, token).ConfigureAwait(false);
+        var seedOnly = false;
+        if (addresses.Count == 0)
+        {
+            // 解析全空时用内置边缘池兜底：CONNECT 与前端共用同一批 GitHub 边缘，
+            // 前端能连上的地址没有理由在解析为空时被直接放弃。
+            addresses = resolver.GetSeedFallback(host, port, includeFailed: true);
+            seedOnly = addresses.Count > 0;
+        }
+
+        if (seedOnly)
+        {
+            // 走到这里说明解析给不出任何候选，兜底池里的地址又都在失败缓存里（已知连不上）。
+            // 之前这种状态仍按整轮预算（9 秒）逐个重拨死地址，实测 github.io 每次请求都白等
+            // 7.4~9 秒才必定 502。这里只做一次短探测：真恢复了 TCP 握手几百毫秒就通，
+            // 探测不到就尽快失败，让客户端自己重试并把等待还给用户。
+            var probed = await RaceAsync(addresses, SeedProbeBudget).ConfigureAwait(false);
+            if (probed is not null)
+            {
+                return probed;
+            }
+
+            ThrowIfExhausted();
+            throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP（候选均在失败缓存中）", failures.ToArray());
+        }
+
         var stream = await RaceAsync(addresses).ConfigureAwait(false);
         if (stream is not null)
         {
@@ -48,34 +146,85 @@ public sealed class UpstreamConnector
         }
 
         // 外部取消不能被竞速失败路径吞成“全候选不可达”：否则请求中止会被误记为连接失败。
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfExhausted();
 
         // 首轮候选全灭常见于命中了已过期的 IP 快照/缓存（上游换 IP、节点失效）。
-        // 清缓存后再解析一轮，避免冷启动或换 IP 后的第一个请求直接 502。
-        resolver.Clear();
-        var refreshed = await resolver.ResolveAsync(host, port, config, cancellationToken).ConfigureAwait(false);
+        // 只作废本域名这一条缓存，不清整张——抖动时浏览器并发十几条连接，全局清空会放大成 DNS 风暴。
+        resolver.Invalidate(host, port);
+        var refreshed = await ResolveAsync(host, port, config, token).ConfigureAwait(false);
         stream = await RaceAsync(refreshed).ConfigureAwait(false);
         if (stream is not null)
         {
             return stream;
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfExhausted();
         throw new AggregateException($"无法连接到 {host}:{port} 的任何 IP", failures.ToArray());
 
-        async Task<Stream?> RaceAsync(IReadOnlyList<ResolvedAddress> candidates)
+        /// <summary>
+        /// 解析阶段的预算：DoH + 传统 DNS + 逐个候选 TCP 复测，坏网络下能吃掉整个总预算，
+        /// 结果一个真实连接都没试就失败（实测日志「解析 github.com:443 用完整建连预算仍未完成」）。
+        /// 所以解析单独封顶，超时就直接交给边缘池兜底，把剩下的预算留给真正的建连。
+        /// </summary>
+        async Task<IReadOnlyList<ResolvedAddress>> ResolveAsync(
+            string targetHost,
+            int targetPort,
+            RouteRule targetConfig,
+            CancellationToken token)
+        {
+            using var resolveSource = CancellationTokenSource.CreateLinkedTokenSource(token);
+            resolveSource.CancelAfter(ResolveBudget);
+            try
+            {
+                return await resolver.ResolveAsync(targetHost, targetPort, targetConfig, resolveSource.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                // 解析超预算：不是客户端断开，交给调用方用边缘池兜底
+                return Array.Empty<ResolvedAddress>();
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"解析 {targetHost}:{targetPort} 用完整建连预算（{totalBudget.TotalSeconds:0.#} 秒）仍未完成");
+            }
+        }
+
+        void ThrowIfExhausted()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (budget.IsCancellationRequested)
+            {
+                throw new TimeoutException($"连接 {host}:{port} 用完整建连预算（{totalBudget.TotalSeconds:0.#} 秒）仍未建立连接");
+            }
+        }
+
+        async Task<Stream?> RaceAsync(IReadOnlyList<ResolvedAddress> candidates, TimeSpan? roundBudget = null)
         {
             if (candidates.Count == 0)
             {
                 return null;
             }
 
+            // RFC 8305：先用地址族交错，再按最快候选的延迟决定错峰节拍。
+            candidates = AddressOrdering.Interleave(candidates);
+            var staggerMs = ComputeStaggerDelayMs(candidates);
+
             // 不 dispose：取消后仍在跑的 Attempt 还要读它的 Token，提前 dispose 会变成 ObjectDisposedException 噪音
-            var raceSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var raceSource = CancellationTokenSource.CreateLinkedTokenSource(token);
+            // 额外的一轮时限（只给「全是已知失败地址」的短探测用）：到点等价于「这轮谁也没连上」，
+            // 走正常落败路径返回 null，而不是抛异常。
+            using var roundSource = roundBudget is { } limit
+                ? new CancellationTokenSource(limit)
+                : null;
+            var attemptToken = roundSource is null
+                ? raceSource
+                : CancellationTokenSource.CreateLinkedTokenSource(raceSource.Token, roundSource.Token);
             var pending = new List<Task<Stream?>>(candidates.Count);
             for (var index = 0; index < candidates.Count; index++)
             {
-                pending.Add(AttemptAsync(candidates[index], index, raceSource));
+                pending.Add(AttemptAsync(candidates[index], index, raceSource, attemptToken, staggerMs));
             }
 
             try
@@ -116,36 +265,54 @@ public sealed class UpstreamConnector
                     }
                 }
 
+                if (roundSource is not null)
+                {
+                    attemptToken.Dispose();
+                }
+
                 raceSource.Dispose();
             }
 
             return null;
         }
 
-        async Task<Stream?> AttemptAsync(ResolvedAddress candidate, int index, CancellationTokenSource raceSource)
+        async Task<Stream?> AttemptAsync(
+            ResolvedAddress candidate,
+            int index,
+            CancellationTokenSource raceSource,
+            CancellationTokenSource attemptSource,
+            int staggerMs)
         {
             try
             {
                 if (index > 0)
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(StaggerDelayMs * index), raceSource.Token).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromMilliseconds(staggerMs * index), raceSource.Token).ConfigureAwait(false);
                 }
 
-                return await ConnectOneAsync(candidate.Address, port, host, config, useTls, raceSource.Token).ConfigureAwait(false);
+                // 只统计真正开始握手后的耗时：错峰等待不算这个节点的账
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var connected = await ConnectOneAsync(candidate.Address, port, host, config, useTls, attemptSource.Token).ConfigureAwait(false);
+                clock.Stop();
+
+                // 这个地址刚刚被真实请求验证过，立刻交给隧道选路，省掉隧道自己那轮预验
+                OnUsable?.Invoke(host, candidate.Address, (int)Math.Max(clock.ElapsedMilliseconds, 1));
+                return connected;
             }
-            catch (OperationCanceledException) when (raceSource.IsCancellationRequested)
+            catch (OperationCanceledException) when (attemptSource.IsCancellationRequested)
             {
-                // 已经有人赢了，这条不必再报错
+                // 已经有人赢了，或者这一轮短探测到点：都不必再报错
                 return null;
             }
             catch (Exception ex)
             {
                 failures.Add(ex);
-                // 只有网络层不可达才把候选拉黑一分钟：TLS 认证/证书失败说明 IP 可达，
+                // 只有网络层不可达才把候选拉黑：TLS 认证/证书失败说明 IP 可达，
                 // 只是策略/SNI 口径不符，拉黑健康节点会让后续连接整批绕开可用边缘。
+                // 建连超时只做 10 秒轻度降级——抖动期把四个候选同时判死一分钟，等于整分钟全站 502。
                 if (IsNetworkLevelFailure(ex))
                 {
-                    resolver.Failures.MarkFailed(candidate.Address, port: port);
+                    resolver.Failures.MarkFailed(candidate.Address, FailureTtlFor(ex), port: port);
                 }
 
                 return null;
@@ -163,6 +330,12 @@ public sealed class UpstreamConnector
         OperationCanceledException => false,
         _ => true,
     };
+
+    /// <summary>
+    /// 建连超时只做轻度降级，其余网络层失败仍按默认退避（1 分钟起）。
+    /// 真死掉的节点不该反复回到候选里，但「慢了一下」的候选也不该被拉黑一分钟。
+    /// </summary>
+    internal static TimeSpan? FailureTtlFor(Exception ex) => ex is TimeoutException ? TimeoutFailureTtl : null;
 
     /// <summary>输掉竞速但握手晚了一步成功的连接，必须回收，否则句柄泄漏。</summary>
     private bool ValidateAndObserve(string host, RouteRule config, X509Certificate? certificate, SslPolicyErrors errors)

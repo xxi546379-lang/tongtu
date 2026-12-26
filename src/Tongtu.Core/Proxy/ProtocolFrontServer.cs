@@ -33,6 +33,13 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
     private readonly List<Task> acceptTasks = new();
     private readonly ConcurrentDictionary<string, ThrottleState> throttles = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// 前端（443/80）真实连上某个域名地址后回调，把「刚刚确实能用」的地址交给 CONNECT 选路缓存。
+    /// 没有它的话，隧道每次都要自己从候选里重新预验一轮（6 秒起），而同一分钟前端其实已经证明某地址是通的，
+    /// 典型现象就是「浏览器能开 github，git clone 却报无可用上游」。
+    /// </summary>
+    private readonly Action<string, IPAddress, int>? onUpstreamUsable;
+
     private CancellationTokenSource? cts;
 
     public bool IsListening { get; private set; }
@@ -43,12 +50,14 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         TongtuOptions options,
         DomainRuleTable rules,
         DomainResolver resolver,
-        LogBus log)
+        LogBus log,
+        Action<string, IPAddress, int>? onUpstreamUsable = null)
     {
         this.options = options;
         this.rules = rules;
         this.resolver = resolver;
         this.log = log;
+        this.onUpstreamUsable = onUpstreamUsable;
     }
 
     /// <summary>
@@ -238,6 +247,10 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex) when (TeardownNoise.Is(ex))
+            {
+                // 客户端中途取消下载 / 关闭页面：连接已建立后断开属正常收尾，不占 WARN。
             }
             catch (Exception ex)
             {
@@ -435,12 +448,19 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
             {
                 using var connectSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 connectSource.CancelAfter(TimeSpan.FromMilliseconds(options.ConnectTimeoutMs));
+                var connectClock = System.Diagnostics.Stopwatch.StartNew();
                 await upstream.ConnectAsync(new IPEndPoint(candidate.Address, options.HttpsPort), connectSource.Token);
+                connectClock.Stop();
 
                 var upstreamStream = upstream.GetStream();
                 await upstreamStream.WriteAsync(prefix, cancellationToken);
                 resolver.Failures.MarkSuccess(candidate.Address, options.HttpsPort);
-                await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken);
+
+                // 实测可用的地址立刻喂给隧道选路：省掉隧道自己那一轮预验，
+                // 也避免「浏览器已能打开、git clone 仍报无可用上游」的自相矛盾。
+                ReportUsable(host, candidate.Address, candidate.LatencyMs ?? (int)connectClock.ElapsedMilliseconds);
+
+                await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken, host);
                 return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -476,7 +496,8 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         var upstreamStream = upstream.GetStream();
         // 首包只准看不准吞：先把已读字节原样写回后端，再做双向泵
         await upstreamStream.WriteAsync(prefix, cancellationToken);
-        await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken);
+        // 这条是「解密回退」：下游 ReverseProxyMiddleware 会自己记流量，这里不能再记一遍。
+        await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken, host: null, countTraffic: false);
     }
 
     private async Task ForwardSshAsync(
@@ -518,7 +539,7 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
 
                 var upstreamStream = upstream.GetStream();
                 await upstreamStream.WriteAsync(prefix, cancellationToken);
-                await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken);
+                await PumpAsync(client, clientStream, upstreamStream, upstream, cancellationToken, options.SshOver443Host);
                 return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -539,10 +560,44 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         NetworkStream clientStream,
         NetworkStream upstreamStream,
         TcpClient upstream,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? host = null,
+        bool countTraffic = true)
     {
-        var forward = clientStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(upstreamStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload), 81920, cancellationToken);
-        var backward = upstreamStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(clientStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload), 81920, cancellationToken);
+        // host 为空时只记总量；有 host 时两个账本一起记，按域名榜才不会漏掉 SNI 直通/SSH 分流的流量。
+        void CountUpload(long n)
+        {
+            Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload(n);
+            if (host is not null)
+            {
+                Tongtu.Core.Traffic.HostTrafficTable.Shared.AddUpload(host, n);
+            }
+        }
+
+        void CountDownload(long n)
+        {
+            Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload(n);
+            if (host is not null)
+            {
+                Tongtu.Core.Traffic.HostTrafficTable.Shared.AddDownload(host, n);
+            }
+        }
+
+        Task forward;
+        Task backward;
+        if (countTraffic)
+        {
+            forward = clientStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(upstreamStream, CountUpload), 81920, cancellationToken);
+            backward = upstreamStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(clientStream, CountDownload), 81920, cancellationToken);
+        }
+        else
+        {
+            // countTraffic=false 用于「解密回退到 18443 后端」那条路：
+            // 同一批字节稍后会由 ReverseProxyMiddleware 再记一遍，
+            // 这里再记就是总量翻倍——用户会看到下载量比实际大一倍。
+            forward = clientStream.CopyToAsync(upstreamStream, 81920, cancellationToken);
+            backward = upstreamStream.CopyToAsync(clientStream, 81920, cancellationToken);
+        }
 
         await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
         // 两个方向都要关：只关上游时，客户端方向的 CopyTo 会一直阻塞在 Read 上，
@@ -573,6 +628,27 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         var hex = Convert.ToHexString(sniff.Prefix);
         var suffix = suppressed > 0 ? $"，已合并 {suppressed} 条同类日志" : string.Empty;
         log.Detail($"443 分流 {remoteIp} {category} 首包 {hex} 判定 {elapsedMs}ms{suffix}");
+    }
+
+    /// <summary>
+    /// 把前端刚实测能用的地址交给隧道选路。回调本身出任何问题都不能影响正在转发的连接。
+    /// </summary>
+    private void ReportUsable(string host, IPAddress address, int latencyMs)
+    {
+        if (onUpstreamUsable is null)
+        {
+            return;
+        }
+
+        try
+        {
+            // 评分至少给 1ms：0 会被上下游当成「没有测速数据」直接丢掉
+            onUpstreamUsable(host, address, Math.Max(latencyMs, 1));
+        }
+        catch (Exception ex)
+        {
+            log.Detail($"前端可用地址回馈失败（忽略）：{ex.Message}");
+        }
     }
 
     private void WarnThrottled(string key, string message)

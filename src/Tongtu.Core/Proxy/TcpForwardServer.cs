@@ -175,8 +175,23 @@ public sealed class TcpForwardServer : IAsyncDisposable
                 log.Detail($"{name} {remote} -> {target.Address}:{targetPort}");
                 var clientStream = client.GetStream();
                 var upstreamStream = upstream.GetStream();
-                var forward = clientStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(upstreamStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload), 81920, cancellationToken);
-                var backward = upstreamStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(clientStream, Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload), 81920, cancellationToken);
+
+                // 22 的 SSH、9418 的 Git 协议同样是主链路的一部分：只记总量的话，
+                // 流量页「按域名」会缺一大块，用户拿各域名相加对不上总量。
+                void CountUp(long n)
+                {
+                    Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload(n);
+                    Tongtu.Core.Traffic.HostTrafficTable.Shared.AddUpload(targetHost, n);
+                }
+
+                void CountDown(long n)
+                {
+                    Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload(n);
+                    Tongtu.Core.Traffic.HostTrafficTable.Shared.AddDownload(targetHost, n);
+                }
+
+                var forward = clientStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(upstreamStream, CountUp), 81920, cancellationToken);
+                var backward = upstreamStream.CopyToAsync(new Tongtu.Core.Traffic.CountingStream(clientStream, CountDown), 81920, cancellationToken);
 
                 await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
                 client.Close();
@@ -193,6 +208,11 @@ public sealed class TcpForwardServer : IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex) when (TeardownNoise.Is(ex))
+            {
+                // SSH 窗口关闭、443 隧道客户端取消，同属正常收尾，不占 WARN。
+                log.Detail($"{name} 对端主动关闭：{ex.Message}");
             }
             catch (Exception ex)
             {

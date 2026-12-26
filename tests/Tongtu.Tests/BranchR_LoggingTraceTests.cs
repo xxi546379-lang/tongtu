@@ -78,7 +78,7 @@ public sealed class BranchR_LoggingTraceTests
         var text = File.ReadAllText(faultPath);
         Assert.Contains(configPath, text);
         Assert.Contains("JsonException", text);
-        Assert.Contains("回落默认值", text);
+        Assert.Contains("回落出厂默认值", text);
     }
 
     [Fact]

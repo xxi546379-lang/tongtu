@@ -13,6 +13,7 @@ using Tongtu.Core.Certs;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Http;
+using Tongtu.Core.Traffic;
 using Tongtu.Core.Ui;
 using Tongtu.Core.Update;
 
@@ -76,11 +77,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private CancellationTokenSource? warmupCts;
     private string updateText = "更新检查：尚未检查";
     private string updateFeedInput = string.Empty;
+    private string feedbackEmailInput = string.Empty;
     private bool useUpdateMirrors = true;
 
     // 日志记录选项（设置页可改，改完立即写回配置文件并生效，不需要重启）
     private int logKeepDays = 7;
     private bool recordCrashes = true;
+    private string hostsDomainsText = string.Empty;
+    private string hostsDomainsResult = string.Empty;
+    private bool hostsDomainsResultOk;
 
     // 反馈面板：本次诊断包附带哪些类别日志（只影响打包内容，不影响后台是否记录）
     private bool includeRuntimeLog = true;
@@ -112,6 +117,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string certDetail = "指纹读取中…";
     private string certResult = string.Empty;
     private bool certResultOk;
+    private string pacResult = string.Empty;
+    private bool pacResultOk;
     private string uptimeText = "已运行 0 分钟";
     private string inspectionTimeText = "尚未巡检";
     private DomainStatus? selectedDomain;
@@ -126,6 +133,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool certCheckValue;
 
     public ObservableCollection<DomainStatus> Domains { get; } = new();
+
+    /// <summary>流量页的「按域名」榜，按累计字节降序，最多 8 行。</summary>
+    public ObservableCollection<HostTrafficRow> HostTrafficRows { get; } = new();
 
     /// <summary>诊断页的域名结果，按探测域名顺序排列。</summary>
     public ObservableCollection<DomainDiagnosis> Diagnoses { get; } = new();
@@ -158,6 +168,51 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         get => updateText;
         private set => SetField(ref updateText, value);
+    }
+
+    /// <summary>
+    /// 设置里可编辑的反馈收件邮箱，保存后落盘，并立即用于反馈面板的邮件入口。
+    /// 之前这个值只能手改 config.json，界面上看不到也改不了。
+    /// </summary>
+    public string FeedbackEmailInput
+    {
+        get => feedbackEmailInput;
+        set => SetField(ref feedbackEmailInput, value);
+    }
+
+    /// <summary>
+    /// 保存反馈邮箱。留空表示不提供邮件入口（只保留复制与存诊断包）。
+    /// 校验只做「含 @、无空白、长度合理」：邮箱规范太复杂，过严的正则会误杀合法地址。
+    /// </summary>
+    public Task SaveFeedbackEmailAsync()
+    {
+        var value = (FeedbackEmailInput ?? string.Empty).Trim();
+        if (value.Length > 0
+            && (value.Length > 120
+                || !value.Contains('@')
+                || value.IndexOf('@') == 0
+                || value.IndexOf('@') == value.Length - 1
+                || value.Any(char.IsWhiteSpace)))
+        {
+            FeedbackTip = "邮箱看起来不对：应形如 name@example.com，不能带空格";
+            return Task.CompletedTask;
+        }
+
+        runtime.Options.FeedbackEmail = value.Length == 0 ? null : value;
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            FeedbackTip = "反馈邮箱保存失败：配置文件不可写";
+            return Task.CompletedTask;
+        }
+
+        FeedbackEmailInput = value;
+        Raise(nameof(FeedbackEmailAddress));
+        CanMailFeedback = BuildMailtoUrl() is not null;
+        FeedbackTip = value.Length == 0
+            ? "已清空反馈邮箱：反馈面板不再提供邮件入口"
+            : $"反馈邮箱已保存：{value}";
+        runtime.Log.Info($"反馈邮箱已更新：{(value.Length == 0 ? "（空）" : value)}");
+        return Task.CompletedTask;
     }
 
     /// <summary>设置里可编辑的更新源地址，保存后立即生效并落盘。</summary>
@@ -245,6 +300,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool CertResultOk { get => certResultOk; private set => SetField(ref certResultOk, value); }
 
     public bool HasCertResult => !string.IsNullOrEmpty(certResult);
+
+    /// <summary>最近一次「导出 PAC」的结果，空串表示还没点过。</summary>
+    public string PacResult
+    {
+        get => pacResult;
+        private set
+        {
+            if (SetField(ref pacResult, value))
+            {
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasPacResult)));
+            }
+        }
+    }
+
+    public bool PacResultOk { get => pacResultOk; private set => SetField(ref pacResultOk, value); }
+
+    public bool HasPacResult => !string.IsNullOrEmpty(pacResult);
 
     public string UptimeText { get => uptimeText; private set => SetField(ref uptimeText, value); }
 
@@ -562,6 +634,32 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 界面内可编辑的接管域名清单，一行一个。空清单表示沿用内置探测域名。
+    /// 只改配置文件，不热重载：域名表在启动时就建好了，改完必须重启才生效。
+    /// </summary>
+    public string HostsDomainsText
+    {
+        get => hostsDomainsText;
+        set => SetField(ref hostsDomainsText, value);
+    }
+
+    public string HostsDomainsResult
+    {
+        get => hostsDomainsResult;
+        private set
+        {
+            if (SetField(ref hostsDomainsResult, value))
+            {
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasHostsDomainsResult)));
+            }
+        }
+    }
+
+    public bool HostsDomainsResultOk { get => hostsDomainsResultOk; private set => SetField(ref hostsDomainsResultOk, value); }
+
+    public bool HasHostsDomainsResult => !string.IsNullOrEmpty(hostsDomainsResult);
+
     /// <summary>上次异常退出的说明，为空时界面不显示提示条。</summary>
     public string StartupNoticeText
     {
@@ -854,6 +952,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         localDnsEnabled = runtime.Options.EnableLocalDns;
         connectEnabled = runtime.Options.EnableConnectProxy;
         updateFeedInput = runtime.Options.UpdateFeedUrl ?? string.Empty;
+        feedbackEmailInput = FeedbackLinks.ResolveEmail(runtime.Options.FeedbackEmail, runtime.Options.FeedbackUrl)
+            ?? string.Empty;
         useUpdateMirrors = runtime.Options.UpdateUseMirrors;
 
         // 装完开一次就自动挂上开机自启，重启后不必再手动点
@@ -871,8 +971,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         runtime.Inspection.Completed += OnInspectionCompleted;
 
         // 启动自检必须早于任何 hosts 操作：上次强杀留下的 127.0.0.1 会直接让整机断网。
-        var recovery = hostsGuard.RecoverIfNeeded(runtime.Hosts, runtime.Log);
-        sessionOwned = recovery is HostsRecovery.None or HostsRecovery.Recovered
+        // 传期望域名进去：没有管理员权限时，若残留块正好就是本次要写的内容，可以安全「认领」，
+        // 不必每次启动都报一次 ERROR 并把会话判成无所有权。
+        var desiredHosts = runtime.Options.HostsDomains ?? runtime.Options.ProbeDomains;
+        var recovery = hostsGuard.RecoverIfNeeded(runtime.Hosts, runtime.Log, desiredHosts);
+        sessionOwned = recovery is HostsRecovery.None or HostsRecovery.Recovered or HostsRecovery.Adopted
             && hostsGuard.BeginSession(runtime.Log);
 
         stateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
@@ -888,6 +991,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         StatusText = recovery switch
         {
             HostsRecovery.Recovered => "已自动还原上次异常退出残留的 hosts；如需继续加速，请重新点「应用 hosts」",
+            HostsRecovery.Adopted => "hosts 已由上次会话写入且内容完整，本次直接复用（未改动系统文件）",
             HostsRecovery.AnotherInstance => "另一个界面实例正在运行，本次不会接管 hosts",
             HostsRecovery.Failed => "上次 hosts 残留自动还原失败，请点「还原 hosts」或手工删除标记段",
             _ when !sessionOwned => "界面状态文件不可写，已禁用 hosts 接管，避免异常退出后无法还原",
@@ -898,6 +1002,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         // 这里把保留天数同步过去（改天数即时生效，不必重启）。
         logKeepDays = runtime.Options.LogKeepDays;
         recordCrashes = runtime.Options.RecordCrashes;
+        hostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
         LogFile.ApplyOptions(runtime.Options);
 
         // 日志目录不可写时不能静默丢日志：状态条明确提示，反馈摘要里也留一行。
@@ -941,7 +1046,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             await runtime.StartProxyAsync();
             ApplyStartupCertMessage(runtime.LastCertMessage);
-            _ = SilentUpdateCheckAsync();
 
             // 启动即选线：先跑一轮探测，把每个域名延迟最低的 IP 写进解析缓存，再接管 hosts。
             // 顺序反过来，第一批请求会打到旧缓存里的次优节点，体感就是"刚点启动那几秒特别慢"。
@@ -981,8 +1085,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             var warmupTargets = (runtime.Options.HostsDomains ?? runtime.Options.ProbeDomains)
                 .Where(host => !runtime.Options.ProbeDomains.Contains(host, StringComparer.OrdinalIgnoreCase))
                 .ToArray();
-            if (warmupTargets.Length > 0)
-            {
+            if (warmupTargets.Length > 0)            {
                 warmupCts?.Cancel();
                 warmupCts?.Dispose();
                 warmupCts = new CancellationTokenSource();
@@ -999,6 +1102,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     }
                 }, warmupToken);
             }
+
+            // 更新检查放到测速选线之后：代理刚起时缓存里的节点还没验过，
+            // 立刻走本机链路必然 502，日志里会多出一条误导性的告警。
+            _ = SilentUpdateCheckAsync();
 
             var ssh = runtime.Options.EnableSshProxy
                 ? (runtime.TcpServer.IsSshListening ? $"SSH {runtime.Options.SshPort}" : "SSH 未监听")
@@ -1048,13 +1155,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// 启动后静默检查一次：只提示有没有新版本，不下载、不安装，
     /// 避免像竞品那样一启动就偷偷替换程序。
     /// </summary>
-    private async Task SilentUpdateCheckAsync()
+    /// <param name="retryOnProxyCold">
+    /// 首轮巡检还没把可用节点写进缓存时，走本机代理必然 502。
+    /// 保持 true 表示失败后隔 30 秒再试一次（只重试一次），避免启动日志里出现误导性的红色告警。
+    /// </param>
+    private async Task SilentUpdateCheckAsync(bool retryOnProxyCold = true)
     {
         try
         {
             using var service = new UpdateService(Path.Combine(new DataPaths().Root, "update"))
             {
                 UseMirrors = runtime.Options.UpdateUseMirrors,
+                LocalProxyPort = runtime.Options.EnableConnectProxy ? runtime.Options.ConnectProxyPort : null,
             };
             // 未填自定义更新源时走内置默认（本项目 GitHub 最新发布），所以这里不再提前返回。
             var check = await service.CheckAsync(runtime.Options.UpdateFeedUrl ?? string.Empty);
@@ -1075,7 +1187,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
             if (check.Error is not null)
             {
-                runtime.Log.Warn($"启动检查更新失败：{check.Error}");
+                var transient = IsTransientCheckError(check.Error);
+                if (transient && retryOnProxyCold)
+                {
+                    // 冷启动阶段的 502/超时属于「链路还没热」，隔 30 秒再判一次，
+                    // 仍失败就按降级日志记（INFO + 原因），不再用 WARN 吓人。
+                    runtime.Log.Info($"启动检查更新未成功（链路未就绪，30 秒后重试）：{check.Error}");
+                    await Task.Delay(TimeSpan.FromSeconds(30));
+                    await SilentUpdateCheckAsync(retryOnProxyCold: false);
+                    return;
+                }
+
+                if (transient)
+                {
+                    runtime.Log.Info($"启动检查更新跳过（链路暂不可用，不影响代理功能）：{check.Error}");
+                }
+                else
+                {
+                    runtime.Log.Warn($"启动检查更新失败：{check.Error}");
+                }
+
                 return;
             }
 
@@ -1088,6 +1219,28 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             runtime.Log.Warn($"启动检查更新异常：{ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// 启动期的「暂时性」失败：代理刚起、节点还没验完时的 502/超时/连接被拒，
+    /// 这类问题 30 秒后自愈，不该按故障告警。
+    /// </summary>
+    private static bool IsTransientCheckError(string error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+        {
+            return false;
+        }
+
+        return error.Contains("502", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("503", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("504", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("Bad Gateway", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("超时", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("actively refused", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("已拒绝", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("无法连接", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -1112,6 +1265,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             service = new UpdateService(workDirectory)
             {
                 UseMirrors = runtime.Options.UpdateUseMirrors,
+                // 本机加速器在跑时，升级包也走自己的链路，而不是慢速直连
+                LocalProxyPort = runtime.Options.EnableConnectProxy ? runtime.Options.ConnectProxyPort : null,
                 // 逐源过程写进运行日志：换源与失败原因都要能事后追溯
                 Trace = message => runtime.Log.Info($"更新下载：{message}"),
             };
@@ -1170,9 +1325,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
             UpdateText = $"发现 v{check.LatestVersion}，开始下载 {package!.Name}（直连过慢会自动切镜像）";
 
-            // 下载进度回主线程更新界面
+            // 下载进度回主线程更新界面：只报百分比看不出「是在跑还是卡住」，带上体积和平均速度。
+            var totalMb = package!.Size / 1024d / 1024d;
+            var downloadClock = System.Diagnostics.Stopwatch.StartNew();
             var progress = new Progress<double>(value =>
-                Dispatcher.UIThread.Post(() => UpdateText = $"正在下载 {value * 100:F0}%"));
+            {
+                var doneMb = totalMb * value;
+                var seconds = downloadClock.Elapsed.TotalSeconds;
+                var speedMb = seconds > 0.5 ? doneMb / seconds : 0;
+                var text = totalMb > 0
+                    ? $"正在下载 {value * 100:F0}%（{doneMb:F1} / {totalMb:F1} MB，平均 {speedMb:F1} MB/s）"
+                    : $"正在下载 {value * 100:F0}%";
+                Dispatcher.UIThread.Post(() => UpdateText = text);
+            });
 
             var packagePath = await service.DownloadAsync(package!, progress, CancellationToken.None);
             UpdateText = "下载完成，校验通过，正在解压...";
@@ -1181,6 +1346,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 var mirrorHost = Uri.TryCreate(usedUrl, UriKind.Absolute, out var mirrorUri) ? mirrorUri.Host : usedUrl;
                 runtime.Log.Info($"直连过慢，已改用镜像 {mirrorHost} 下载，SHA256 校验通过");
+            }
+            else if (service.LastDownloadVia is { } via && via.StartsWith("本机代理", StringComparison.Ordinal))
+            {
+                // 走自己的隧道时也留痕：升级链路既可能直连、可能镜像、也可能穿本机代理
+                runtime.Log.Info($"升级包经{via}下载，SHA256 校验通过");
             }
 
             runtime.Log.Info($"安装包下载完成并通过 SHA256 校验：{packagePath}");
@@ -1674,6 +1844,69 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 生成并导出一份 PAC 脚本到数据目录。只写文件，不动系统代理设置：
+    /// 用不用这张 PAC 由用户自己在系统/浏览器里决定，程序不替用户改网络配置。
+    /// </summary>
+    public async Task ExportPacAsync()
+    {
+        var options = runtime.Options;
+        var script = PacScriptBuilder.Build(options);
+        var domains = PacScriptBuilder.BuildDomainList(options);
+        var path = Path.Combine(runtime.Paths.Root, "tongtu.pac");
+
+        // 无 BOM 的 UTF-8：带 BOM 的文件在部分浏览器的 PAC 解析器里会报语法错误
+        // 这里不能 ConfigureAwait(false)：await 之后要写绑定属性，
+        // 回到线程池线程上写 Avalonia 绑定会触发跨线程异常。
+        await File.WriteAllTextAsync(path, script, new UTF8Encoding(false));
+
+        PacResultOk = domains.Count > 0;
+        PacResult = domains.Count > 0
+            ? $"已导出 {path}（{domains.Count} 个域名，代理 127.0.0.1:{options.ConnectProxyPort}）"
+            : $"已导出 {path}，但接管域名清单为空，脚本目前全部直连";
+        runtime.Log.Info($"导出 PAC：{PacResult}");
+    }
+
+    /// <summary>
+    /// 把界面里编辑的接管域名清单存回配置文件。清单直接进 hosts 与 PAC，
+    /// 所以这里逐行 trim、去空行、按大小写不敏感去重——重复项会让 hosts 出现重复行。
+    /// </summary>
+    public Task SaveHostsDomainsAsync()
+    {
+        var lines = (hostsDomainsText ?? string.Empty)
+            .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        runtime.Options.HostsDomains = lines;
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            HostsDomainsResultOk = false;
+            HostsDomainsResult = "保存失败：配置文件不可写，请检查数据目录权限";
+            runtime.Log.Warn("界面保存接管域名失败：配置文件不可写");
+            return Task.CompletedTask;
+        }
+
+        HostsDomainsText = string.Join(Environment.NewLine, lines);
+        HostsDomainsResultOk = true;
+        HostsDomainsResult = lines.Length == 0
+            ? "已清空，改用内置探测清单；重启程序后生效"
+            : $"已保存 {lines.Length} 个域名；重启程序后生效";
+        StatusText = HostsDomainsResult;
+        runtime.Log.Info($"界面保存接管域名：{lines.Length} 个");
+        return Task.CompletedTask;
+    }
+
+    public Task ResetHostsDomainsAsync()
+    {
+        HostsDomainsText = string.Empty;
+        HostsDomainsResultOk = true;
+        HostsDomainsResult = "已清空编辑框；点「保存」后写回配置并生效";
+        return Task.CompletedTask;
+    }
+
     private void SampleTraffic()
     {
         Tongtu.Core.Traffic.TrafficSnapshot snapshot;
@@ -1728,12 +1961,79 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             UploadPeakText = NumberFormatters.FormatRate(peakUploadRate);
         }
 
+        RefreshHostTraffic();
         TrafficUpdated?.Invoke((double[])uploadRates.Clone(), (double[])downloadRates.Clone());
+    }
+
+    /// <summary>
+    /// 按域名流量榜对齐。榜是按字节降序排的，名次会变，
+    /// 所以必须按 Host 匹配复用行对象，不能按下标就地更新：
+    /// 否则两个域名互换名次时，行里的域名不动、数字换成对方的，
+    /// 界面上会出现「github.com 显示 500 MB，其实只有 5 MB」这种错位。
+    /// 顺序没变就不碰集合；变了才重建（最多 8 行，且只在名次变化的那一秒发生）。
+    /// </summary>
+    private void RefreshHostTraffic()
+    {
+        IReadOnlyList<HostTraffic> rows;
+        try
+        {
+            rows = HostTrafficTable.Shared.Snapshot(8);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        // 分母必须取全部域名的总和，不能用上面 rows 之和：
+        // Snapshot(8) 只返回前 8 名，域名超过 8 个时分母被截断，
+        // 榜首会显示成「占 80%」，实际可能只有 20%。
+        long total;
+        try
+        {
+            total = HostTrafficTable.Shared.TotalBytes;
+        }
+        catch (Exception)
+        {
+            total = rows.Sum(item => item.TotalBytes);
+        }
+        var existing = new Dictionary<string, HostTrafficRow>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in HostTrafficRows)
+        {
+            existing[row.Host] = row;
+        }
+
+        var desired = new List<HostTrafficRow>(rows.Count);
+        foreach (var item in rows)
+        {
+            if (!existing.TryGetValue(item.Host, out var row))
+            {
+                row = new HostTrafficRow(item, total);
+            }
+            else
+            {
+                row.Update(item, total);
+            }
+
+            desired.Add(row);
+        }
+
+        if (HostTrafficRows.Count == desired.Count && HostTrafficRows.SequenceEqual(desired))
+        {
+            return;
+        }
+
+        HostTrafficRows.Clear();
+        foreach (var row in desired)
+        {
+            HostTrafficRows.Add(row);
+        }
     }
 
     public void ResetTraffic()
     {
         Tongtu.Core.Traffic.TrafficMeter.Shared.Reset();
+        HostTrafficTable.Shared.Reset();
+        HostTrafficRows.Clear();
         lastUploadBytes = 0;
         lastDownloadBytes = 0;
         lastSampleTimestamp = 0;
@@ -1775,6 +2075,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             hostsSettling);
 
         RefreshLink(hostsApplied);
+
+        // 按域名流量：数据面建连时就在记账，这里只刷展示。
+        // 只在文字真的变了才写属性，否则每秒给每一行都发一次 PropertyChanged，
+        // 列表会跟着每秒重绘一次，滚动时肉眼可见地抖。
+        foreach (var domain in Domains)
+        {
+            var traffic = HostTrafficTable.Shared.Get(domain.Domain);
+            domain.Traffic = traffic.TotalBytes > 0 ? NumberFormatters.FormatBytes(traffic.TotalBytes) : "—";
+        }
 
         // 延迟口径：主数字用中位数，副行给样本数 + 最快 + 最慢。
         // 原先只显示"有值样本的算术平均"，一个慢域名就能把典型体感拉高，失败域名被静默剔除后
@@ -1971,6 +2280,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         item.Latency = result.ConnectMs is { } milliseconds ? $"{milliseconds} ms" : "-";
         item.State = result.TlsOk ? "正常" : "失败";
         item.Reason = result.TlsOk ? string.Empty : result.Error ?? string.Empty;
+        item.Stability = DescribeStability(result.Address);
 
         if (!result.TlsOk && !string.IsNullOrWhiteSpace(result.Error))
         {
@@ -1978,6 +2288,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         RefreshRuntimeState();
+    }
+
+    /// <summary>
+    /// 把 IP 的历史成功率做成表格里的一行文字。没有观测样本时给「—」，
+    /// 不能给 100%，否则用户会把「还没测过」读成「已经验证很稳」。
+    /// </summary>
+    private string DescribeStability(string? address)
+    {
+        if (string.IsNullOrWhiteSpace(address) || runtime is null)
+        {
+            return "—";
+        }
+
+        if (!System.Net.IPAddress.TryParse(address, out var ip) || !runtime.Reliability.IsObserved(ip))
+        {
+            return "—";
+        }
+
+        var rate = runtime.Reliability.GetSuccessRate(ip);
+        return rate >= 0.999 ? "稳定" : $"{rate * 100:F0}%";
     }
 
     private void OnInspectionCompleted(InspectionReport report)
@@ -2205,6 +2535,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 一键准备邮件：先把诊断包打到桌面，再把「附件名 + 体积 + SHA1」追加进正文，返回 zip 路径。
+    /// 之前要用户自己走三步（存包 → 桌面找 zip → 拖进草稿），非技术用户容易漏掉附件，
+    /// 收件人收到的正文里也没有任何能核对附件是否完整的凭据。
+    /// mailto: 协议本身带不了附件，所以附件仍由界面把 zip 选中在资源管理器里交给用户拖入。
+    /// </summary>
+    public string? PrepareFeedbackMail()
+    {
+        var path = SaveFeedbackPackage();
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        // SaveFeedbackPackage 每次都会把 FeedbackText 重置成最新摘要，
+        // 所以这里追加说明行不会随点击次数重复叠加。
+        FeedbackText = FeedbackText.TrimEnd()
+                       + Environment.NewLine + Environment.NewLine
+                       + FeedbackPackageBuilder.DescribeAttachment(path);
+        CanMailFeedback = BuildMailtoUrl() is not null;
+        return path;
+    }
+
     /// <summary>上游证书指纹与吊销探测结论，最多列 5 个域名，排障时用来判断是不是中间设备换了证书。</summary>
     private static IEnumerable<string> DescribeUpstreamTrust()
     {
@@ -2422,10 +2775,69 @@ public sealed class LinkRow
     public override int GetHashCode() => HashCode.Combine(Domain, Address, Latency);
 }
 
+public sealed class HostTrafficRow : INotifyPropertyChanged
+{
+    private long totalBytes;
+    private string totalText = "—";
+    private string shareText = string.Empty;
+
+    public string Host { get; }
+
+    public string TotalText
+    {
+        get => totalText;
+        private set => SetField(ref totalText, value);
+    }
+
+    /// <summary>占榜单内全部域名总流量的比例，用来判断「是不是它一个人跑掉了带宽」。</summary>
+    public string ShareText
+    {
+        get => shareText;
+        private set => SetField(ref shareText, value);
+    }
+
+    public HostTrafficRow(HostTraffic traffic, long grandTotal)
+    {
+        Host = traffic.Host;
+        Apply(traffic, grandTotal);
+    }
+
+    public void Update(HostTraffic traffic, long grandTotal)
+    {
+        // SetField 内部按字符串比较，字节没变时不会发通知，不用在这里再判一次
+        Apply(traffic, grandTotal);
+    }
+
+    private void Apply(HostTraffic traffic, long grandTotal)
+    {
+        totalBytes = traffic.TotalBytes;
+        TotalText = NumberFormatters.FormatBytes(traffic.TotalBytes);
+        ShareText = grandTotal > 0
+            ? $"{traffic.TotalBytes * 100d / grandTotal:F0}%"
+            : string.Empty;
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private bool SetField(ref string field, string value, [CallerMemberName] string? name = null)
+    {
+        if (string.Equals(field, value, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        return true;
+    }
+}
+
 public sealed class DomainStatus : INotifyPropertyChanged
 {
     private string address = "-";
     private string latency = "-";
+    private string stability = "—";
+    private string traffic = "—";
     private string state = "未测速";
     private string reason = string.Empty;
     private int? latencyMs;
@@ -2442,6 +2854,24 @@ public sealed class DomainStatus : INotifyPropertyChanged
     {
         get => latency;
         set => SetField(ref latency, value);
+    }
+
+    /// <summary>
+    /// 该 IP 的历史成功率（近期加权）。选路排序用的是「延迟 + 失败率惩罚」，
+    /// 只显示延迟会让用户看不出「为什么选了它 / 为什么没选最快的那个」。
+    /// 没有观测样本时显示「—」，不能显示 100%（那会被读成"已验证稳定"）。
+    /// </summary>
+    public string Stability
+    {
+        get => stability;
+        set => SetField(ref stability, value);
+    }
+
+    /// <summary>该域名经本机代理走掉的总字节数（上行 + 下行），由 HostTrafficTable 记账。</summary>
+    public string Traffic
+    {
+        get => traffic;
+        set => SetField(ref traffic, value);
     }
 
     public string State

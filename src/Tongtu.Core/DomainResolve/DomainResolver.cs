@@ -385,9 +385,9 @@ public sealed class DomainResolver : IDisposable
     /// <summary>
     /// 从快照中移除失效 IP，并拉黑一段时间，避免下次启动继续命中。
     /// </summary>
-    public async Task RemoveValidatedAsync(string host, IPAddress address)
+    public async Task RemoveValidatedAsync(string host, IPAddress address, TimeSpan? failureTtl = null)
     {
-        Failures.MarkFailed(address, port: 443);
+        Failures.MarkFailed(address, failureTtl, port: 443);
         if (snapshotPath is null)
         {
             return;
@@ -421,6 +421,20 @@ public sealed class DomainResolver : IDisposable
     {
         cache.Clear();
         // 代际自增：在此之后完成的后台刷新结果按过期处理，不再回写。
+        Interlocked.Increment(ref generation);
+    }
+
+    /// <summary>
+    /// 只作废单个 host:port 的缓存。
+    /// 首轮候选全灭说明「这个域名的这批地址」可疑，不是整张缓存可疑；
+    /// 旧实现走全局 <see cref="Clear"/>，链路抖动时每个失败请求都会清空所有域名的缓存，
+    /// 浏览器一次开十几条连接就变成一轮 DNS 风暴（同时把别的域名正在用的好地址也丢掉）。
+    /// </summary>
+    public void Invalidate(string host, int port)
+    {
+        host = host.TrimEnd('.');
+        cache.TryRemove($"{host}:{port}", out _);
+        // 代际仍要自增：在途的后台刷新可能正抱着刚被作废的那批地址回写。
         Interlocked.Increment(ref generation);
     }
 
@@ -574,7 +588,10 @@ public sealed class DomainResolver : IDisposable
                 Directory.CreateDirectory(directory);
             }
 
-            var tempPath = snapshotPath + ".tmp";
+            // 临时文件名带进程号：界面版与 CLI 同时跑时，两边都用同一个 `ip-cache.json.tmp`
+// 会在「写」这一步就撞 "used by another process"（实测日志），后面的 Move 重试根本轮不到。
+// 进程内由 snapshotWriteLock 串行，进程间各写各的临时文件，最后由 Move 原子替换。
+            var tempPath = $"{snapshotPath}.{Environment.ProcessId}.tmp";
             await File.WriteAllTextAsync(tempPath, json);
 
             // 界面版与 CLI 同时跑时会抢同一个文件：Move 在该进程恰好持有句柄的瞬间报
@@ -721,6 +738,41 @@ public sealed class DomainResolver : IDisposable
         }
 
         return [];
+    }
+
+    /// <summary>
+    /// 解析结果全部连不上时，仍把内置边缘池交出去当「未测量候选」。
+    /// 背景：链路抖动时 DoH/传统 DNS 给出的地址可能整批连不上，ResolveLiveAsync 会返回空并写负缓存，
+    /// 于是 CONNECT 直接报「无可用上游」，而同一时刻 443 前端却能连上某个边缘地址——
+    /// 隧道比前端更悲观是没道理的，这里给上层一批可以从零做真实握手的候选。
+    /// 只服务 443/80：22/9418 这类协议端口不能用 HTTPS 边缘地址兜底。
+    /// </summary>
+    /// <param name="includeFailed">
+    /// 默认不交已经判死的地址；置 true 时把它们排在最后一起交出去（只给「解析全空」的兜底用）。
+    /// 失败缓存是「最近一次」的判断，实测会出现 140.82.112.3 刚被判死、几十秒后又直连可用的情况，
+    /// 兜底路径宁可多试一次真实握手，也不要直接把「无可用上游」甩给客户端。
+    /// </param>
+    public IReadOnlyList<ResolvedAddress> GetSeedFallback(string host, int port, bool includeFailed = false)
+    {
+        if (port is not 443 and not 80)
+        {
+            return Array.Empty<ResolvedAddress>();
+        }
+
+        host = host.TrimEnd('.');
+        var seeds = SeedAddresses(host);
+        if (seeds.Length == 0)
+        {
+            return Array.Empty<ResolvedAddress>();
+        }
+
+        return seeds
+            .Where(address => !IsUnusable(address))
+            .Select(address => (address, failed: Failures.IsFailed(address, port)))
+            .Where(item => includeFailed || !item.failed)
+            .OrderBy(item => item.failed)
+            .Select(item => new ResolvedAddress(item.address, null))
+            .ToArray();
     }
 
     /// <summary>

@@ -75,7 +75,7 @@ var knownFlags = new HashSet<string>(StringComparer.Ordinal)
 {
     "--version", "-v", "--help", "-h", "--runtime-id", "--selftest", "--inspect", "--serve",
     "--apply-hosts", "--restore-hosts", "--install-ca", "--clean-certs", "--resolve",
-    "--check-update", "--download-update", "--config", "--http-port", "--https-port",
+    "--check-update", "--download-update", "--pac", "--config", "--http-port", "--https-port",
     "--ssh-port", "--ssh443-port", "--https-backend-port", "--sniff-timeout", "--git-port",
     "--inspect-interval", "--connect-port", "--enable-ssh443", "--enable-connect",
     "--disable-ssh", "--enable-git", "--verbose",
@@ -141,6 +141,39 @@ if (GetValue(args, "--inspect-interval") is { } intervalRaw
     return 2;
 }
 
+// 生成 PAC：让无界面的机器也能拿到按域名分流脚本（写文件或打印到标准输出）。
+// 只生成文本，不修改任何系统代理设置——用不用由调用方自己决定。
+// 退出码：0 成功，2 写文件失败。
+if (args.Contains("--pac"))
+{
+    var pacTarget = GetValue(args, "--pac");
+    if (pacTarget is not null && pacTarget.StartsWith("--", StringComparison.Ordinal))
+    {
+        pacTarget = null;
+    }
+
+    var pacScript = Tongtu.Core.Ui.PacScriptBuilder.Build(options);
+    var pacDomains = Tongtu.Core.Ui.PacScriptBuilder.BuildDomainList(options);
+    if (pacTarget is null)
+    {
+        Console.Write(pacScript);
+        return 0;
+    }
+
+    try
+    {
+        File.WriteAllText(pacTarget, pacScript, new System.Text.UTF8Encoding(false));
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"写入失败：{ex.Message}");
+        return 2;
+    }
+
+    Console.WriteLine($"已写入 {pacTarget}（{pacDomains.Count} 个域名，代理 127.0.0.1:{options.ConnectProxyPort}）");
+    return 0;
+}
+
 // 只检查更新、不启动代理：给发布方和排障用，也方便自动化验证更新源是否可用。
 // 退出码：0 有新版本，1 已是最新，2 检查失败。
 // 注意：只要带了 --check-update 就进分支；缺省值/空值交给 CheckAsync 判为「未配置更新源」，
@@ -159,6 +192,8 @@ if (args.Contains("--check-update"))
     using var updateService = new UpdateService(workDir)
     {
         UseMirrors = options.UpdateUseMirrors,
+        // 本机若在跑加速器，更新优先借它自己的链路（实测直连 155 MB 要 9 分半）。
+        LocalProxyPort = options.EnableConnectProxy ? options.ConnectProxyPort : null,
     };
     if (options.UpdateMirrors is { Length: > 0 } customMirrors)
     {
@@ -173,9 +208,16 @@ if (args.Contains("--check-update"))
     }
 
     Console.WriteLine($"当前 {check.CurrentVersion} · 最新 {check.LatestVersion} · {(check.HasUpdate ? "有新版本" : "已是最新")}");
+
+    // 清单第一项往往是 466 MB 的 universal 包。直接平铺打印时用户会以为要下第一个，
+    // 这里把本机该用的那个标出来，省得为了升级多下几倍体积。
+    var recommended = UpdateService.PickPackageForCurrentMachine(check.Manifest?.Packages ?? []);
     foreach (var package in check.Manifest?.Packages ?? [])
     {
-        Console.WriteLine($"  包 {package.Name}  {Math.Round(package.Size / 1024d / 1024d, 1)} MB");
+        var tag = recommended is not null && string.Equals(package.Name, recommended.Name, StringComparison.OrdinalIgnoreCase)
+            ? "  ← 本机适用"
+            : string.Empty;
+        Console.WriteLine($"  包 {package.Name}  {Math.Round(package.Size / 1024d / 1024d, 1)} MB{tag}");
     }
 
     // 顺手把安装包下载下来校验 SHA256，用来端到端验证更新链路，不触发安装。
@@ -197,12 +239,37 @@ if (args.Contains("--check-update"))
 
         try
         {
-            var path = await updateService.DownloadAsync(package);
+            // 155 MB 的包要下 1 分多钟，中途一行进度都没有，用户分不清是卡住还是在跑。
+            // 每 10% 打一行（回调可能来自线程池，用 Interlocked 保证不重复刷）。
+            var lastBucket = -1;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var totalMb = package.Size / 1024d / 1024d;
+            var progress = new Progress<double>(value =>
+            {
+                var bucket = (int)(value * 10);
+                if (bucket <= Volatile.Read(ref lastBucket) || bucket > 10)
+                {
+                    return;
+                }
+
+                Volatile.Write(ref lastBucket, bucket);
+                var doneMb = totalMb * value;
+                var speed = clock.Elapsed.TotalSeconds > 0.5 ? doneMb / clock.Elapsed.TotalSeconds : 0;
+                Console.WriteLine(
+                    $"  已下载 {bucket * 10}%（{doneMb:F1} / {totalMb:F1} MB，平均 {speed:F1} MB/s）");
+            });
+
+            var path = await updateService.DownloadAsync(package, progress);
+            clock.Stop();
             var used = updateService.LastDownloadUrl;
             if (used is not null && !string.Equals(used, package.Url, StringComparison.OrdinalIgnoreCase))
             {
                 var mirrorHost = Uri.TryCreate(used, UriKind.Absolute, out var mirrorUri) ? mirrorUri.Host : used;
                 Console.WriteLine($"（直连过慢，已改用镜像 {mirrorHost}，SHA256 校验通过）");
+            }
+            else if (updateService.LastDownloadVia is { } via && via.StartsWith("本机代理", StringComparison.Ordinal))
+            {
+                Console.WriteLine($"（经{via}下载，SHA256 校验通过）");
             }
 
             Console.WriteLine($"下载完成：{path}（{new FileInfo(path).Length} 字节）");
@@ -245,7 +312,18 @@ if (args.Contains("--resolve"))
     try
     {
         var systemIps = System.Net.Dns.GetHostAddresses(host);
-        Console.WriteLine($"系统 DNS：{(systemIps.Length == 0 ? "无结果" : string.Join(", ", systemIps.Select(ip => ip.ToString())))}");
+        if (systemIps.Length == 0)
+        {
+            Console.WriteLine("系统 DNS：无结果");
+        }
+        else
+        {
+            // hosts 已接管时系统解析只会返回回环地址：不标注的话，排障的人会以为
+            // 「系统 DNS 解析成 127.0.0.1」是解析坏了，实际是加速正在生效。
+            var loopbackOnly = systemIps.All(System.Net.IPAddress.IsLoopback);
+            var note = loopbackOnly ? "（来自 hosts 覆盖，加速生效时属正常；真实解析看上面两行）" : string.Empty;
+            Console.WriteLine($"系统 DNS：{string.Join(", ", systemIps.Select(ip => ip.ToString()))}{note}");
+        }
     }
     catch (Exception ex)
     {
@@ -595,6 +673,7 @@ static void PrintHelp()
           tongtu-cli --clean-certs              清理信任区里本项目的历史中间证书
           tongtu-cli --resolve <域名>           三路解析对比（DoH / 传统 DNS / 系统 DNS）
           tongtu-cli --check-update [url]       检查更新清单，可加 --download-update 下载校验
+          tongtu-cli --pac [path]               生成 PAC 自动代理脚本（不写路径则打印到标准输出）
           tongtu-cli --runtime-id               输出运行时标识
 
         可选参数：
@@ -654,5 +733,6 @@ static void AppendCliFault(string dataRoot, string label, Exception? ex)
         // 故障留痕写不进去不能影响主流程
     }
 }
+
 
 

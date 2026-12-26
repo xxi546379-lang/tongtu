@@ -48,6 +48,7 @@ public static class ConfigLoader
         // 最后回系统默认目录；配置文件、播种路径与运行数据必须同源，避免重定向后分裂。
         var paths = new DataPaths(dataDir);
         string? loadedFrom;
+        string? brokenBackup = null;
 
         // 数据目录是唯一的用户可编辑位置，必须优先。
         // 曾经把程序目录 appsettings.json 排在前面，导致用户改 %LOCALAPPDATA% 下这份重启后毫无反应，
@@ -59,8 +60,7 @@ public static class ConfigLoader
         {
             // 文件存在却解析失败：先留一份现场再落默认值。
             // 直接覆盖会让用户手工改的内容无痕消失，事后完全找不回来。
-            BackupBrokenConfig(paths.ConfigPath);
-            AppendFaultFile(paths.Root);
+            brokenBackup = BackupBrokenConfig(paths.ConfigPath);
         }
 
         if (options is null)
@@ -86,6 +86,14 @@ public static class ConfigLoader
 
         NormalizeOptions(options);
         options.LoadedFrom = loadedFrom;
+
+        // 故障留痕放在配置定型之后写：只有拿到真正要跑的那份配置，
+        // 才能说清楚「重置以后哪些功能是关着的」。
+        if (brokenBackup is not null)
+        {
+            AppendFaultFile(paths.Root, brokenBackup, options);
+        }
+
         return options;
     }
 
@@ -163,16 +171,18 @@ public static class ConfigLoader
         }
     }
 
-    private static void BackupBrokenConfig(string path)
+    private static string? BackupBrokenConfig(string path)
     {
         try
         {
             var backup = $"{path}.broken-{DateTime.Now:yyyyMMddHHmmss}";
             File.Copy(path, backup, overwrite: true);
+            return backup;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // 备份失败不能阻断启动，后面仍会用默认值把程序跑起来
+            return null;
         }
     }
 
@@ -263,7 +273,7 @@ public static class ConfigLoader
     /// 口径与 Core SharedFileLogger 的 Fault 路由对齐；只读取暂存记录、不清空（留给总线补记）。
     /// 写不进去不阻断启动。
     /// </summary>
-    private static void AppendFaultFile(string? dataRoot)
+    private static void AppendFaultFile(string? dataRoot, string? brokenBackup = null, TongtuOptions? resolved = null)
     {
         var failure = recentFailure;
         if (failure is null)
@@ -275,11 +285,40 @@ public static class ConfigLoader
         {
             var root = string.IsNullOrWhiteSpace(dataRoot) ? Path.GetTempPath() : dataRoot;
             var logger = new SharedFileLogger(root, 7);
+            var archive = string.IsNullOrEmpty(brokenBackup)
+                ? string.Empty
+                : $"；原文件已留档 {Path.GetFileName(brokenBackup)}";
             logger.Write(new LogEntry(
                 DateTimeOffset.Now,
                 "ERROR",
-                $"配置文件加载失败（{failure.Path}），已回落默认值：{failure.ExceptionTypeName} {failure.Message}",
+                $"配置文件加载失败（{failure.Path}），已回落出厂默认值：{failure.ExceptionTypeName} {failure.Message}{archive}",
                 LogCategory.Fault));
+
+            // 最容易被忽略的一点：配置坏了以后，用户之前打开的隧道/本地 DNS 会静默变回关闭，
+            // 界面上只是两个开关变灰，看着像「加速没生效」而不是「配置被重置了」。
+            // 这里把被关掉的功能点名写进故障日志，用户查日志能一眼看到要重新开什么。
+            if (resolved is not null)
+            {
+                var closed = new List<string>(2);
+                if (!resolved.EnableConnectProxy)
+                {
+                    closed.Add($"CONNECT 隧道（{resolved.ConnectProxyPort}）");
+                }
+
+                if (!resolved.EnableLocalDns)
+                {
+                    closed.Add($"本地 DNS（{resolved.LocalDnsPort}）");
+                }
+
+                if (closed.Count > 0)
+                {
+                    logger.Write(new LogEntry(
+                        DateTimeOffset.Now,
+                        "WARN",
+                        $"配置重置后以下功能处于关闭状态：{string.Join("、", closed)}；如需使用请在界面重新开启。",
+                        LogCategory.Fault));
+                }
+            }
         }
         catch (Exception)
         {

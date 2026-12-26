@@ -20,9 +20,18 @@ public sealed class IpReliability
 
     /// <summary>
     /// 失败率到惩罚的指数。用 1.5 次方而不是线性：
-    /// 偶尔一次抖动（10% 失败率）只加几十毫秒，经常不通（40%+）会重罚。
+    /// 偶尔一次抖动（成功率 0.9，约合 95ms）加得有限，经常不通（40%+）会重罚。
+    /// 注意 EMA 的近期权重很高：一次失败会直接把成功率从 1 拉到 0.75（惩罚约 375ms），
+    /// 这是刻意保留的"近期敏感"——刚失败的节点本该暂避，之后连续成功几轮就会回升。
     /// </summary>
     private const double PenaltyExponent = 1.5;
+
+    /// <summary>
+    /// 证据量门槛：样本数不足这么多时惩罚按比例打折。
+    /// 否则新节点第一次探测就失败会被直接判到 3000ms（等于永久末位），
+    /// 而单次失败更可能是网络抖动或该 IP 对此端口不适用。
+    /// </summary>
+    private const int PenaltyConfidenceSamples = 2;
 
     private sealed class State
     {
@@ -72,9 +81,11 @@ public sealed class IpReliability
         }
 
         double failureRate;
+        int samples;
         lock (state)
         {
             failureRate = 1 - state.SuccessRate;
+            samples = state.Samples;
         }
 
         if (failureRate <= 0)
@@ -83,6 +94,11 @@ public sealed class IpReliability
         }
 
         var penalty = Math.Pow(failureRate, PenaltyExponent) * MaxPenaltyMs;
+
+        // 证据不足时打折：只有一次失败记录的新节点不该被判满额惩罚。
+        var confidence = Math.Min(1d, samples / (double)PenaltyConfidenceSamples);
+        penalty *= confidence;
+
         return (int)Math.Round(Math.Clamp(penalty, 0, MaxPenaltyMs));
     }
 

@@ -12,6 +12,8 @@ internal enum HostsRecovery
     Recovered,
     AnotherInstance,
     Failed,
+    /// <summary>上次残留的 hosts 段内容与本次要写的完全一致，且无权限改写：直接「认领」继续用。</summary>
+    Adopted,
 }
 
 /// <summary>
@@ -39,7 +41,7 @@ internal sealed class HostsGuard
     /// 启动自检：上次 running:true 且 PID 不存活 → 判定异常退出，先还原 hosts。
     /// 只删 Tongtu 标记段，不动用户手写行。
     /// </summary>
-    public HostsRecovery RecoverIfNeeded(HostsFileService hosts, LogBus log)
+    public HostsRecovery RecoverIfNeeded(HostsFileService hosts, LogBus log, IEnumerable<string>? desiredDomains = null)
     {
         if (!state.Running)
         {
@@ -80,6 +82,20 @@ internal sealed class HostsGuard
         }
         catch (Exception ex)
         {
+            // 没管理员权限是常态（双击运行）。如果 hosts 里已有的 Tongtu 段正好就是本次要写的内容，
+            // 那这份「残留」不是脏状态，而是现成可用的配置：认领它继续跑，别再每次启动都报 ERROR、
+            // 也别把会话判成「无所有权」（那会让 app-state.json 永远停在旧 PID，自愈逻辑永远走不到干净路径）。
+            if (hosts.IsApplied() && desiredDomains is not null && hosts.VerifyDomains(desiredDomains))
+            {
+                state.Running = true;
+                state.Pid = Environment.ProcessId;
+                state.StartedAt = DateTimeOffset.Now;
+                state.HostsTouched = true;
+                Save(log);
+                log.Info("[self-heal] 无权限改写 hosts，但现有 Tongtu 段已覆盖全部域名且指向本机，按「已接管」继续（不修改系统文件）");
+                return HostsRecovery.Adopted;
+            }
+
             log.Error($"[self-heal] hosts 还原失败：{ex.Message}；请点「还原 hosts」或手工删除标记段");
             return HostsRecovery.Failed;
         }

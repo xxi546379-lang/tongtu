@@ -3,8 +3,10 @@ using System.Text.Json;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Http;
+using Tongtu.Core.Traffic;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Yarp.ReverseProxy.Forwarder;
 
 namespace Tongtu.Core.Proxy;
@@ -144,7 +146,13 @@ public sealed class ReverseProxyMiddleware
 
         log.Detail($"{context.Request.Method} {scheme}://{host}{context.Request.Path}{context.Request.QueryString} -> {destination}");
 
-        var error = await forwarder.SendAsync(context, destination.ToString(), invoker, requestConfig, HttpTransformer.Default);
+        ForwarderError error;
+        using (AttachTrafficCounting(context, host))
+        {
+            error = await forwarder.SendAsync(context, destination.ToString(), invoker, requestConfig, HttpTransformer.Default);
+        }
+
+        RecordUpload(context, host);
         if (error != ForwarderError.None)
         {
             var feature = context.Features.Get<IForwarderErrorFeature>();
@@ -172,6 +180,69 @@ public sealed class ReverseProxyMiddleware
                 await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"代理失败：{error} {feature?.Exception?.Message}");
             }
         }
+    }
+
+    /// <summary>
+    /// 上传方向的记账。之前这里完全没记，导致流量页「实时上行」常年贴着零轴，
+    /// 只有走 38457 隧道时才会动一下，看着像功能坏了。
+    /// 不解包请求体（换成 CountingStream 会连带重建 BodyReader，影响 YARP 的流式转发
+    /// 与 Upgrade/WebSocket 路径），只按客户端声明的 Content-Length 记；
+    /// chunked 无长度时记 0，宁可少记也不改变转发行为。
+    /// </summary>
+    internal static void RecordUpload(HttpContext context, string host)
+    {
+        var uploadBytes = context.Request.ContentLength ?? 0L;
+        if (uploadBytes <= 0)
+        {
+            return;
+        }
+
+        Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload(uploadBytes);
+        Tongtu.Core.Traffic.HostTrafficTable.Shared.AddUpload(host, uploadBytes);
+    }
+
+    /// <summary>
+    /// 给本次转发的响应体套一层旁路计数，并把总量与按域名两个账本一起更新。
+    /// 443/80 的 hosts 接管才是日常主链路，之前这里只记了请求数不记字节，
+    /// 结果是流量页只反映 38457 隧道，用户看着图几乎不动。
+    /// 用官方的 <see cref="StreamResponseBodyFeature"/> 装饰原 feature：数据不变，
+    /// Flush/Complete/SendFile 仍由原 feature 负责，退出时把原 feature 放回去。
+    /// </summary>
+    internal static IDisposable? AttachTrafficCounting(HttpContext context, string host)
+    {
+        var prior = context.Features.Get<IHttpResponseBodyFeature>();
+        if (prior is null)
+        {
+            return null;
+        }
+
+        var counting = new CountingStream(prior.Stream, written =>
+        {
+            if (written <= 0)
+            {
+                return;
+            }
+
+            Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload(written);
+            Tongtu.Core.Traffic.HostTrafficTable.Shared.AddDownload(host, written);
+        });
+
+        context.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(counting, prior));
+        return new FeatureRestorer(context, prior);
+    }
+
+    private sealed class FeatureRestorer : IDisposable
+    {
+        private readonly HttpContext context;
+        private readonly IHttpResponseBodyFeature prior;
+
+        public FeatureRestorer(HttpContext context, IHttpResponseBodyFeature prior)
+        {
+            this.context = context;
+            this.prior = prior;
+        }
+
+        public void Dispose() => context.Features.Set(prior);
     }
 
     /// <summary>

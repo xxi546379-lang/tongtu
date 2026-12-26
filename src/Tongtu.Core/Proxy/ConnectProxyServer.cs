@@ -27,10 +27,41 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     private static readonly TimeSpan TargetCacheTtl = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan PreflightTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan PreflightReadStall = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>
+    /// 预验错峰间隔：第 1 个候选立即发，之后每 250ms 追加一个（RFC 8305 的连接尝试间隔推荐值）。
+    /// 原来 6 个候选同时各打一个完整 HTTPS GET，一次选路向上游发 6 个请求：
+    /// 既浪费流量，也更容易触发上游限流；首个候选本来就是评分最优，给它 250ms 先手更合理。
+    /// </summary>
+    private static readonly TimeSpan PreflightStaggerDelay = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>
+    /// 预验三态。必须区分「只证实 TLS 通」与「判死」：
+    /// 根路径慢的站点（实测 objects.githubusercontent.com 的 GET / 要 7.5 秒才回 404，
+    /// 而真实资产路径很快）如果被当成坏节点，整条发布资产链路会直接 502。
+    /// </summary>
+    private enum PreflightOutcome
+    {
+        Rejected,
+        Unverified,
+        Verified,
+    }
     private static readonly TimeSpan ClientFirstByteTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan UpstreamFirstByteTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// 上游首字节只等 3 秒：TLS 握完到 ServerHello 正常在 1 秒内，
+    /// 5 秒在坏链路下会白等两轮，把整条隧道拖到客户端超时。
+    /// </summary>
+    private static readonly TimeSpan UpstreamFirstByteTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan UpstreamIdleTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan MitmHandshakeTimeout = TimeSpan.FromSeconds(10);
+    /// <summary>MITM 回退的 TLS 握手上限：正常边缘 1 秒内完成，10 秒只会把失败拖到客户端放弃。</summary>
+    private static readonly TimeSpan MitmHandshakeTimeout = TimeSpan.FromSeconds(6);
+
+    /// <summary>
+    /// 一条 CONNECT 的总时限。建连 8 秒 + 两次首字节 + MITM 最坏能堆到 20 秒以上，
+    /// 而 git/curl/浏览器通常先自己放弃；封顶后失败更快，客户端重连通常立刻选到能用的节点。
+    /// </summary>
+    private static readonly TimeSpan ConnectSessionBudget = TimeSpan.FromSeconds(14);
+    private static readonly TimeSpan TotalConnectBudgetMsSpan = TimeSpan.FromMilliseconds(TotalConnectBudgetMs);
 
     /// <summary>客户端必须在这么多时间内把 CONNECT 头发完，否则视为死连接。</summary>
     private static readonly TimeSpan HeaderReadTimeout = TimeSpan.FromSeconds(10);
@@ -43,6 +74,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     private readonly DomainResolver resolver;
     private readonly CertService certs;
     private readonly LogBus log;
+
+    /// <summary>
+    /// IP 稳定性评分。为空时退化成「纯按延迟排序」（供单测与不带巡检的瘦运行时使用）。
+    /// 有值时选路按「延迟 + 失败率惩罚」排序：间歇性节点即使某次测速很快，
+    /// 也会被历史失败率压到后面，不再每一轮都用一次失败预验去验证它。
+    /// </summary>
+    private readonly IpReliability? reliability;
+
     private readonly List<TcpListener> listeners = new();
     private readonly List<Task> acceptTasks = new();
     private readonly ConcurrentDictionary<string, CachedTarget> validatedTargets = new(StringComparer.OrdinalIgnoreCase);
@@ -63,7 +102,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// </summary>
     private readonly SemaphoreSlim lifecycleGate = new(1, 1);
 
-    private sealed record CachedTarget(IPAddress Address, DateTimeOffset Expires);
+    private sealed record CachedTarget(IPAddress Address, DateTimeOffset Expires, int Score = 0);
 
     public bool IsListening { get; private set; }
 
@@ -74,13 +113,49 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         DomainRuleTable rules,
         DomainResolver resolver,
         CertService certs,
-        LogBus log)
+        LogBus log,
+        IpReliability? reliability = null)
     {
         this.options = options;
         this.rules = rules;
         this.resolver = resolver;
         this.certs = certs;
         this.log = log;
+        this.reliability = reliability;
+    }
+
+    /// <summary>
+    /// 巡检回流：把后台巡检算出的当前最优 IP 交给数据面。
+    /// 数据面原有的 2 分钟选路缓存不看巡检结果，会出现「巡检已知 A 明显更差，隧道仍用 A」。
+    /// 只在明显更优（新分数低于现有 70%）时才换，避免几毫秒的差异导致来回抖动。
+    /// </summary>
+    public bool OfferValidated(string host, IPAddress address, int score, int port = 443)
+    {
+        var key = $"{host}:{port}";
+        if (!validatedTargets.TryGetValue(key, out var current))
+        {
+            return false;
+        }
+
+        if (current.Address.Equals(address) || current.Expires <= DateTimeOffset.UtcNow)
+        {
+            return false;
+        }
+
+        // 现有条目没有分数（旧缓存/未评分）时不动，等它自然过期重选。
+        if (current.Score <= 0 || score <= 0 || score * 10 > current.Score * 7)
+        {
+            return false;
+        }
+
+        var updated = new CachedTarget(address, current.Expires, score);
+        if (!validatedTargets.TryUpdate(key, updated, current))
+        {
+            return false;
+        }
+
+        log.Info($"巡检回流：{key} 选路切到更优节点 {address}（评分 {current.Score} -> {score}）");
+        return true;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -219,9 +294,23 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
                 var lines = header.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
                 var parts = lines.FirstOrDefault()?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts is null || parts.Length == 0 ||
-                    !parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
+                if (parts is null || parts.Length == 0)
                 {
+                    await WriteStatusAsync(stream, "400 Bad Request", cancellationToken);
+                    return;
+                }
+
+                // 客户端把 HTTP_PROXY 指到本端口后，http:// 请求不是 CONNECT，而是
+                // 「GET http://host/path HTTP/1.1」这种带绝对 URI 的普通请求。
+                // 以前这里一律回 405（实测 0.002 秒就拒），等于只要设了 HTTP_PROXY，
+                // 所有 http:// 全废，而客户端也不会自动退回直连。
+                if (!parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (await ForwardPlainHttpAsync(stream, lines, parts, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
                     await WriteStatusAsync(stream, "405 Method Not Allowed", cancellationToken);
                     return;
                 }
@@ -256,14 +345,26 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 }
 
                 var cacheKey = $"{host}:{port}";
+                // 一条 CONNECT 的总时限：建连 8 秒 + 两次首字节各 3 秒 + MITM 6 秒，最坏也能堆到 20 秒以上，
+                // 客户端（git/curl/浏览器）往往先自己放弃，用户看到的是「隧道一直转圈然后失败」。
+                // 这里给整条连接一个 14 秒上限，用完就让客户端重新发起（新连接会重新选路，通常立刻就通）。
+                var sessionStart = DateTimeOffset.UtcNow;
                 var connection = await ConnectUpstreamAsync(host, port, config, cacheKey, cancellationToken);
-                if (connection is null)
+                if (connection is null && RemainingBudget() > TimeSpan.FromSeconds(5))
                 {
                     // 本域名候选全灭（典型：gist 的 DNS 答案被污染，只剩不可达地址）。
                     // CNAME 目标与我们连的是同一批 GitHub 边缘，改用它选路，客户端无感。
+                    // 但这一轮本身也是一整笔建连预算（9 秒），剩余时间不够就干脆跳过，
+                    // 否则一条 CONNECT 能堆到 19 秒，客户端早已放弃。
                     connection = (await ConnectViaAliasAsync(
                         host, port, config, cacheKey, cancellationToken)).Connection;
                 }
+                else if (connection is null)
+                {
+                    log.Warn($"CONNECT 剩余预算不足，跳过 CNAME 别名重试：{host}:{port}");
+                }
+
+                TimeSpan RemainingBudget() => ConnectSessionBudget - (DateTimeOffset.UtcNow - sessionStart);
 
                 if (connection is null)
                 {
@@ -286,8 +387,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 if (port is not (443 or 80))
                 {
                     var rawUpstream = upstream.GetStream();
-                    var rawForward = PumpAsync(stream, rawUpstream, cancellationToken, upload: true);
-                    var rawBackward = PumpAsync(rawUpstream, stream, cancellationToken, UpstreamIdleTimeout, upload: false);
+                    var rawForward = PumpAsync(stream, rawUpstream, cancellationToken, upload: true, host: host);
+                    var rawBackward = PumpAsync(rawUpstream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host);
                     await TunnelDrain.AwaitAsync(rawForward, rawBackward, upstream.Client, client.Client);
                     client.Close();
                     upstream.Close();
@@ -315,7 +416,18 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 // gist 这类“上游必须无 SNI”的域名裸隧道必然被 RST，两次失败后走本地 MITM 回退。
                 var bareSucceeded = false;
                 var bareTried = new HashSet<IPAddress>();
-                for (var attempt = 0; attempt < 2; attempt++)
+
+                // 规则要求「不发 SNI」的域名（config 里 TlsSni=false）裸隧道注定失败：
+                // 客户端自带的 ClientHello 一定带 SNI，一出门就被按域名 RST——
+                // 实测 raw.githubusercontent.com 只回 1003 字节就断（今日日志 10:18:28 起连续 4 次）。
+                // MITM 用我方 TLS，能按规则把 SNI 压掉，所以这类域名直接跳过裸隧道，省掉 2 轮必然失败的握手。
+                var preferMitm = ShouldSkipBareTunnel(port, config);
+                if (preferMitm)
+                {
+                    log.Detail($"CONNECT {host}:{port} 规则要求不发 SNI，跳过裸隧道直接走 MITM");
+                }
+
+                for (var attempt = 0; attempt < (preferMitm ? 0 : 2); attempt++)
                 {
                     if (upstream is null)
                     {
@@ -334,8 +446,17 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                         // 快照只接受预验阶段 TLS 握手 + GET 实体校验通过的地址。
                         await DiscardAsync(stream, clientFirst.Length, cancellationToken);
                         await stream.WriteAsync(upstreamFirst, cancellationToken);
-                        var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true);
-                        var backward = PumpAsync(upstreamStream, stream, cancellationToken, UpstreamIdleTimeout, upload: false);
+                        long downBytes = 0;
+                        long upBytes = 0;
+                        Exception? downFault = null;
+                        Exception? upFault = null;
+                        var bareStartedAt = DateTimeOffset.UtcNow;
+                        var forward = PumpAsync(
+                            stream, upstreamStream, cancellationToken, upload: true, host: host,
+                            onDone: (n, ex) => { Interlocked.Add(ref upBytes, n); upFault = ex; });
+                        var backward = PumpAsync(
+                            upstreamStream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host,
+                            onDone: (n, ex) => { Interlocked.Add(ref downBytes, n); downFault = ex; });
                         await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
                         client.Close();
                         upstream.Close();
@@ -347,6 +468,31 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                         catch (Exception)
                         {
                             // 任一方向关闭后另一端被取消属于正常现象
+                        }
+
+                        // 建连成功、也收到了首包，但下行几乎没流量就断开：典型是污染节点先回 ServerHello
+                        // 再掐断，客户端表现为 SSL 连接错误（curl exit 35/56）。这种情况原先完全无日志，
+                        // 事后查不到为什么「隧道能连但没有数据」，所以这里降级该 IP 并留下可归因日志。
+                        var lasted = DateTimeOffset.UtcNow - bareStartedAt;
+                        var down = Interlocked.Read(ref downBytes);
+                        var up = Interlocked.Read(ref upBytes);
+                        if (IsTruncatedTunnel(down, lasted))
+                        {
+                            MarkFailed(host, cacheKey, target, port, TimeoutFailureTtl);
+                            log.Warn(
+                                $"CONNECT 隧道 {target} 建连后即断（下行 {down} 字节 / {lasted.TotalMilliseconds:0} 毫秒），疑似上游污染截断，已临时降级该地址");
+                        }
+                        else if (downFault is not null)
+                        {
+                            // 上行还在、下行先炸：客户端还在等数据，上游先断了。
+                            // 只记日志不拉黑——客户端主动中断也会落到这里，宁可少判死一个可用 IP。
+                            log.Warn(
+                                $"CONNECT 隧道上游中途断开 {host}:{port} -> {target}（下行 {down} 字节 / 上行 {up} 字节 / {lasted.TotalSeconds:0.#} 秒）：{downFault.Message}");
+                        }
+                        else
+                        {
+                            log.Detail(
+                                $"CONNECT 隧道结束 {host}:{port} -> {target}，下行 {down} 字节 / 上行 {up} 字节 / {lasted.TotalSeconds:0.#} 秒");
                         }
 
                         bareSucceeded = true;
@@ -376,6 +522,13 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                         break;
                     }
 
+                    // 预算已经不够再试一轮就不折腾了：让客户端立刻重连（新连接会重新选路）
+                    if (DateTimeOffset.UtcNow - sessionStart > ConnectSessionBudget - TotalConnectBudgetMsSpan)
+                    {
+                        log.Detail($"CONNECT 剩余预算不足再换候选，交给客户端重连：{host}:{port}");
+                        break;
+                    }
+
                     var retry = await ConnectUpstreamAsync(
                         host, port, config, cacheKey, cancellationToken, excluded: bareTried);
                     if (retry is null)
@@ -396,6 +549,16 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 upstream?.Dispose();
                 upstream = null;
 
+                // 前面已经用掉大半预算时不要再往 MITM 上赌 6 秒：客户端多半已经放弃，
+                // 让它重连（重新选路）比在这里干等更划算。
+                var consumed = DateTimeOffset.UtcNow - sessionStart;
+                if (consumed > ConnectSessionBudget - MitmHandshakeTimeout)
+                {
+                    log.ConnectFail(
+                        $"CONNECT 已耗 {consumed.TotalSeconds:0.#} 秒，剩余预算不足做 MITM 回退：{host}:{port}");
+                    return;
+                }
+
                 // 只有 443 且客户端首包是 TLS ClientHello（0x16）才值得终结 TLS。
                 // 明文隧道（CONNECT host:80）或非 443 端口上做 MITM 只会把 HTTP 明文当 TLS 解析，
                 // 白等到握手失败，日志还会误报“客户端需信任根 CA”。
@@ -414,6 +577,13 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex) when (TeardownNoise.Is(ex))
+            {
+                // 隧道已经建立后，客户端取消下载、Range 提前结束、刷新页面都会抛 10053/10054；
+                // 上游正常收尾同理。这些按 WARN 记会把「关键事件」刷满黄，把真正的选路/握手失败淹掉，
+                // 所以降级为明细（DEBUG 不落盘，只在界面「显示明细」时可见）。
+                log.Detail($"CONNECT 对端主动关闭：{ex.Message}");
             }
             catch (Exception ex)
             {
@@ -537,8 +707,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             // MITM 回退只做隧道，拿不到应用层实体，因此不写快照；快照只由预验 GET 成功路径写。
             log.Info($"CONNECT MITM 回退成功 {remote} {host}:{port} -> {target}");
 
-            var forward = PumpAsync(tls, upstreamTls, cancellationToken, upload: true);
-            var backward = PumpAsync(upstreamTls, tls, cancellationToken, UpstreamIdleTimeout, upload: false);
+            var forward = PumpAsync(tls, upstreamTls, cancellationToken, upload: true, host: host);
+            var backward = PumpAsync(upstreamTls, tls, cancellationToken, UpstreamIdleTimeout, upload: false, host: host);
             await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
             client.Close();
             upstream.Close();
@@ -553,6 +723,15 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             return true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // 内部超时（握手 10 秒上限 / 总预算用完）会被包装成 canceled，日志里写「canceled」
+            // 会让人以为是客户端主动断开；且这类失败只该轻度降级，不能按默认退避拉黑一分钟。
+            MarkFailed(host, cacheKey, target, port, TimeoutFailureTtl);
+            log.ConnectFail(
+                $"CONNECT MITM 上游握手超时 {target}：{MitmHandshakeTimeout.TotalSeconds:0.#} 秒内未完成 TLS 握手");
+            return false;
         }
         catch (Exception ex)
         {
@@ -600,8 +779,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         log.Detail($"CONNECT {remote} {host}:{port} -> 直连透传");
 
         var upstreamStream = upstream.GetStream();
-        var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true);
-        var backward = PumpAsync(upstreamStream, stream, cancellationToken, upload: false);
+        var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true, host: host);
+        var backward = PumpAsync(upstreamStream, stream, cancellationToken, upload: false, host: host);
         await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
         client.Close();
         upstream.Close();
@@ -682,6 +861,41 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return null;
     }
 
+    /// <summary>
+    /// 解析阶段单独封顶：DoH + 逐候选 TCP 复测在坏网络下会超过整次 CONNECT 的预算。
+    /// 与 <see cref="UpstreamConnector.ResolveBudget"/> 同口径，两边不要各写一套数字。
+    /// </summary>
+    private static readonly TimeSpan ResolveBudget = UpstreamConnector.ResolveBudget;
+
+    /// <summary>
+    /// 隧道侧的解析：单独封顶，超时就用内置边缘池兜底。
+    /// 不封顶时 DoH + 逐候选 TCP 复测能把整次 CONNECT 的 8 秒预算吃光，
+    /// 表现为客户端只看到「隧道连不上」，而其实一次真实握手都没发生。
+    /// </summary>
+    private async Task<IReadOnlyList<ResolvedAddress>> ResolveForTunnelAsync(
+        string host,
+        int port,
+        RouteRule config,
+        CancellationToken cancellationToken)
+    {
+        using var resolveSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        resolveSource.CancelAfter(ResolveBudget);
+        try
+        {
+            var addresses = await resolver.ResolveAsync(host, port, config, resolveSource.Token);
+            if (addresses.Count > 0)
+            {
+                return addresses;
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            log.Detail($"CONNECT {host}:{port} 解析超 {ResolveBudget.TotalSeconds:0.#} 秒，改用内置边缘池");
+        }
+
+        return resolver.GetSeedFallback(host, port, includeFailed: true);
+    }
+
     private async Task<(TcpClient Client, IPAddress Address)?> ConnectUpstreamAsync(
         string host,
         int port,
@@ -692,18 +906,51 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         IReadOnlySet<IPAddress>? excluded = null)
     {
         var resolverRetried = false;
+        var startedAt = DateTimeOffset.UtcNow;
+
+        // 硬截止：解析（3.5 秒封顶）+ 预验（6 秒）+ 建连，任何一步拖住都不能让整笔预算被吃掉。
+        // 之前只在每轮开头检查剩余时间，慢一轮解析加一轮预验就能把 9 秒撑成 19 秒，
+        // 客户端拿到 502 时早已放弃（实测 curl 要等 19.7 秒才看到 502）。
+        using var budgetSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budgetSource.CancelAfter(TotalConnectBudgetMs);
+        var budgetToken = budgetSource.Token;
+
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            var addresses = await resolver.ResolveAsync(host, port, config, cancellationToken);
-            var target = await SelectTargetAsync(
-                host, port, config, addresses, cancellationToken, ignoreFailures, excluded);
-            if (target is null && !resolverRetried)
+            var remainingMs = TotalConnectBudgetMs - (int)(DateTimeOffset.UtcNow - startedAt).TotalMilliseconds;
+            if (remainingMs <= 0)
             {
-                resolverRetried = true;
-                resolver.Clear();
-                addresses = await resolver.ResolveAsync(host, port, config, cancellationToken);
+                log.ConnectFail($"CONNECT 连不上 {host}:{port}：{TotalConnectBudgetMs / 1000d:F1} 秒总预算已用完");
+                break;
+            }
+
+            IReadOnlyList<ResolvedAddress> addresses;
+            IPAddress? target;
+            try
+            {
+                addresses = await ResolveForTunnelAsync(host, port, config, budgetToken);
                 target = await SelectTargetAsync(
-                    host, port, config, addresses, cancellationToken, ignoreFailures, excluded);
+                    host, port, config, addresses, budgetToken, ignoreFailures, excluded);
+                if (target is null && !resolverRetried)
+                {
+                    resolverRetried = true;
+                    // 只作废这个目标域的缓存：隧道并发打满时全局清缓存会让所有域名一起重解析。
+                    resolver.Invalidate(host, port);
+                    addresses = await ResolveForTunnelAsync(host, port, config, budgetToken);
+                    target = await SelectTargetAsync(
+                        host, port, config, addresses, budgetToken, ignoreFailures, excluded);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                // 预算到点：不是客户端取消，按「本次建连失败」收尾
+                log.ConnectFail(
+                    $"CONNECT 选路超过 {TotalConnectBudgetMs / 1000d:F1} 秒预算（已耗 {(DateTimeOffset.UtcNow - startedAt).TotalSeconds:F1} 秒），先让客户端重连：{host}:{port}");
+                break;
             }
 
             if (target is null)
@@ -712,7 +959,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             var upstream = new TcpClient(target.AddressFamily) { NoDelay = true };
-            var connectTimeoutMs = (int)Math.Min(options.ConnectTimeoutMs, 4000);
+            var connectTimeoutMs = AttemptConnectTimeoutMs(options.ConnectTimeoutMs, remainingMs);
             try
             {
                 using var connectSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -728,7 +975,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             catch (Exception ex)
             {
                 upstream.Dispose();
-                MarkFailed(host, cacheKey, target, port);
+                MarkFailed(host, cacheKey, target, port, FailureTtlFor(ex));
 
                 // 超时也是 OperationCanceledException，但它的 Message 是框架统一的英文
                 // "The operation was canceled."，用户和反馈包里看不出是超时还是别的取消。
@@ -836,11 +1083,22 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             return cached;
         }
 
+        // 解析结果全空（DoH/传统 DNS 都连不上、且写了负缓存）时不能直接判「无可用上游」：
+        // 同一时刻 443 前端往往还能连上某个内置边缘地址，隧道没理由比前端悲观。
+        if (addresses.Count == 0)
+        {
+            addresses = resolver.GetSeedFallback(host, port, includeFailed: true);
+            if (addresses.Count > 0)
+            {
+                log.Detail($"CONNECT {host}:{port} 解析为空，改用内置边缘池 {addresses.Count} 个候选现探");
+            }
+        }
+
         var candidates = addresses
             .Where(item => excluded is null || !excluded.Contains(item.Address))
             .Where(item => ignoreFailures || !resolver.Failures.IsFailed(item.Address, port))
             .Where(item => item.LatencyMs.HasValue)
-            .OrderBy(item => item.LatencyMs)
+            .OrderBy(item => ScoreOf(item))
             .Take(6)
             .Concat(addresses
                 .Where(item => excluded is null || !excluded.Contains(item.Address))
@@ -851,34 +1109,115 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             .ToArray();
         if (candidates.Length == 0)
         {
+            // 所有地址都在失败缓存里时不能直接判死：退避是按「IP+端口」记的，
+            // 一次误判（例如根路径慢被判成坏节点）会让整个域名在一段时间内完全不尝试。
+            // 这里用未过滤的一批再试一次，让预验/预验三态重新给结论。
+            candidates = addresses
+                .Where(item => excluded is null || !excluded.Contains(item.Address))
+                .OrderBy(item => ScoreOf(item))
+                .Take(4)
+                .ToArray();
+        }
+
+        if (candidates.Length == 0)
+        {
             return null;
+        }
+
+        // RFC 8305：按地址族交错。首选族整族不通时，不必连等几个错峰间隔才轮到另一族。
+        // 只交错「有延迟测量」的前段，尾部无延迟的兜底候选保持原序。
+        if (candidates.Length > 1)
+        {
+            var usable = candidates.Where(item => item.LatencyMs.HasValue).ToArray();
+            if (usable.Length > 1)
+            {
+                var unreachable = candidates.Where(item => !item.LatencyMs.HasValue).ToArray();
+                candidates = AddressOrdering.Interleave(usable).Concat(unreachable).ToArray();
+            }
         }
 
         // 443 走 TLS 预验，80 走明文 GET 预验，两者都做并发竞争；其他端口（SSH 等）
         // 发不了 HTTP 请求，直接取测速排序后的最优。
         if (port is not 443 and not 80)
         {
+            // 同样写进选路缓存：否则 SSH 每次连接都把整轮解析+测速重做一遍。
+            validatedTargets[key] = new CachedTarget(
+                candidates[0].Address, DateTimeOffset.UtcNow.Add(TargetCacheTtl), ScoreOf(candidates[0]));
             return candidates[0].Address;
         }
 
         // 隧道无法解密客户端流量，先用 GET / 读回 >=1KB 实体做预验，
         // 既确认证书匹配，也确认应用层数据确实能返回，避免落到“只握手不转发”的污染节点。
-        using var validationSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var checks = candidates
-            .Select(candidate => ValidateHttpAsync(host, port, config, candidate.Address, validationSource.Token)
-                .ContinueWith(
-                    task => (candidate, ok: task.Result),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default))
-            .ToList();
+        //
+        // 这个 CTS 故意不用 using：赢家产生后方法立刻 return，而落败的预验任务还在跑，
+        // 它们只要再摸一次 .Token 就会撞上 ObjectDisposedException（实测在 finalizer 上
+        // 抛未观察异常，直接把进程带走）。所以：token 在创建时取好、全程只用这个值，
+        // 退出前只 Cancel 不 Dispose，交给 GC 回收。
+        var validationSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var validationToken = validationSource.Token;
 
+        // 错峰启动 + 失败立即下推：任一候选预验失败，立刻唤醒下一个等待中的候选，
+        // 不要求用户等满 250ms 的节拍。
+        var staggerWake = new SemaphoreSlim(0);
+        var checks = new List<Task<(ResolvedAddress candidate, PreflightOutcome outcome, long usableMs)>>(candidates.Length);
+        for (var index = 0; index < candidates.Length; index++)
+        {
+            checks.Add(StartPreflightAsync(candidates[index], index));
+        }
+
+        async Task<(ResolvedAddress candidate, PreflightOutcome outcome, long usableMs)> StartPreflightAsync(ResolvedAddress candidate, int index)
+        {
+            try
+            {
+                if (index > 0)
+                {
+                    // 等「节拍到」或「前面失败了下推」，谁先到谁先跑。
+                    // 用带超时的 CTS 而不是 WhenAny(delay, 信号)：后者在超时分支会留下一个
+                    // 永远挂着的信号等待 Task，每条隧道漏一个，长跑进程里越积越多。
+                    using var stagger = new CancellationTokenSource(PreflightStaggerDelay);
+                    try
+                    {
+                        await staggerWake.WaitAsync(stagger.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // 节拍到了还没人下推，按原计划启动
+                    }
+                }
+
+                // 从真正开始握手计时（错峰等待不算这个节点的锅）
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var outcome = await ValidateHttpAsync(host, port, config, candidate.Address, validationToken).ConfigureAwait(false);
+                clock.Stop();
+
+                // 只有「被判死」才下推下一个候选；「未证实」的候选算能用，不必让后面的提前上
+                if (outcome == PreflightOutcome.Rejected && !validationToken.IsCancellationRequested)
+                {
+                    staggerWake.Release();
+                }
+
+                return (candidate, outcome, clock.ElapsedMilliseconds);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                // 被赢家取消属于正常落败，绝不能让它变成 faulted 任务：
+                // 无人 await 的 faulted 任务会在 finalizer 上抛未观察异常。
+                return (candidate, PreflightOutcome.Rejected, 0);
+            }
+            catch (Exception)
+            {
+                // 预验本身出任何岔子都只当「这个候选不可用」，不往上冒
+                return (candidate, PreflightOutcome.Rejected, 0);
+            }
+        }
+
+        ResolvedAddress? unverified = null;
         while (checks.Count > 0)
         {
             var completed = await Task.WhenAny(checks);
             checks.Remove(completed);
-            var (candidate, ok) = await completed;
-            if (ok)
+            var (candidate, outcome, usableMs) = await completed;
+            if (outcome == PreflightOutcome.Verified)
             {
                 resolver.Failures.MarkSuccess(candidate.Address, port);
                 // 443 的预验是真握手 + GET 实体读回，属于强证据，才允许写进 IP 快照；
@@ -889,11 +1228,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 }
 
                 validationSource.Cancel();
-                validatedTargets[key] = new CachedTarget(candidate.Address, DateTimeOffset.UtcNow.Add(TargetCacheTtl));
+                validatedTargets[key] = new CachedTarget(
+                    candidate.Address,
+                    DateTimeOffset.UtcNow.Add(TargetCacheTtl),
+                    ScoreOf(candidate, (int)Math.Min(usableMs, int.MaxValue)));
                 return candidate.Address;
             }
 
-            // 赢家已产生后 validationSource 被取消，其余还在跑的预验必然抛取消并返回 false；
+            // 赢家已产生后 validationSource 被取消，其余还在跑的预验必然抛取消并返回 Rejected；
             // 这种“失败”不是节点问题，不能据此拉黑 IP／删快照，否则每选出一个赢家都会把
             // 同时参与竞速的其它可用节点误判（并发压测里 50 条隧道下一轮直接全灭）。
             if (validationSource.IsCancellationRequested)
@@ -901,13 +1243,63 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 continue;
             }
 
+            if (outcome == PreflightOutcome.Unverified)
+            {
+                // TLS 与证书都通了，只是 GET / 没在盯门狗时间内回字节。
+                // 实测 objects.githubusercontent.com 根路径要 7.5 秒才回 404（真实资产路径很快），
+                // 按「坏节点」处理会把整条发布资产链路判死、客户端直接 502。
+                // 这种候选既不能当强证据写快照，也不该拉黑：留一个兜底，继续等强证据候选。
+                unverified ??= candidate;
+                continue;
+            }
+
             _ = resolver.RemoveValidatedAsync(host, candidate.Address);
+        }
+
+        // 全灭也要把还在跑的预验掐掉，否则它们会继续对着上游白跑一轮
+        validationSource.Cancel();
+
+        if (unverified is not null && !cancellationToken.IsCancellationRequested)
+        {
+            // 没有任何强证据候选时，宁可给一条「TLS 已通」的隧道，让运行期的空闲看门狗
+            // 去判死，也不要在客户端直接 502——502 会让用户以为工具坏了，而节点其实通着。
+            log.Detail($"CONNECT {host}:{port} 无强证据候选，改用 TLS 已通的 {unverified.Address}（弱证据，未写快照）");
+            return unverified.Address;
         }
 
         return null;
     }
 
-    private async Task<bool> ValidateHttpAsync(
+    /// <summary>
+    /// 候选排序分：有稳定性数据时用「延迟 + 失败率惩罚」，否则退回纯延迟。
+    /// 惩罚上限 3000ms，所以一个失败率 50% 的 30ms 节点（30+1061）会排在稳定但 200ms 的节点之后。
+    /// <paramref name="usableMs"/> 是本次预验实测的「能用」耗时（TCP+TLS+GET 读到实体），
+    /// 有它时用它当延迟基准：只按 TCP 握手排会选中「SYN 秒回、数据面拖几秒」的中间盒节点
+    /// （实测 20.247.166.64 建连 1ms、评分 1，实际页面 20 秒都打不开），而这正是用户感受到的慢。
+    /// </summary>
+    internal int ScoreOf(ResolvedAddress item, int? usableMs = null)
+    {
+        if (item.LatencyMs is not { } latency)
+        {
+            return int.MaxValue;
+        }
+
+        // 预验耗时不可能短于 TCP 延迟；拿到更小的值时按延迟算，避免噪声把评分压低
+        var basis = usableMs is { } value && value > latency ? value : latency;
+        return reliability?.Score(item.Address, basis) ?? basis;
+    }
+
+    /// <summary>测试用：直接放一条已选路缓存，用于验证巡检回流的切换门槛。</summary>
+    internal void SeedTargetForTest(string host, IPAddress address, int score, TimeSpan ttl, int port = 443)
+        => validatedTargets[$"{host}:{port}"] = new CachedTarget(address, DateTimeOffset.UtcNow.Add(ttl), score);
+
+    /// <summary>测试用：读回当前选路缓存里的地址与分数。</summary>
+    internal (IPAddress Address, int Score)? GetTargetForTest(string host, int port = 443)
+        => validatedTargets.TryGetValue($"{host}:{port}", out var target)
+            ? (target.Address, target.Score)
+            : null;
+
+    private async Task<PreflightOutcome> ValidateHttpAsync(
         string host,
         int port,
         RouteRule config,
@@ -916,36 +1308,31 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(PreflightTimeout);
-        try
+        if (port == 443)
         {
-            if (port == 443)
+            var targetHost = UpstreamConnector.GetTargetHost(host, config, address);
+            try
             {
-                var targetHost = UpstreamConnector.GetTargetHost(host, config, address);
-                try
-                {
-                    return await ProbeTlsAsync(host, port, config, address, targetHost, timeoutSource.Token);
-                }
-                catch (System.Security.Authentication.AuthenticationException)
-                    when (!string.Equals(targetHost, host, StringComparison.OrdinalIgnoreCase))
-                {
-                    // 伪装 SNI 时节点可能回兄弟站点的默认证书，而回调按原始域名比对 SAN，
-                    // 口径错位会把可用节点误判为不可用。补一次原始域名 SNI 复验。
-                    return await ProbeTlsAsync(host, port, config, address, host, timeoutSource.Token);
-                }
+                return await ProbeTlsAsync(host, port, config, address, targetHost, timeoutSource.Token);
             }
+            catch (System.Security.Authentication.AuthenticationException)
+                when (!string.Equals(targetHost, host, StringComparison.OrdinalIgnoreCase))
+            {
+                // 伪装 SNI 时节点可能回兄弟站点的默认证书，而回调按原始域名比对 SAN，
+                // 口径错位会把可用节点误判为不可用。补一次原始域名 SNI 复验。
+                return await ProbeTlsAsync(host, port, config, address, host, timeoutSource.Token);
+            }
+        }
 
-            using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-            await socket.ConnectAsync(new IPEndPoint(address, port), timeoutSource.Token);
-            using var network = new NetworkStream(socket, ownsSocket: false);
-            return await ValidateGetResponseAsync(network, host, timeoutSource.Token);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
+        using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        await socket.ConnectAsync(new IPEndPoint(address, port), timeoutSource.Token);
+        using var network = new NetworkStream(socket, ownsSocket: false);
+        return await ValidateGetResponseAsync(network, host, timeoutSource.Token)
+            ? PreflightOutcome.Verified
+            : PreflightOutcome.Unverified;
     }
 
-    private async Task<bool> ProbeTlsAsync(
+    private async Task<PreflightOutcome> ProbeTlsAsync(
         string host,
         int port,
         RouteRule config,
@@ -966,7 +1353,20 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     ValidateAndObserve(host, config, certificate, errors),
             },
             cancellationToken);
-        return await ValidateGetResponseAsync(ssl, host, cancellationToken);
+
+        // 走到这里说明 TCP + TLS + 证书都过了；GET 没回字节只算「未证实」，不算「坏节点」。
+        // 注意这里必须吞掉所有异常：读超时被就地取消时，底层 socket 关闭常常抛的是
+        // IOException 而不是 OperationCanceledException，漏出去就会把「TLS 通」的候选判死。
+        try
+        {
+            return await ValidateGetResponseAsync(ssl, host, cancellationToken)
+                ? PreflightOutcome.Verified
+                : PreflightOutcome.Unverified;
+        }
+        catch (Exception)
+        {
+            return PreflightOutcome.Unverified;
+        }
     }
 
     private static async Task<bool> ValidateGetResponseAsync(Stream stream, string host, CancellationToken cancellationToken)
@@ -1049,14 +1449,131 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 明文 HTTP 正向代理：把「GET http://host/path HTTP/1.1」改写为源站式请求再转发到 80。
+    /// 返回 false 表示这条请求不是可转发的明文 HTTP（由调用方回 405）。
+    /// </summary>
+    private async Task<bool> ForwardPlainHttpAsync(
+        NetworkStream stream,
+        string[] lines,
+        string[] parts,
+        CancellationToken cancellationToken)
+    {
+        if (parts.Length < 3
+            || !Uri.TryCreate(parts[1], UriKind.Absolute, out var uri)
+            || !uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrEmpty(uri.IdnHost))
+        {
+            return false;
+        }
+
+        var host = uri.IdnHost;
+        var port = uri.IsDefaultPort ? 80 : uri.Port;
+        if (port != 80)
+        {
+            // 明文代理只承载 80：其他端口要的是隧道语义（可能是 TLS/协议流），必须走 CONNECT
+            await WriteStatusAsync(stream, "400 Bad Request", cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        var head = BuildPlainHttpHead(lines, parts, uri);
+        if (head is null)
+        {
+            return false;
+        }
+
+        var config = rules.TryGet(host, out var rule) && rule is not null ? rule : new RouteRule();
+        if (rule is null && !options.ConnectAllowUnlisted)
+        {
+            log.Warn($"明文 HTTP 拒绝未配置域名：{host}");
+            await WriteStatusAsync(stream, "403 Forbidden", cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        var connection = await ConnectUpstreamAsync(host, port, config, $"{host}:{port}", cancellationToken)
+            .ConfigureAwait(false);
+        if (connection is null)
+        {
+            log.ConnectFail($"明文 HTTP 无可用上游：{host}:{port}");
+            await WriteStatusAsync(stream, "502 Bad Gateway", cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        using var upstream = connection.Value.Client;
+        var upstreamStream = upstream.GetStream();
+        await upstreamStream.WriteAsync(Encoding.ASCII.GetBytes(head), cancellationToken).ConfigureAwait(false);
+        await upstreamStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        using var link = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var up = PumpAsync(stream, upstreamStream, link.Token, upload: true, host: host);
+        var down = PumpAsync(upstreamStream, stream, link.Token, UpstreamIdleTimeout, upload: false, host: host);
+        await Task.WhenAny(up, down).ConfigureAwait(false);
+        link.Cancel();
+        try
+        {
+            await Task.WhenAll(up, down).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 一侧收尾时的异常与本次请求无关
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 把绝对 URI 请求头改写为源站格式并补齐 Host。返回 null 表示无法改写。
+    /// 顺带丢掉 Proxy-Connection、把 Connection 统一成 close：一条连接一次请求，
+    /// 否则同一条 keep-alive 上的第二条请求仍是绝对 URI，直接转给源站会 400。
+    /// </summary>
+    internal static string? BuildPlainHttpHead(string[] lines, string[] parts, Uri uri)
+    {
+        if (parts.Length < 3)
+        {
+            return null;
+        }
+
+        var builder = new StringBuilder();
+        builder.Append(parts[0]).Append(' ').Append(uri.PathAndQuery).Append(' ').Append(parts[2]).Append("\r\n");
+        var hasHost = false;
+        for (var i = 1; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
+            {
+                hasHost = true;
+            }
+
+            builder.Append(line).Append("\r\n");
+        }
+
+        if (!hasHost)
+        {
+            builder.Append("Host: ").Append(uri.IsDefaultPort ? uri.IdnHost : $"{uri.IdnHost}:{uri.Port}").Append("\r\n");
+        }
+
+        builder.Append("Connection: close\r\n\r\n");
+        return builder.ToString();
+    }
+
     private static async Task PumpAsync(
         Stream source,
         Stream destination,
         CancellationToken cancellationToken,
         TimeSpan? idleTimeout = null,
-        bool upload = false)
+        bool upload = false,
+        string? host = null,
+        Action<long, Exception?>? onDone = null)
     {
         var buffer = new byte[81920];
+        long total = 0;
+        Exception? fault = null;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -1090,34 +1607,98 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 if (upload)
                 {
                     Tongtu.Core.Traffic.TrafficMeter.Shared.AddUpload(read);
+                    if (host is not null)
+                    {
+                        Tongtu.Core.Traffic.HostTrafficTable.Shared.AddUpload(host, read);
+                    }
                 }
                 else
                 {
                     Tongtu.Core.Traffic.TrafficMeter.Shared.AddDownload(read);
+                    if (host is not null)
+                    {
+                        Tongtu.Core.Traffic.HostTrafficTable.Shared.AddDownload(host, read);
+                    }
                 }
 
                 await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                total += read;
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            // 对端关闭或取消属于正常结束
+            // 对端关闭或取消属于正常结束；但要把异常本身留给调用方判断「上游提前断开」还是「客户端主动走」
+            fault = ex is OperationCanceledException ? null : ex;
+        }
+        finally
+        {
+            // 总字节数与结束原因给调用方做诊断用
+            onDone?.Invoke(total, fault);
         }
     }
 
-    private void MarkFailed(string host, string cacheKey, IPAddress address, int port)
+    /// <summary>
+    /// 这个域名是不是「裸隧道注定失败、应当直接走 MITM」。
+    /// 规则里有 TlsSni=false 表示上游期望不带 SNI（GitHub 的 Fastly 边缘就吃这套）；
+    /// 裸隧道转发的是客户端自己的 ClientHello，SNI 一定在，出门就被按域名 RST——
+    /// 实测 raw.githubusercontent.com 回 1003 字节即断，属于必然失败而不是偶发抖动。
+    /// 只对 443 成立：80 是明文，没有 SNI 概念；22/9418 也没有 MITM 可退。
+    /// </summary>
+    internal static bool ShouldSkipBareTunnel(int port, RouteRule config)
+    {
+        return port == 443 && !config.SendSni;
+    }
+
+    /// <summary>
+    /// 判断一条裸隧道是否「建连成功、收到首包、但立刻被掐断」。
+    /// 污染节点会先转发 ServerHello 再断开，客户端表现为 SSL 连接错误；
+    /// 正常短请求（例如 204、几 KB 的 API 响应）虽然字节也少，但不会在 3 秒内就结束且总量极小。
+    /// </summary>
+    private static bool IsTruncatedTunnel(long downBytes, TimeSpan lasted)
+    {
+        return downBytes < 2048 && lasted < TimeSpan.FromSeconds(3);
+    }
+
+    private void MarkFailed(string host, string cacheKey, IPAddress address, int port, TimeSpan? ttl = null)
     {
         validatedTargets.TryRemove(cacheKey, out _);
-        // IP 快照只保存 443 的 TLS 验证结果；22/9418 的失败不能顺手把 443 的已验证地址删掉。
+
+        // ttl 是为「建连超时」这类一次性 SYN 丢弃准备的轻度降级：实测单个候选约 30% 概率被黑洞
+        // （能通时只要 107～151 毫秒），按默认 1 分钟拉黑，几次抖动就能把 4 个候选全判死，
+        // 之后整整一分钟都是「CONNECT 无可用上游」。
         if (port == 443)
         {
-            _ = resolver.RemoveValidatedAsync(host, address);
+            // IP 快照只保存 443 的 TLS 验证结果；22/9418 的失败不能顺手把 443 的已验证地址删掉。
+            _ = resolver.RemoveValidatedAsync(host, address, ttl);
         }
         else
         {
-            resolver.Failures.MarkFailed(address, port: port);
+            resolver.Failures.MarkFailed(address, ttl, port);
         }
     }
+
+    /// <summary>建连超时的轻度降级时长：够熬过一轮抖动，又不至于让真死掉的节点长期回到候选里。</summary>
+    internal static readonly TimeSpan TimeoutFailureTtl = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 单个候选的建连预算。实测能通时只要 107～151 毫秒（偶发 1.1～1.2 秒），2.5 秒足够；
+    /// 原来按 4 秒、每个候选都给，4 个候选 × 3 轮最坏要 48 秒，客户端早就自己超时了。
+    /// </summary>
+    internal const int PerAttemptConnectMs = 2500;
+
+    /// <summary>一次 CONNECT 的建连总预算。用完之后直接按「连不上」返回，让客户端快速失败重试。</summary>
+    internal const int TotalConnectBudgetMs = 8000;
+
+    /// <summary>本次尝试可用多久：取「配置上限、单次预算、剩余总预算」三者最小。</summary>
+    internal static int AttemptConnectTimeoutMs(int configuredMs, int remainingBudgetMs)
+        => Math.Max(1, Math.Min(Math.Min(configuredMs, PerAttemptConnectMs), remainingBudgetMs));
+
+    /// <summary>
+    /// 建连失败该按多重的处罚记录：超时（SYN 被丢）只是一次性抖动，给 10 秒的轻度降级；
+    /// 其余（拒绝、不可达、RST）按默认退避。抽出来便于直接验证语义。
+    /// </summary>
+    internal static TimeSpan? FailureTtlFor(Exception exception)
+        => exception is OperationCanceledException ? TimeoutFailureTtl : null;
 
     /// <summary>
     /// 把上游建连失败的异常翻成能看懂的一句话：超时（内部 4 秒预算用尽）与

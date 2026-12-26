@@ -119,22 +119,37 @@ public sealed class BranchC23_LocalDnsTests
     }
 
     [Fact]
-    public async Task Aaaa_Query_When_Only_Avaialable_A_Returns_NoData_Not_NxDomain()
+    public async Task Query_For_Family_We_Have_No_Address_For_Is_Forwarded()
     {
+        // 实测 raw.githubusercontent.com / avatars.githubusercontent.com 的 A 查询长期只拿到 IPv6
+        // （IPv4 候选被临时标记失败），旧实现回「NOERROR 0 条」，Windows 当成 NODATA 负缓存，
+        // 客户端于是彻底不走 IPv4。改成交回上游，至少这一族不会被打断。
+        var forwarded = false;
         var handler = NewHandler(
             _ => true,
-            (_, _) => Task.FromResult<IReadOnlyList<IPAddress>>(new[] { IPAddress.Parse("140.82.112.3") }));
+            (_, _) => Task.FromResult<IReadOnlyList<IPAddress>>(new[]
+            {
+                IPAddress.Parse("2606:50c0:8003::154"),
+            }),
+            forward: (query, _) =>
+            {
+                forwarded = true;
+                return Task.FromResult<byte[]?>(query);
+            });
 
-        var response = await handler.HandleAsync(BuildQuery("github.com", DnsWire.TypeAaaa), CancellationToken.None);
+        var response = await handler.HandleAsync(BuildQuery("raw.githubusercontent.com", DnsWire.TypeA), CancellationToken.None);
 
+        Assert.True(forwarded, "拿不到同族地址时应当转发给上游，而不是回空应答");
         Assert.NotNull(response);
-        Assert.Equal(0, response![3] & 0x0F);                                  // NOERROR
-        Assert.Equal(0, BinaryPrimitives.ReadUInt16BigEndian(response.AsSpan(6, 2))); // ANCOUNT=0
     }
 
     [Fact]
-    public async Task Empty_Resolution_Returns_NxDomain_Instead_Of_Empty_Answer()
+    public async Task Empty_Resolution_Returns_ServFail_Not_NxDomain()
     {
+        // 命中的域名是我们自己列表里的，本来就该有地址。解析链路给出空结果，
+        // 说明上游没拿到（超时、被污染、缓存刚被清），不是「域名真的不存在」。
+        // 回 NXDOMAIN 会被 Windows 负缓存，用户得干等 TTL 才能重试；
+        // 回 SERVFAIL 客户端才会立刻按标准去重试或改用备用 DNS。
         var handler = NewHandler(
             _ => true,
             (_, _) => Task.FromResult<IReadOnlyList<IPAddress>>(Array.Empty<IPAddress>()));
@@ -143,7 +158,7 @@ public sealed class BranchC23_LocalDnsTests
 
         Assert.NotNull(response);
         var flags = BinaryPrimitives.ReadUInt16BigEndian(response!.AsSpan(2, 2));
-        Assert.Equal(3, flags & 0x0F);                        // NXDOMAIN
+        Assert.Equal(2, flags & 0x0F);                        // SERVFAIL
         Assert.Equal(0, BinaryPrimitives.ReadUInt16BigEndian(response.AsSpan(6, 2)));
     }
 

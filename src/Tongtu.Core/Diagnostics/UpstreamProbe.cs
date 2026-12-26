@@ -161,7 +161,10 @@ public sealed class UpstreamProbe : IUpstreamProbe
 
             await resolver.MarkValidatedAsync(host, candidate.Address, connectMs).ConfigureAwait(false);
             reliability.Record(candidate.Address, success: true);
-            var score = reliability.Score(candidate.Address, connectMs);
+            // 评分用「建连+TLS+HTTP 首包」的总耗时，而不是只有 TCP 握手：
+            // 只按握手排会让「SYN 1ms 秒回、数据面拖几秒」的中间盒节点评到 1 分，
+            // 巡检随即把它推成最优节点，用户侧表现为页面几十秒打不开。
+            var score = reliability.Score(candidate.Address, Math.Max(httpMs, connectMs));
             return new ProbeResult(host, candidate.Address.ToString(), connectMs, true, ssl.RemoteCertificate?.Subject, null, httpMs, score, nameMismatch);
         }
         catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)

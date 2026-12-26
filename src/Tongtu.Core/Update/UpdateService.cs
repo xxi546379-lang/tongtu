@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -80,6 +82,16 @@ public sealed class UpdateService : IDisposable
     /// <summary>镜像前缀列表，默认 <see cref="DefaultMirrors"/>。</summary>
     public string[] Mirrors { get; set; } = DefaultMirrors;
 
+    /// <summary>
+    /// 本机 CONNECT 代理端口。本程序自己就在做 GitHub 加速，更新器若只直连，
+    /// 会把手上最好的一条链路空置——实测直连 155 MB 要 9 分半。
+    /// 有值时先经本机代理试一次，速度够就直接下；探不到端口或太慢则走原有镜像逻辑。
+    /// </summary>
+    public int? LocalProxyPort { get; set; }
+
+    /// <summary>最后一次下载实际走的通道（本机代理 / 直连 / 某镜像）。</summary>
+    public string? LastDownloadVia { get; private set; }
+
     /// <summary>最近一次成功下载实际使用的地址。与 <see cref="UpdatePackage.Url"/> 不同即走了镜像。</summary>
     public string? LastDownloadUrl { get; private set; }
 
@@ -98,8 +110,10 @@ public sealed class UpdateService : IDisposable
     /// <summary>
     /// 拉清单的上限。以前只有一个 10 分钟的 HttpClient.Timeout：检查更新能卡十分钟，
     /// 而下载 155 MB 的包在 200 KB/s 的链路上又要 13 分钟——同一个超时两头都不合适。
+    /// API 限流时会走备用流（atom + release-manifest.json，两次往返，其中一次经 release-assets CDN，
+    /// 实测该 CDN 冷启动偶发 15 秒级慢响应），20 秒口径实测被打爆过一次，放宽到 30 秒。
     /// </summary>
-    private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>连续多久没有新字节就换源。慢但持续的下载不受影响。</summary>
     private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(30);
@@ -119,7 +133,49 @@ public sealed class UpdateService : IDisposable
 
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(8);
 
+    /// <summary>
+    /// 经本机代理探测的速度门槛。低于这个值说明本机链路此刻也不好，
+    /// 与其把 45 秒慢速窗口耗在它身上，不如直接交给镜像选路。
+    /// </summary>
+    private const double ProxyMinBytesPerSecond = 60 * 1024;
+
     private static readonly TimeSpan ProbeWindow = TimeSpan.FromSeconds(4);
+
+    /// <summary>
+    /// 起用分段并发的体积门槛。小于这个值开 8 条连接，握手和拼包开销比省下的时间还多。
+    /// </summary>
+    private const long SegmentedMinBytes = 4L * 1024 * 1024;
+
+    /// <summary>
+    /// 单块的字节数。实测对端会在传输中途随机掐断连接（同一段在不同字节处断：
+    /// 557 KB、571 KB、1.8 MB、5.5 MB 都遇到过），块越小，一次断连损失的已完成字节越少；
+    /// 块太大则一段被掐就得从该段开头重来，24 段里只要一段两次失败就整包白干。
+    /// </summary>
+    internal const long ChunkBytes = 1024L * 1024;
+
+    /// <summary>
+    /// 同时在跑的块数。定块 + 并发池的好处：大包不会因为块多而开一堆连接，
+    /// 也不会因为块少而只能一条一条排队。
+    /// </summary>
+    internal const int MaxParallelChunks = 24;
+
+    /// <summary>单块最多试几次（每次从上次断点续传，不是从头来）。</summary>
+    private const int ChunkAttempts = 4;
+
+    /// <summary>
+    /// 单块多久没有新字节就判死重连。分段是并行的，早判早续传比死等划算；
+    /// 单连接那套 30 秒用在这里会让整包多等一倍时间。
+    /// </summary>
+    private static readonly TimeSpan SegmentedStallTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 分段模式的慢速窗口比单连接长：8 条连接要一点时间才把速率叠起来，
+    /// 用 45 秒判会把刚起量的分段下载误杀。
+    /// </summary>
+    private static readonly TimeSpan SegmentedSlowWindow = TimeSpan.FromSeconds(60);
+
+    /// <summary>分段聚合吞吐下限。低于它说明整批连接都被压死，换源才划算。</summary>
+    private const double SegmentedSlowBytesPerSecond = 12 * 1024;
 
     /// <summary>
     /// 按当前机器挑安装包。清单第一条往往是 466 MB 的 universal 包，
@@ -260,7 +316,19 @@ public sealed class UpdateService : IDisposable
             // 这样发布端不用额外维护 update.json，标签一推就能被检查到。
             if (IsGithubReleaseApi(normalizedFeed))
             {
-                var release = await FetchGithubManifestAsync(normalizedFeed, checkCts.Token).ConfigureAwait(false);
+                UpdateManifest release;
+                try
+                {
+                    release = await FetchGithubManifestAsync(normalizedFeed, checkCts.Token).ConfigureAwait(false);
+                }
+                catch (HttpRequestException ex) when (IsGithubRateLimited(ex))
+                {
+                    // 未认证的 GitHub API 每个出口 IP 每小时只有 60 次额度。国内大量用户在 CGNAT
+                    // 后面共用出口，额度早被别人用光，实测本机 `--check-update` 直接 403 退出。
+                    // 备用流完全绕开 API：releases.atom 取标签，再从该标签下 release-manifest.json。
+                    release = await FetchManifestViaAtomAsync(normalizedFeed, checkCts.Token).ConfigureAwait(false);
+                }
+
                 return BuildResult(current, release, feedUri);
             }
 
@@ -333,6 +401,172 @@ public sealed class UpdateService : IDisposable
         var path = uri.AbsolutePath.TrimEnd('/');
         return path.EndsWith("/releases", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith("/releases/latest", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// GitHub API 限流：403（未认证额度用尽）或 429。只对这两种状态回退备用流，
+    /// 其他 4xx（例如仓库改名 404）回退也没用，应当把真实原因报给用户。
+    /// </summary>
+    internal static bool IsGithubRateLimited(HttpRequestException exception)
+        => exception.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
+           || (exception.Message.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 备用更新通道：api.github.com 限流时不走 API，直接读 releases.atom 拿到最新标签，
+    /// 再下载该标签下的 release-manifest.json 转成内部清单。
+    /// 这条路径命中的是 github.com 网页域名，不吃 API 额度。
+    /// </summary>
+    private async Task<UpdateManifest> FetchManifestViaAtomAsync(string apiUrl, CancellationToken cancellationToken)
+    {
+        var repository = ParseRepositoryFromApiUrl(apiUrl);
+        if (repository is null)
+        {
+            throw new InvalidOperationException("更新源不是 GitHub Releases 地址，无法使用备用通道");
+        }
+
+        var (owner, repo) = repository.Value;
+        var atomUrl = $"https://github.com/{owner}/{repo}/releases.atom";
+        string atom;
+        try
+        {
+            atom = await http.GetStringAsync(atomUrl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            throw new InvalidOperationException(
+                $"GitHub API 已限流，备用发布流也不可用（{atomUrl}）：{ex.Message}", ex);
+        }
+
+        var tag = ParseLatestTagFromAtom(atom)
+            ?? throw new InvalidOperationException("GitHub API 已限流，备用发布流里没有可用的发布标签");
+
+        var manifestUrl = $"https://github.com/{owner}/{repo}/releases/download/{tag}/release-manifest.json";
+        string json;
+        try
+        {
+            json = await http.GetStringAsync(manifestUrl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            throw new InvalidOperationException(
+                $"GitHub API 已限流，备用清单下载失败（{manifestUrl}）：{ex.Message}", ex);
+        }
+
+        return ParseReleaseManifest(json, owner, repo, tag);
+    }
+
+    /// <summary>从 API 地址里取 owner/repo：/repos/{owner}/{repo}/releases…</summary>
+    internal static (string Owner, string Repo)? ParseRepositoryFromApiUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return null;
+        }
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length < 4
+            || !segments[0].Equals("repos", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return (segments[1], segments[2]);
+    }
+
+    /// <summary>
+    /// 从 releases.atom 里取最新发布标签。ATOM 的第一条 entry 就是最新发布，
+    /// 其 id 形如 tag:github.com,2008:Repository/1486998004/v0.0.0.3。
+    /// </summary>
+    internal static string? ParseLatestTagFromAtom(string atom)
+    {
+        const string marker = "Repository/";
+        var index = atom.IndexOf(marker, StringComparison.Ordinal);
+        if (index < 0)
+        {
+            return null;
+        }
+
+        // marker 后面先是一段数字仓库 ID，再一个 '/'，之后才是标签
+        var slash = atom.IndexOf('/', index + marker.Length);
+        if (slash < 0)
+        {
+            return null;
+        }
+
+        var end = atom.IndexOf('<', slash);
+        if (end <= slash + 1)
+        {
+            return null;
+        }
+
+        return atom[(slash + 1)..end].Trim();
+    }
+
+    /// <summary>
+    /// 把发布端自带的 release-manifest.json（artifacts[] 结构）转成内部清单。
+    /// 文件本身没有下载地址，按标签拼出 releases/download/&lt;tag&gt;/&lt;file&gt;。
+    /// </summary>
+    internal static UpdateManifest ParseReleaseManifest(string json, string owner, string repo, string tag)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+
+        var version = root.TryGetProperty("version", out var versionElement) && versionElement.ValueKind == JsonValueKind.String
+            ? versionElement.GetString() ?? string.Empty
+            : string.Empty;
+        if (version.Length == 0)
+        {
+            version = tag.TrimStart('v', 'V');
+        }
+
+        var manifest = new UpdateManifest
+        {
+            Version = version,
+            ReleasedAt = root.TryGetProperty("builtAt", out var built) && built.ValueKind == JsonValueKind.String
+                ? built.GetString()
+                : null,
+            Notes = root.TryGetProperty("notes", out var notes) && notes.ValueKind == JsonValueKind.String
+                ? notes.GetString()
+                : null,
+        };
+
+        var packages = new List<UpdatePackage>();
+        if (root.TryGetProperty("artifacts", out var artifacts) && artifacts.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var artifact in artifacts.EnumerateArray())
+            {
+                var file = artifact.TryGetProperty("file", out var fileElement) && fileElement.ValueKind == JsonValueKind.String
+                    ? fileElement.GetString() ?? string.Empty
+                    : string.Empty;
+
+                // 清单/校验文件不是程序包，留着会让「发现新版本」指向不能装的附件
+                if (file.Length == 0
+                    || file.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                    || file.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                    || file.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var sha = artifact.TryGetProperty("sha256", out var shaElement) && shaElement.ValueKind == JsonValueKind.String
+                    ? (shaElement.GetString() ?? string.Empty).ToLowerInvariant()
+                    : string.Empty;
+                var size = artifact.TryGetProperty("size", out var sizeElement) && sizeElement.TryGetInt64(out var bytes)
+                    ? bytes
+                    : 0;
+
+                packages.Add(new UpdatePackage
+                {
+                    Name = file,
+                    Url = $"https://github.com/{owner}/{repo}/releases/download/{tag}/{file}",
+                    Sha256 = sha,
+                    Size = size,
+                });
+            }
+        }
+
+        manifest.Packages = [.. packages];
+        return manifest;
     }
 
     /// <summary>
@@ -441,6 +675,55 @@ public sealed class UpdateService : IDisposable
         // 每次都重新下，避免残留的旧包被当成新包安装
         TryDelete(targetPath);
         LastDownloadUrl = null;
+        LastDownloadVia = null;
+
+        var failures = new List<string>();
+
+        // 资产地址（release 包）不走「本机代理优先」：资产域名本来就被 hosts 接管、已经在自己前端上，
+        // 再套一层 38457 CONNECT 等于同一批字节在进程内做两次 TLS 终结，链路更长、失败面更大。
+        // 实测：经 38457 拉 release 资产 33 秒收 0 字节（connect 日志：4 个候选全判超时 → 无可用上游），
+        // 同一时刻直连 + 8 段并发 290 KB/s。所以这里把代理降级为「最后的兜底」，
+        // 并省掉那次最多 8 秒的 256 KB 预探——它探的正是这条不该走的路。
+        var isAsset = IsGithubAssetUrl(package.Url);
+        var proxyPort = LocalProxyPort is { } port && await IsLocalPortOpenAsync(port, cancellationToken)
+            ? port
+            : (int?)null;
+
+        // 优先走本机代理：程序自己就在加速 GitHub，直连等于把最好的链路空着不用。
+        // 先用 256 KB 探一下速度，太慢就不浪费时间，直接进镜像选路。
+        if (PreferLocalProxy(isAsset, proxyPort))
+        {
+            var firstPort = proxyPort!.Value;
+            using var proxied = CreateProxiedClient(firstPort);
+            var speed = await ProbeSourceAsync(package.Url, cancellationToken, proxied);
+            if (ShouldUseProxy(firstPort, speed))
+            {
+                Trace?.Invoke($"经本机代理 {firstPort} 探测 {speed / 1024d:F0} KB/s，优先使用");
+                try
+                {
+                    await DownloadSingleAsync(package.Url, targetPath, package, progress, cancellationToken, proxied);
+                    LastDownloadUrl = package.Url;
+                    LastDownloadVia = $"本机代理 127.0.0.1:{firstPort}";
+                    progress?.Report(1);
+                    return targetPath;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    TryDelete(targetPath);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    TryDelete(targetPath);
+                    failures.Add($"本机代理：{ex.Message}");
+                    Trace?.Invoke($"本机代理下载失败，回落到镜像：{ex.Message}");
+                }
+            }
+            else
+            {
+                Trace?.Invoke($"经本机代理只有 {speed / 1024d:F0} KB/s，改用镜像选路");
+            }
+        }
 
         var hasHash = !string.IsNullOrWhiteSpace(package.Sha256);
         var attempts = new List<string> { package.Url };
@@ -457,8 +740,6 @@ public sealed class UpdateService : IDisposable
                 attempts.Add(prefix.TrimEnd('/') + "/" + package.Url);
             }
         }
-
-        var failures = new List<string>();
 
         // 去重：用户在配置里把同一个镜像写了两次（或写了自己的 gh-proxy 地址与内置默认重复）时，
         // 后面按 URL 建字典会直接抛「已添加相同键的项」，整个更新在这行失败。
@@ -485,6 +766,9 @@ public sealed class UpdateService : IDisposable
                 Trace?.Invoke($"开始下载：{HostOf(url)}");
                 await DownloadSingleAsync(url, targetPath, package, progress, cancellationToken);
                 LastDownloadUrl = url;
+                LastDownloadVia = string.Equals(url, package.Url, StringComparison.OrdinalIgnoreCase)
+                    ? "直连"
+                    : $"镜像 {HostOf(url)}";
                 progress?.Report(1);
                 return targetPath;
             }
@@ -500,6 +784,32 @@ public sealed class UpdateService : IDisposable
                 TryDelete(targetPath);
                 failures.Add($"{HostOf(url)}：{ex.Message}");
                 Trace?.Invoke($"放弃源 {HostOf(url)}：{ex.Message}");
+            }
+        }
+
+        // 资产地址的兜底：直连与镜像都不成时再走本机代理。
+        // 对国内偶尔被整段掐死的时段，38457 是唯一还能出去的口子，不能直接不用。
+        if (isAsset && proxyPort is { } fallbackPort)
+        {
+            using var proxied = CreateProxiedClient(fallbackPort);
+            Trace?.Invoke($"直连与镜像均失败，最后经本机代理 {fallbackPort} 再试一次");
+            try
+            {
+                await DownloadSingleAsync(package.Url, targetPath, package, progress, cancellationToken, proxied);
+                LastDownloadUrl = package.Url;
+                LastDownloadVia = $"本机代理 127.0.0.1:{fallbackPort}";
+                progress?.Report(1);
+                return targetPath;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                TryDelete(targetPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                TryDelete(targetPath);
+                failures.Add($"本机代理 {fallbackPort}：{ex.Message}");
             }
         }
 
@@ -536,15 +846,16 @@ public sealed class UpdateService : IDisposable
     /// 单源吞吐探测：HTTP Range 只取前 256 KB，最多等 8 秒。
     /// 返回字节/秒；任何失败都返回 0（不抛），排序时自然排到后面。
     /// </summary>
-    private async Task<double> ProbeSourceAsync(string url, CancellationToken cancellationToken)
+    private async Task<double> ProbeSourceAsync(string url, CancellationToken cancellationToken, HttpClient? client = null)
     {
+        var sender = client ?? http;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(ProbeBudget);
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, ProbeBytes - 1);
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            using var response = await sender.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
             if (!response.IsSuccessStatusCode)
             {
                 return 0;
@@ -585,8 +896,21 @@ public sealed class UpdateService : IDisposable
         string targetPath,
         UpdatePackage package,
         IProgress<double>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        HttpClient? client = null)
     {
+        var sender = client ?? http;
+
+        // 进度必须单调：分段失败退回单连接时百分比不能倒退。
+        var gate = new MonotonicProgress(progress);
+
+        // 对端按连接限速：实测同一台机拉 release 资产，单连接 3.4 KB/s，
+        // 同 URL 切 8 段并发 21～36 KB/s（约 10 倍）。服务端不认 Range 或包太小就退回单连接。
+        if (await TrySegmentedAsync(sender, url, targetPath, package, gate, cancellationToken))
+        {
+            return;
+        }
+
         // 建连 + 响应头的上限用 CancelAfter 而不是 WaitAsync：WaitAsync 只是「不再等」，
         // 底层请求会继续跑（HttpClient 超时 10 分钟），换源后旧请求还在偷偷下载。
         using var head = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -595,7 +919,7 @@ public sealed class UpdateService : IDisposable
         HttpResponseMessage response;
         try
         {
-            response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, head.Token);
+            response = await sender.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, head.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -608,7 +932,6 @@ public sealed class UpdateService : IDisposable
 
         var total = response.Content.Headers.ContentLength ?? package.Size;
         var clock = Stopwatch.StartNew();
-        var reported = 0d;
         string? hashError = null;
 
         // 无数据看门狗：镜像/上游常常建连成功却迟迟不吐数据（实测 gh-proxy 对小包快、
@@ -645,15 +968,11 @@ public sealed class UpdateService : IDisposable
                 stall.CancelAfter(StallTimeout);
                 await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                 received += read;
-                if (total > 0 && progress is not null)
+                if (total > 0)
                 {
                     // 换源时进度会从头算，用单调递增避免界面上的百分比倒退。
                     var fraction = Math.Clamp((double)received / total, 0, 1);
-                    if (fraction > reported)
-                    {
-                        reported = fraction;
-                        progress.Report(fraction);
-                    }
+                    gate.Report(fraction);
                 }
 
                 // 慢速中止：45 秒窗口内平均低于 20 KB/s 才换源。
@@ -683,6 +1002,476 @@ public sealed class UpdateService : IDisposable
         {
             throw new InvalidDataException(hashError + "已删除下载文件。");
         }
+    }
+
+    /// <summary>
+    /// 分段并发下载。返回 true 表示已经下完、校验通过并落盘；
+    /// 返回 false 表示这个源不适合分段（不认 Range、长度未知、包太小），调用方按原单连接流程继续。
+    ///
+    /// 为什么要分段：release 资产（release-assets.githubusercontent.com / Azure Blob）
+    /// 对单连接限速到 3～8 KB/s，而同一条链路开 8 条连接能到 21～36 KB/s。
+    /// 这是链路侧的连接级限速，换 IP、换镜像都改不了，只有多连接能绕开。
+    /// </summary>
+    private async Task<bool> TrySegmentedAsync(
+        HttpClient sender,
+        string url,
+        string targetPath,
+        UpdatePackage package,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
+    {
+        // 清单里已经带了大小就先判一次：小包连探测请求都不该发，
+        // 否则每写一次更新都要多一个 RTT（对 22 字节的桩包尤其明显）。
+        if (package.Size > 0 && package.Size < SegmentedMinBytes)
+        {
+            return false;
+        }
+
+        long total;
+        try
+        {
+            total = await ProbeRangeSupportAsync(sender, url, cancellationToken);
+        }
+        catch (RangeUnsupportedException)
+        {
+            return false;
+        }
+
+        if (total < SegmentedMinBytes)
+        {
+            return false;
+        }
+
+        var ranges = BuildSegments(total);
+        var partDirectory = targetPath + ".parts";
+        TryDeleteDirectory(partDirectory);
+        Directory.CreateDirectory(partDirectory);
+
+        try
+        {
+            var workers = Math.Min(MaxParallelChunks, ranges.Count);
+            Trace?.Invoke(
+                $"分段下载：{ranges.Count} 块 × 并发 {workers}，总 {total / 1024d / 1024d:F1} MB");
+
+            var monitor = new SegmentMonitor(ranges.Count, total, progress);
+            var next = -1;
+
+            async Task WorkerAsync()
+            {
+                while (true)
+                {
+                    var index = Interlocked.Increment(ref next);
+                    if (index >= ranges.Count)
+                    {
+                        return;
+                    }
+
+                    var (from, to) = ranges[index];
+                    await FetchSegmentAsync(
+                        sender,
+                        url,
+                        Path.Combine(partDirectory, $"{index:D2}.part"),
+                        index,
+                        from,
+                        to,
+                        monitor,
+                        cancellationToken);
+                }
+            }
+
+            await Task.WhenAll(Enumerable.Range(0, workers).Select(_ => WorkerAsync()));
+            await AssembleAsync(partDirectory, ranges, targetPath, package, cancellationToken);
+            return true;
+        }
+        catch (RangeUnsupportedException)
+        {
+            // 探测时认 Range，真发包时又回 200：对端不认，退回单连接下载。
+            Trace?.Invoke("对端忽略了 Range 请求，退回单连接下载");
+            return false;
+        }
+        finally
+        {
+            TryDeleteDirectory(partDirectory);
+        }
+    }
+
+    /// <summary>用 1 字节的 Range 请求探测：拿到 206 且能读出总长才算支持分段。</summary>
+    private static async Task<long> ProbeRangeSupportAsync(
+        HttpClient sender,
+        string url,
+        CancellationToken cancellationToken)
+    {
+        using var head = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        head.CancelAfter(ResponseHeadTimeout);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Range = new RangeHeaderValue(0, 0);
+        using var response = await sender.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, head.Token);
+        if (response.StatusCode != HttpStatusCode.PartialContent)
+        {
+            throw new RangeUnsupportedException();
+        }
+
+        return response.Content.Headers.ContentRange?.Length is { } length && length > 0
+            ? length
+            : throw new RangeUnsupportedException();
+    }
+
+    /// <summary>
+    /// 把总长切成等长的连续块，字节数不能有遗漏或重叠（拼包校验就靠这个）。
+    /// 块大小固定在 <see cref="ChunkBytes"/>/优化上限之间：大包切很多块交给并发池，
+    /// 小包块数自然就少；小于 <see cref="SegmentedMinBytes"/> 的包不值得开多条连接。
+    /// </summary>
+    internal static IReadOnlyList<(long From, long To)> BuildSegments(long total)
+    {
+        if (total <= 0)
+        {
+            return [];
+        }
+
+        if (total < SegmentedMinBytes)
+        {
+            return [(0, total - 1)];
+        }
+
+        var count = (int)Math.Min((total + ChunkBytes - 1) / ChunkBytes, int.MaxValue);
+        var size = total / count;
+        var remainder = total % count;
+        var segments = new List<(long From, long To)>(count);
+        var offset = 0L;
+        for (var index = 0; index < count; index++)
+        {
+            var length = size + (index < remainder ? 1 : 0);
+            if (length <= 0)
+            {
+                continue;
+            }
+
+            segments.Add((offset, offset + length - 1));
+            offset += length;
+        }
+
+        return segments;
+    }
+
+    /// <summary>
+    /// 单块下载，断了就<b>从断点续传</b>：实测对端会在传输中途随机掐断（同一块在不同字节处断），
+    /// 每次都从头重来等于把已下字节全扔掉，一块被掐两次还会连累整包重下。
+    /// </summary>
+    private async Task FetchSegmentAsync(
+        HttpClient sender,
+        string url,
+        string partPath,
+        int index,
+        long from,
+        long to,
+        SegmentMonitor monitor,
+        CancellationToken cancellationToken)
+    {
+        var expected = to - from + 1;
+        Exception? last = null;
+        for (var attempt = 1; attempt <= ChunkAttempts; attempt++)
+        {
+            var existing = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+            if (existing >= expected)
+            {
+                monitor.Set(index, existing);
+                return;
+            }
+
+            if (existing > 0)
+            {
+                monitor.Set(index, existing);
+            }
+
+            try
+            {
+                await FetchSegmentOnceAsync(
+                    sender, url, partPath, index, from + existing, to, existing, expected, monitor, cancellationToken);
+                return;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (RangeUnsupportedException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                if (attempt < ChunkAttempts)
+                {
+                    Trace?.Invoke($"分段 {index} 第 {attempt} 次中断，从 {existing}/{expected} 字节处续传：{ex.Message}");
+                    await Task.Delay(200 * attempt, cancellationToken);
+                }
+            }
+        }
+
+        throw new IOException($"分段 {index}（{from}-{to}）{ChunkAttempts} 次都失败：{last?.Message}", last);
+    }
+
+    private async Task FetchSegmentOnceAsync(
+        HttpClient sender,
+        string url,
+        string partPath,
+        int index,
+        long requestFrom,
+        long to,
+        long existing,
+        long expected,
+        SegmentMonitor monitor,
+        CancellationToken cancellationToken)
+    {
+        monitor.Reset(index);
+
+        using var head = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        head.CancelAfter(ResponseHeadTimeout);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Range = new RangeHeaderValue(requestFrom, to);
+        using var response = await sender.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, head.Token);
+        if (response.StatusCode == HttpStatusCode.OK)
+        {
+            throw new RangeUnsupportedException();
+        }
+
+        response.EnsureSuccessStatusCode();
+
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        stall.CancelAfter(SegmentedStallTimeout);
+
+        await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await using var target = new FileStream(
+            partPath,
+            existing > 0 ? FileMode.Append : FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            81920,
+            useAsync: true);
+
+        var buffer = new byte[81920];
+        long received = 0;
+        while (existing + received < expected)
+        {
+            int read;
+            try
+            {
+                read = await source.ReadAsync(
+                    buffer.AsMemory(0, (int)Math.Min(buffer.Length, expected - existing - received)),
+                    stall.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"{(int)SegmentedStallTimeout.TotalSeconds} 秒没有收到新数据（分段 {index}，已收 {existing + received}/{expected} 字节）");
+            }
+            catch (IOException ex)
+            {
+                // 对端中途掐断（常见 "unexpected EOF"）：把已收字节数带出来，
+                // 是「按字节数掐」还是「按时间掐」一看便知。
+                throw new IOException(
+                    $"分段 {index} 在 {existing + received}/{expected} 字节处被断开：{ex.Message}", ex);
+            }
+
+            if (read <= 0)
+            {
+                break;
+            }
+
+            stall.CancelAfter(SegmentedStallTimeout);
+            await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            received += read;
+            monitor.Set(index, existing + received);
+
+            // 慢速判据看聚合吞吐而不是单段：每段 3 KB/s、多段合计 24 KB/s 是好状态，
+            // 若按单段 20 KB/s 判，分段下载会被自己判死。
+            if (monitor.TooSlow())
+            {
+                throw new TimeoutException(
+                    $"分段聚合速度 {monitor.BytesPerSecond / 1024d:F0} KB/s，低于下限，已放弃该源");
+            }
+        }
+
+        if (existing + received != expected)
+        {
+            throw new IOException($"分段 {index} 只收到 {existing + received}/{expected} 字节");
+        }
+    }
+
+    /// <summary>按顺序拼各段，同时算 SHA256：边拼边校验，不额外读一遍盘。</summary>
+    private static async Task AssembleAsync(
+        string partDirectory,
+        IReadOnlyList<(long From, long To)> ranges,
+        string targetPath,
+        UpdatePackage package,
+        CancellationToken cancellationToken)
+    {
+        using var sha = SHA256.Create();
+        await using var target = new FileStream(
+            targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        await using (var crypto = new CryptoStream(target, sha, CryptoStreamMode.Write))
+        {
+            var buffer = new byte[81920];
+            for (var index = 0; index < ranges.Count; index++)
+            {
+                var partPath = Path.Combine(partDirectory, $"{index:D2}.part");
+                var expected = ranges[index].To - ranges[index].From + 1;
+                await using var part = new FileStream(
+                    partPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+                if (part.Length != expected)
+                {
+                    throw new InvalidDataException(
+                        $"分段 {index} 长度不符：{part.Length}/{expected} 字节，已放弃该源");
+                }
+
+                int read;
+                while ((read = await part.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    await crypto.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+            }
+
+            await crypto.FlushFinalBlockAsync(cancellationToken);
+        }
+
+        var actual = Convert.ToHexString(sha.Hash ?? []);
+        if (!string.IsNullOrWhiteSpace(package.Sha256) &&
+            !string.Equals(actual, package.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"安装包校验失败：期望 {package.Sha256}，实际 {actual}。已删除下载文件。");
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>分段模式的共享进度与看门狗：各段只报自己的字节数，聚合口径只在一处算。</summary>
+    private sealed class SegmentMonitor
+    {
+        private readonly long[] counts;
+        private readonly long total;
+        private readonly IProgress<double>? progress;
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+
+        public SegmentMonitor(int segments, long total, IProgress<double>? progress)
+        {
+            counts = new long[segments];
+            this.total = total;
+            this.progress = progress;
+        }
+
+        public double BytesPerSecond => Received() / Math.Max(clock.Elapsed.TotalSeconds, 0.001);
+
+        public void Reset(int index) => Interlocked.Exchange(ref counts[index], 0);
+
+        public void Set(int index, long value)
+        {
+            Interlocked.Exchange(ref counts[index], value);
+            var received = Math.Min(Received(), total);
+            progress?.Report((double)received / total);
+        }
+
+        public bool TooSlow() =>
+            clock.Elapsed >= SegmentedSlowWindow && BytesPerSecond < SegmentedSlowBytesPerSecond;
+
+        private long Received()
+        {
+            var sum = 0L;
+            for (var index = 0; index < counts.Length; index++)
+            {
+                sum += Interlocked.Read(ref counts[index]);
+            }
+
+            return sum;
+        }
+    }
+
+    /// <summary>对端不认 Range（回 200 或没有 Content-Range）。</summary>
+    private sealed class RangeUnsupportedException : Exception
+    {
+    }
+
+    /// <summary>进度只许前进：分段失败后回落到单连接时，百分比不能从 40% 跳回 0%。</summary>
+    private sealed class MonotonicProgress(IProgress<double>? inner) : IProgress<double>
+    {
+        private readonly object gate = new();
+        private double last;
+
+        public void Report(double value)
+        {
+            lock (gate)
+            {
+                if (value <= last)
+                {
+                    return;
+                }
+
+                last = value;
+            }
+
+            inner?.Report(value);
+        }
+    }
+
+    /// <summary>
+    /// 经本机代理这条路值不值得走。抽出来便于直接验证门槛语义：
+    /// 没有端口、或探测速度低于门槛，都不该占用下载的慢速窗口。
+    /// </summary>
+    internal static bool ShouldUseProxy(int? port, double speedBytesPerSecond)
+        => port is not null && speedBytesPerSecond >= ProxyMinBytesPerSecond;
+
+    /// <summary>
+    /// 要不要「先探本机代理再决定」。资产地址一律不先探：它本来就被 hosts 接管、已经在自己前端上，
+    /// 再套一层 38457 等于同一批字节在进程内做两次 TLS 终结；实测这条路对 release-assets 会整段失败
+    /// （4 个候选全判超时 → 无可用上游），白烧一次 8 秒探测预算。
+    /// </summary>
+    internal static bool PreferLocalProxy(bool isGithubAsset, int? proxyPort)
+        => !isGithubAsset && proxyPort is not null;
+
+    /// <summary>端口是否在本机监听。半秒内连不上就当没有本机代理，直接走直连/镜像。</summary>
+    private static async Task<bool> IsLocalPortOpenAsync(int port, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var client = new TcpClient();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+            await client.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>走本机 CONNECT 代理的客户端：URL 不变，握手交给本机加速器。</summary>
+    private static HttpClient CreateProxiedClient(int port)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            Proxy = new WebProxy($"http://127.0.0.1:{port}"),
+            UseProxy = true,
+            ConnectTimeout = TimeSpan.FromSeconds(8),
+        };
+        var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Tongtu-Updater/1.0");
+        return client;
     }
 
     /// <summary>只有 GitHub 资产主机上的地址才拼镜像前缀，用户自建清单里的地址原样使用。</summary>

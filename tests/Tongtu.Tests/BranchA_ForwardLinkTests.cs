@@ -12,7 +12,10 @@ namespace Tongtu.Tests;
 /// <summary>
 /// Branch A：回环转发链路（TcpForwardServer）数据面往返、半关闭与停止回收回归。
 /// 上游用本地回环 echo 服务，目标主机写 IP 字面量，绕过真实 DNS。
+/// 与 ReverseProxyTrafficTests 共用 HostTrafficTable.Shared，必须串行：
+/// 对方用例会 Reset() 全表，并行跑时会把这里的记账清掉，造成随机失败。
 /// </summary>
+[Collection("HostTrafficLedger")]
 public sealed class BranchA_ForwardLinkTests
 {
     private static int FreePort()
@@ -22,6 +25,24 @@ public sealed class BranchA_ForwardLinkTests
         var port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
         return port;
+    }
+
+    /// <summary>
+    /// 等到账本记够字节再断言：记账发生在 WriteAsync 返回之后（先写后计，写失败不计），
+    /// 客户端读到字节时计数器可能还没自增，并行用例挤占线程池时尤其明显。
+    /// </summary>
+    private static Tongtu.Core.Traffic.HostTraffic WaitForHostTraffic(string host, long minUpload, long minDownload)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        var current = Tongtu.Core.Traffic.HostTrafficTable.Shared.Get(host);
+        while (DateTime.UtcNow < deadline
+               && (current.UploadBytes < minUpload || current.DownloadBytes < minDownload))
+        {
+            Thread.Sleep(20);
+            current = Tongtu.Core.Traffic.HostTrafficTable.Shared.Get(host);
+        }
+
+        return current;
     }
 
     private static async Task AcceptEchoAsync(TcpListener upstream)
@@ -94,9 +115,25 @@ public sealed class BranchA_ForwardLinkTests
         await stream.WriteAsync("hello"u8.ToArray());
 
         var buffer = new byte[5];
-        var read = await stream.ReadAsync(buffer);
-        Assert.Equal(5, read);
-        Assert.Equal("hello", Encoding.ASCII.GetString(buffer.AsSpan(0, read)));
+        // TCP 是字节流：一次 ReadAsync 不保证读到 5 字节，并行用例挤占线程时更明显。
+        var filled = 0;
+        while (filled < buffer.Length)
+        {
+            var n = await stream.ReadAsync(buffer.AsMemory(filled));
+            Assert.True(n > 0, $"echo 提前关闭，只收到 {filled} 字节");
+            filled += n;
+        }
+
+        Assert.Equal(5, filled);
+        Assert.Equal("hello", Encoding.ASCII.GetString(buffer.AsSpan(0, filled)));
+
+        // 22/9418 也要记「按域名」：只记总量的话，流量页各域名相加对不上总量。
+        // 这里发 5 字节、回 5 字节，两向都该落到目标域名的账本上。
+        // 记账发生在 WriteAsync 返回之后（先写后计，写失败不计），客户端读到字节时
+        // 计数器的自增可能还没执行——并行用例挤占线程池时尤其明显，所以这里轮询等落账。
+        var host = WaitForHostTraffic("127.0.0.1", minUpload: 5, minDownload: 5);
+        Assert.True(host.UploadBytes >= 5, $"上行未记到域名账本：{host.UploadBytes}");
+        Assert.True(host.DownloadBytes >= 5, $"下行未记到域名账本：{host.DownloadBytes}");
 
         client.Close();
         await server.StopAsync();

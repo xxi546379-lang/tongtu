@@ -191,6 +191,12 @@ public sealed class LocalDnsServer : IDisposable
         // 用 443 而不是本地监听端口：DNS 回答的是「客户端接下来要连哪里」，
         // 上游探测也必须量到真实服务端口，拿 HttpsPort 去测会把候选全判死。
         var addresses = await resolver.ResolveAsync(host, 443, rule, cancellationToken);
+
+        // 曾经怀疑这里的陌生地址是 DNS 污染（实测 github.com 的 A 查询回过 57.155.223.240、
+        // 20.6.7.17、20.169.109.160 这些不在内置边缘池里的地址）。实测这三条都能出示
+        // GitHub 真实的 Sectigo DV 证书（CN=github.com），属于 GitHub 新扩的边缘网段，
+        // 不是污染。所以这里不做任何裁剪：TLS 验证（在 SslCertificateValidator 里）才是信任锚，
+        // 按「不在内置池里」删地址会把真节点误删成「域名解析不出来」。
         return addresses.Select(item => item.Address).ToArray();
     }
 

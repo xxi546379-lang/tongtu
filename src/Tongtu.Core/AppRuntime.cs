@@ -130,11 +130,24 @@ public sealed class AppRuntime : IAsyncDisposable
         Hosts = new HostsFileService(options.HostsPath);
         Server = new ProxyServer(options, Rules, Clients, Certs, Log);
         TcpServer = new TcpForwardServer(options, Rules, Resolver, Log);
-        FrontServer = new ProtocolFrontServer(options, Rules, Resolver, Log);
-        ConnectServer = new ConnectProxyServer(options, Rules, Resolver, Certs, Log);
+        ConnectServer = new ConnectProxyServer(options, Rules, Resolver, Certs, Log, Reliability);
+        // 反向代理（真实页面请求）连上的地址同样回馈给隧道选路：
+        // 隧道选路要先跑一轮 6 秒起步的预验，而前端此刻已经证明这个 IP 能用。
+        connector.OnUsable = (host, address, score) => ConnectServer.OfferValidated(host, address, score);
+        // 前端实测能用的地址回馈给隧道选路：否则同一分钟里「浏览器打得开、git clone 说无可用上游」，
+        // 隧道还得自己再预验一轮（6 秒起），坏链路下这一轮经常直接吃掉整笔建连预算。
+        FrontServer = new ProtocolFrontServer(
+            options,
+            Rules,
+            Resolver,
+            Log,
+            (host, address, score) => ConnectServer.OfferValidated(host, address, score));
         LocalDns = new LocalDnsServer(options, Resolver, Rules, Log);
         Probe = new UpstreamProbe(Rules, Resolver, Reliability);
         Inspection = new InspectionService(options, Probe, Resolver, Hosts, Log, () => Server.IsRunning);
+        // 巡检结果回流数据面：巡检每轮都会重测全部域名并按评分选出最优 IP，
+        // 但 CONNECT 有自己的 2 分钟选路缓存，不订阅就会「巡检已知更差，隧道仍在用」。
+        Inspection.Completed += OnInspectionCompleted;
         Network = new NetworkWatcher();
         Network.Changed += OnNetworkChanged;
 
@@ -153,6 +166,35 @@ public sealed class AppRuntime : IAsyncDisposable
         Resolver.Failures.Clear();
         Reliability.Clear();
         Inspection.RequestImmediateRun();
+    }
+
+    /// <summary>
+    /// 巡检完成后把每个域名的最优 IP 交给 CONNECT 选路缓存。
+    /// 只接受 TLS 与数据面都验证通过的条目；切换门槛在
+    /// <see cref="ConnectProxyServer.OfferValidated"/> 内部按评分差控制，避免来回抖动。
+    /// </summary>
+    private void OnInspectionCompleted(InspectionReport report)
+    {
+        foreach (var result in report.Results)
+        {
+            if (!result.TlsOk || string.IsNullOrWhiteSpace(result.Address))
+            {
+                continue;
+            }
+
+            if (!System.Net.IPAddress.TryParse(result.Address, out var address))
+            {
+                continue;
+            }
+
+            var score = result.ScoreMs ?? result.ConnectMs ?? 0;
+            if (score <= 0)
+            {
+                continue;
+            }
+
+            ConnectServer.OfferValidated(result.Host, address, score);
+        }
     }
 
     public static AppRuntime Create(string? configPath = null) => new(ConfigLoader.Load(configPath));

@@ -1,6 +1,8 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Tongtu.Core.Ui;
 
@@ -72,6 +74,269 @@ public static class FeedbackPackageBuilder
     }
 
     /// <summary>
+    /// 连续重复行的折叠阈值：同类行连续出现达到这个次数才折叠成一行计数。
+    /// 两次重复太常见（一次重试），折叠反而让现场变模糊。
+    /// </summary>
+    private const int CollapseThreshold = 3;
+
+    /// <summary>
+    /// 把日志里「只差时间戳的连续重复行」折叠成一行计数。
+    ///
+    /// 实测一台常开实例的运行日志：690 行里有 179 行是「巡检：10/10 全部通过」，
+    /// 另有几十行「可用候选仅 N 个…」同型重复。这类行对复现没有信息量，却占了包体
+    /// 六成以上体积。折叠只压缩「连续且同型」，被同型行夹断的照原样保留，
+    /// 并留下次数与末次时间，信息不丢。
+    /// </summary>
+    internal static string CollapseRepeats(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text ?? string.Empty;
+        }
+
+        var lines = text.Replace("\r\n", "\n").Split('\n');
+        var output = new StringBuilder(text.Length);
+        var i = 0;
+        while (i < lines.Length)
+        {
+            var current = lines[i];
+            var key = StripTimestamp(current);
+            var runEnd = i;
+            while (runEnd + 1 < lines.Length && StripTimestamp(lines[runEnd + 1]) == key)
+            {
+                runEnd++;
+            }
+
+            var run = runEnd - i + 1;
+            output.Append(current).Append('\n');
+            if (run >= CollapseThreshold)
+            {
+                // 保留末次那行的时间戳，便于和其它日志对齐；不展开中间的重复内容。
+                var lastStamp = LeadingTimestamp(lines[runEnd]);
+                output.Append("…（同内容连续重复 ").Append(run).Append(" 次")
+                      .Append(lastStamp is null ? string.Empty : $"，末次 {lastStamp}")
+                      .Append("）\n");
+            }
+            else
+            {
+                for (var k = i + 1; k <= runEnd; k++)
+                {
+                    output.Append(lines[k]).Append('\n');
+                }
+            }
+
+            i = runEnd + 1;
+        }
+
+        return output.ToString().TrimEnd('\n');
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex TimestampPattern = new(
+        @"^\d{2}:\d{2}:\d{2}\.\d{3}\s",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex LeadingStampPattern = new(
+        @"^(\d{2}:\d{2}:\d{2})(\.\d{3})?\s",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    internal static string StripTimestamp(string line)
+    {
+        if (line.Length == 0 || line[0] < '0' || line[0] > '9')
+        {
+            return line;
+        }
+
+        return TimestampPattern.Replace(line, string.Empty, 1);
+    }
+
+    private static string? LeadingTimestamp(string line)
+    {
+        if (line.Length == 0 || line[0] < '0' || line[0] > '9')
+        {
+            return null;
+        }
+
+        var match = LeadingStampPattern.Match(line);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+
+    /// <summary>
+    /// 运行日志进包时保留的「最近 N 行」上下文。错误/告警行不论位置全留，
+    /// 这里只是补上最后一个错误之后的现场（可能正是崩溃前兆）。
+    /// </summary>
+    private const int RunTailLines = 60;
+
+    /// <summary>连接失败日志只留最近这些条：同一种超时刷屏时，前几条就够判断。</summary>
+    private const int ConnectTailEntries = 40;
+
+    /// <summary>故障记录只留最近这些条，配合头部总数，能看出「反复被强杀」还是「偶发一次」。</summary>
+    private const int FaultTailEntries = 5;
+
+    /// <summary>
+    /// 按分类把日志裁到「重要信息」：用户要的是故障原因与现场，不是整天的巡检心跳。
+    /// 完整日志仍留在本机 logs 目录，需要时再单独要。
+    /// </summary>
+    internal static string DistillLog(string category, string text)
+    {
+        return category switch
+        {
+            "运行" => DistillRunLog(text, RunTailLines),
+            "连接失败" => DistillTailEntries(text, ConnectTailEntries, "连接失败记录"),
+            "故障" => DistillTailEntries(text, FaultTailEntries, "故障记录"),
+            _ => text,
+        };
+    }
+
+    /// <summary>
+    /// 运行日志：错误/告警/致命行全留 + 最近 <paramref name="tailLines"/> 行，
+    /// 中间被略去的常规行用一行标记代替并给出条数。这样事件顺序与错误位置都不丢，
+    /// 而 179 行「巡检 10/10 全部通过」这类零信息量内容不再占体积。
+    /// </summary>
+    internal static string DistillRunLog(string text, int tailLines)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text ?? string.Empty;
+        }
+
+        var lines = SplitLogLines(text);
+        var keep = new bool[lines.Length];
+        var tailStart = Math.Max(0, lines.Length - tailLines);
+        for (var i = 0; i < lines.Length; i++)
+        {
+            // 不带时间戳的行是「前导说明」（例如"原始日志 4.2 MB，仅保留最近部分"），
+            // 它们承载口径信息，裁剪时必须原样留下，否则读包的人会以为日志本来就这么点。
+            keep[i] = i >= tailStart || IsImportantLine(lines[i]) || !HasTimestamp(lines[i]);
+        }
+
+        if (Array.TrueForAll(keep, flag => flag))
+        {
+            return text;
+        }
+
+        var dropped = keep.Count(flag => !flag);
+        var output = new StringBuilder(text.Length);
+        output.Append("（仅保留错误/告警行与最近 ").Append(tailLines)
+              .Append(" 行，略去 ").Append(dropped).Append(" 行常规日志；完整日志在本机数据目录 logs 下）\n");
+
+        var i2 = 0;
+        while (i2 < lines.Length)
+        {
+            if (keep[i2])
+            {
+                output.Append(lines[i2]).Append('\n');
+                i2++;
+                continue;
+            }
+
+            var start = i2;
+            while (i2 < lines.Length && !keep[i2])
+            {
+                i2++;
+            }
+
+            output.Append("…（略去 ").Append(i2 - start).Append(" 行常规日志）\n");
+        }
+
+        return output.ToString().TrimEnd('\n');
+    }
+
+    private static bool IsImportantLine(string line) =>
+        line.Contains("[ERROR]", StringComparison.Ordinal)
+        || line.Contains("[WARN]", StringComparison.Ordinal)
+        || line.Contains("[FATAL]", StringComparison.Ordinal);
+
+    private static bool HasTimestamp(string line) => LeadingTimestamp(line) is not null && TimestampPattern.IsMatch(line);
+
+    /// <summary>
+    /// 只留最近 N 条，并在头部写明总条数与保留条数。
+    ///
+    /// 两处必须小心，都是实测反馈暴露的：日志文件末尾普遍带一个换行，
+    /// 直接按 '\n' 切会多出一条空记录——头部写着「保留最近 5 条」实际只有 4 条有内容；
+    /// 另外不超量时不加头部，读包的人就看不出「一共几条」，所以头部一律输出。
+    /// </summary>
+    internal static string DistillTailEntries(string text, int keepEntries, string label)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text ?? string.Empty;
+        }
+
+        var lines = SplitLogLines(text);
+        var keptCount = Math.Min(keepEntries, lines.Length);
+        var output = new StringBuilder();
+        output.Append("（").Append(label).Append("共 ").Append(lines.Length).Append(" 条");
+        output.Append(keptCount < lines.Length
+            ? $"，仅保留最近 {keptCount} 条）"
+            : "，全部保留）").Append('\n');
+
+        for (var i = lines.Length - keptCount; i < lines.Length; i++)
+        {
+            output.Append(lines[i]).Append('\n');
+        }
+
+        return output.ToString().TrimEnd('\n');
+    }
+
+    /// <summary>按行切分并丢掉末尾的空行（日志文件普遍以换行结尾）。</summary>
+    internal static string[] SplitLogLines(string text)
+    {
+        var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        while (lines.Count > 0 && lines[^1].Length == 0)
+        {
+            lines.RemoveAt(lines.Count - 1);
+        }
+
+        return lines.ToArray();
+    }
+
+    /// <summary>
+    /// 配置快照：保留全部开关、端口、超时与路由规则（复现全靠这些），
+    /// 只把两条 26 项的域名清单换成条数——清单本身是产品内置的，看条数足够判断
+    /// 「用户是不是删过域名」，不必把整串域名塞进邮件附件。
+    /// </summary>
+    internal static string DistillConfig(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return json ?? string.Empty;
+        }
+
+        try
+        {
+            var node = JsonNode.Parse(json);
+            if (node is not JsonObject root)
+            {
+                return json;
+            }
+
+            foreach (var section in root)
+            {
+                if (section.Value is not JsonObject options)
+                {
+                    continue;
+                }
+
+                foreach (var listName in new[] { "HostsDomains", "ProbeDomains" })
+                {
+                    if (options[listName] is JsonArray array)
+                    {
+                        var count = array.Count;
+                        options.Remove(listName);
+                        options[listName + "_Count"] = JsonValue.Create(count);
+                    }
+                }
+            }
+
+            return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        }
+        catch (JsonException)
+        {
+            return json;
+        }
+    }
+
+    /// <summary>
     /// 生成诊断包到 <paramref name="targetDirectory"/>，返回 zip 绝对路径与条目清单。
     /// <paramref name="redact"/> 缺省为原样输出（测试可直接断言未脱敏原文）。
     /// </summary>
@@ -107,7 +372,8 @@ public static class FeedbackPackageBuilder
 
             if (!string.IsNullOrWhiteSpace(request.ConfigPath) && File.Exists(request.ConfigPath))
             {
-                WriteText(staging, "配置-脱敏.json", sanitize(File.ReadAllText(request.ConfigPath, Encoding.UTF8)), entries);
+                WriteText(staging, "配置-脱敏.json",
+                    sanitize(DistillConfig(File.ReadAllText(request.ConfigPath, Encoding.UTF8))), entries);
             }
             else
             {
@@ -128,8 +394,10 @@ public static class FeedbackPackageBuilder
                 }
 
                 // 打包副本先脱敏：去掉本机用户名、主机名、凭据；原始日志仍留在本地。
-                // 体积按尾部截断后进包，避免几十 MB 的日志把界面和内存拖死。
-                var body = sanitize(ReadLogTail(path, MaxLogBytes));
+                // 体积按尾部截断后进包，避免几十 MB 的日志把界面和内存拖死；
+                // 再按分类只留重要信息（错误/告警 + 最近上下文），最后折叠刷屏式重复行。
+                var distilled = DistillLog(category, ReadLogTail(path, MaxLogBytes));
+                var body = CollapseRepeats(sanitize(distilled));
                 WriteText(staging, $"{category}-{Path.GetFileName(path)}", body, entries);
             }
 
@@ -138,7 +406,10 @@ public static class FeedbackPackageBuilder
                 File.Delete(target);
             }
 
-            ZipFile.CreateFromDirectory(staging, target);
+            // 反馈包是发邮件用的，几 KB 和几十 KB 都无痛，但越小越不容易被邮件网关拦；
+            // 这里用最大压缩档，代价只是打包时多几十毫秒。
+            ZipFile.CreateFromDirectory(
+                staging, target, CompressionLevel.SmallestSize, includeBaseDirectory: false);
             return new FeedbackPackageResult(target, entries);
         }
         finally
@@ -258,11 +529,82 @@ public static class FeedbackPackageBuilder
         }
 
         var text = File.ReadAllText(newest, Encoding.UTF8);
-        if (text.Length <= MaxCrashArchiveBytes)
+        var originalBytes = Encoding.UTF8.GetByteCount(text);
+        if (originalBytes <= MaxCrashArchiveBytes)
         {
             return text;
         }
 
-        return text[..MaxCrashArchiveBytes] + $"{Environment.NewLine}…（已截断，原始文件 {Path.GetFileName(newest)} 请单独提供）";
+        // 上限是字节：崩溃快照里常有大段中文堆栈与路径，按字符截断会让 1 MB 变成 3 MB，
+        // 与限制语义不符（附件体积、界面卡顿都按字节算）。
+        var kept = TruncateUtf8(text, MaxCrashArchiveBytes);
+        return kept + $"{Environment.NewLine}…（已截断到 {MaxCrashArchiveBytes / (1024 * 1024)} MB，原始文件 {Path.GetFileName(newest)} 请单独提供）";
+    }
+
+    /// <summary>
+    /// 按 UTF-8 字节数截断，返回不超过 <paramref name="maxBytes"/> 字节的前缀。
+    /// 二分找最大安全字符数，避免把一个汉字或代理对截半留下乱码。
+    /// </summary>
+    internal static string TruncateUtf8(string text, int maxBytes)
+    {
+        if (maxBytes <= 0 || text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (Encoding.UTF8.GetByteCount(text) <= maxBytes)
+        {
+            return text;
+        }
+
+        var low = 0;
+        var high = text.Length;
+        while (low < high)
+        {
+            var mid = (low + high + 1) / 2;
+            if (Encoding.UTF8.GetByteCount(text.AsSpan(0, mid)) <= maxBytes)
+            {
+                low = mid;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        // 别把代理对（emoji、部分生僻字）切成半个高代理
+        if (low > 0 && char.IsHighSurrogate(text[low - 1]))
+        {
+            low--;
+        }
+
+        return text[..low];
+    }
+
+    /// <summary>
+    /// 附件说明行：文件名、字节数、SHA1。
+    /// 收件人拿到包后先核对这三个值，才能区分「包传坏了」和「软件真有缺陷」——
+    /// 之前外部核验就靠对 SHA1 才确认附件完整、问题出在包内口径。
+    /// 算哈希失败不阻断反馈流程，退化成只给文件名。
+    /// </summary>
+    public static string DescribeAttachment(string zipPath)
+    {
+        var name = Path.GetFileName(zipPath);
+        try
+        {
+            var info = new FileInfo(zipPath);
+            if (!info.Exists)
+            {
+                return $"附件：{name}（文件已不存在）";
+            }
+
+            using var stream = info.OpenRead();
+            var hash = Convert.ToHexString(SHA1.HashData(stream)).ToLowerInvariant();
+            return $"附件：{name}（{info.Length:N0} 字节，SHA1 {hash}）";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"附件：{name}（读取失败：{ex.Message}）";
+        }
     }
 }

@@ -1,0 +1,131 @@
+using System.Text;
+using Tongtu.Core.Configuration;
+
+namespace Tongtu.Core.Ui;
+
+/// <summary>
+/// 生成 PAC（Proxy Auto-Config）自动代理脚本。
+/// 用途：浏览器/系统按 PAC 只在命中的域名上走本地代理，其余流量直连，
+/// 避免全局代理把无关站点也拖进隧道（这是比「全量系统代理」更低干扰的接管方式）。
+/// 生成结果是一段纯文本，不触碰系统代理设置与注册表，写入与否由用户自己决定。
+/// </summary>
+public static class PacScriptBuilder
+{
+    /// <summary>PAC 里的代理串：先 HTTP CONNECT，失败退直连（PAC 语法不支持多代理故障转移按序重试以外的控制）。</summary>
+    private static string ProxyDirective(TongtuOptions options)
+        => $"PROXY 127.0.0.1:{options.ConnectProxyPort}; DIRECT";
+
+    /// <summary>把配置里的域名清单归一成 PAC 用的后缀匹配条目。</summary>
+    public static IReadOnlyList<string> BuildDomainList(TongtuOptions options)
+    {
+        var source = (options.HostsDomains is { Length: > 0 } ? options.HostsDomains : options.ProbeDomains)
+            ?? Array.Empty<string>();
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in source)
+        {
+            var item = Normalize(raw);
+            if (item.Length == 0 || !seen.Add(item))
+            {
+                continue;
+            }
+
+            list.Add(item);
+        }
+
+        return list;
+    }
+
+    /// <summary>去掉通配符、协议、路径与端口，只留可做后缀匹配的域名。</summary>
+    internal static string Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var value = raw.Trim().ToLowerInvariant();
+        if (value.StartsWith("*.", StringComparison.Ordinal))
+        {
+            value = value[2..];
+        }
+        else if (value.StartsWith('.'))
+        {
+            value = value[1..];
+        }
+
+        var scheme = value.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0)
+        {
+            value = value[(scheme + 3)..];
+        }
+
+        var slash = value.IndexOf('/');
+        if (slash >= 0)
+        {
+            value = value[..slash];
+        }
+
+        var colon = value.IndexOf(':');
+        if (colon >= 0)
+        {
+            value = value[..colon];
+        }
+
+        if (value.StartsWith('*'))
+        {
+            value = value.TrimStart('*', '.');
+        }
+
+        // 只接受看起来像域名的条目，防止把路径片段塞进 PAC 里变成永不匹配的垃圾
+        if (value.Length == 0 || !value.Contains('.') || value.Contains(' '))
+        {
+            return string.Empty;
+        }
+
+        return value;
+    }
+
+    public static string Build(TongtuOptions options, DateTimeOffset? generatedAt = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var domains = BuildDomainList(options);
+        var timestamp = (generatedAt ?? DateTimeOffset.Now).ToString("yyyy-MM-dd HH:mm:ss zzz");
+        var proxy = ProxyDirective(options);
+
+        var builder = new StringBuilder();
+        builder.AppendLine("// 通途 Tongtu 自动代理脚本（PAC）");
+        builder.AppendLine($"// 生成时间：{timestamp}");
+        builder.AppendLine($"// 代理入口：127.0.0.1:{options.ConnectProxyPort}（HTTP CONNECT）");
+        builder.AppendLine($"// 接管域名：{domains.Count} 个，其余流量直连");
+        builder.AppendLine("// 注意：本文件由程序生成，手工修改后重新导出会被覆盖。");
+        builder.AppendLine();
+        builder.AppendLine($"var TONGTU_PROXY = \"{proxy}\";");
+        builder.AppendLine("var TONGTU_DOMAINS = [");
+        for (var i = 0; i < domains.Count; i++)
+        {
+            var comma = i == domains.Count - 1 ? string.Empty : ",";
+            builder.AppendLine($"    \"{domains[i]}\"{comma}");
+        }
+
+        builder.AppendLine("];");
+        builder.AppendLine();
+        builder.AppendLine("function _tongtu_suffix(h, d) {");
+        builder.AppendLine("    if (h === d) { return true; }");
+        builder.AppendLine("    var n = h.length - d.length - 1;");
+        builder.AppendLine("    return n >= 0 && h.substring(n) === \".\" + d;");
+        builder.AppendLine("}");
+        builder.AppendLine();
+        builder.AppendLine("function FindProxyForURL(url, host) {");
+        builder.AppendLine("    var h = (host || \"\").toLowerCase();");
+        builder.AppendLine("    // 本机代理只实现 CONNECT（HTTPS）。http:// 指过来只会拿到 405，");
+        builder.AppendLine("    // 而浏览器不会因为 405 自动退回直连，所以这里必须先挡掉非 https。");
+        builder.AppendLine("    if (url.substring(0, 6) !== \"https:\") { return \"DIRECT\"; }");
+        builder.AppendLine("    for (var i = 0; i < TONGTU_DOMAINS.length; i++) {");
+        builder.AppendLine("        if (_tongtu_suffix(h, TONGTU_DOMAINS[i])) { return TONGTU_PROXY; }");
+        builder.AppendLine("    }");
+        builder.AppendLine("    return \"DIRECT\";");
+        builder.AppendLine("}");
+        return builder.ToString();
+    }
+}

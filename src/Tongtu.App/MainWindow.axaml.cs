@@ -463,8 +463,57 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnMailFeedbackClick(object? sender, RoutedEventArgs e)
+    private async void OnPrepareFeedbackMailClick(object? sender, RoutedEventArgs e)
     {
+        try
+        {
+            var path = viewModel.PrepareFeedbackMail();
+            if (path is null)
+            {
+                viewModel.FeedbackTip = "保存失败，请改用「打开日志目录」手动取文件";
+                return;
+            }
+
+            var name = System.IO.Path.GetFileName(path);
+
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard is not null)
+            {
+                await clipboard.SetTextAsync(viewModel.FeedbackText);
+            }
+
+            // 把 zip 选中在资源管理器里：用户从选中的文件直接拖进邮件草稿，不用再翻桌面。
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    "explorer.exe", $"/select,\"{path}\"")
+                {
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception ex)
+            {
+                viewModel.Runtime.Log.Warn($"定位诊断包失败：{ex.Message}");
+            }
+
+            var url = viewModel.BuildMailtoUrl();
+            if (url is null)
+            {
+                viewModel.FeedbackTip = $"已生成 {name}，正文已复制；未配置反馈邮箱，可直接粘贴到聊天窗口";
+                return;
+            }
+
+            Launch(url);
+            viewModel.FeedbackTip = $"已生成 {name}，正文已复制，邮件草稿已打开；把资源管理器里选中的 zip 拖进附件即可发送";
+            viewModel.Runtime.Log.Info($"一键反馈：诊断包已生成并复制正文（{name}）");
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("准备反馈邮件", ex);
+        }
+    }
+
+    private void OnMailFeedbackClick(object? sender, RoutedEventArgs e)    {
         try
         {
             var url = viewModel.BuildMailtoUrl();
@@ -573,7 +622,15 @@ public partial class MainWindow : Window
 
     private void OnSaveUpdateFeedClick(object? sender, RoutedEventArgs e) => Run(viewModel.SaveUpdateFeedAsync, "保存更新源");
 
+    private void OnSaveFeedbackEmailClick(object? sender, RoutedEventArgs e) => Run(viewModel.SaveFeedbackEmailAsync, "保存反馈邮箱");
+
     private void OnInstallCaClick(object? sender, RoutedEventArgs e) => Run(viewModel.InstallCaAsync, "安装 CA");
+
+    private void OnExportPacClick(object? sender, RoutedEventArgs e) => Run(viewModel.ExportPacAsync, "导出 PAC");
+
+    private void OnSaveHostsDomainsClick(object? sender, RoutedEventArgs e) => Run(viewModel.SaveHostsDomainsAsync, "保存接管域名");
+
+    private void OnResetHostsDomainsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ResetHostsDomainsAsync, "清空接管域名");
 
     private void OnApplyHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ApplyHostsAsync, "写入 hosts");
 
