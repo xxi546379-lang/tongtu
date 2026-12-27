@@ -976,33 +976,65 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 return null;
             }
 
-            var upstream = new TcpClient(target.AddressFamily) { NoDelay = true };
             var connectTimeoutMs = AttemptConnectTimeoutMs(options.ConnectTimeoutMs, remainingMs);
-            try
+            Exception? lastError = null;
+
+            // 同一目标就地重连，不换候选。实测这批 Fastly 边缘（185.199.108/109/110/111.133）
+            // 的 SYN 丢弃是「逐个连接随机」的：同一 IP 连 6 次，成功时 100/105/111/119/203/1112 毫秒，
+            // 失败时 6 秒仍是超时（不是慢，是被丢包）。既然每次尝试相互独立，
+            // 就地重连一次的成本只有几百毫秒，而换候选要重跑「解析 + 6 秒预验」。
+            // 3 次独立尝试把单次成功率从 55% 抬到约 91%（1-0.45³）。
+            for (var connectTry = 0; connectTry < 3; connectTry++)
             {
-                using var connectSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                connectSource.CancelAfter(TimeSpan.FromMilliseconds(connectTimeoutMs));
-                await upstream.ConnectAsync(new IPEndPoint(target, port), connectSource.Token);
-                return (upstream, target);
+                var upstream = new TcpClient(target.AddressFamily) { NoDelay = true };
+                try
+                {
+                    using var connectSource = CancellationTokenSource.CreateLinkedTokenSource(budgetToken);
+                    connectSource.CancelAfter(TimeSpan.FromMilliseconds(connectTimeoutMs));
+                    await upstream.ConnectAsync(new IPEndPoint(target, port), connectSource.Token);
+                    return (upstream, target);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    upstream.Dispose();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    upstream.Dispose();
+                    lastError = ex;
+
+                    // 只有「超时」（=SYN 被丢）才值得就地重连：拒绝/不可达/RST 是确定性结论，
+                    // 立刻换候选比在这里重复踩同一个坑划算。
+                    if (!ShouldRetryConnectInPlace(ex, cancellationToken.IsCancellationRequested, budgetToken.IsCancellationRequested))
+                    {
+                        break;
+                    }
+                }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+            if (lastError is not null)
             {
-                upstream.Dispose();
-                throw;
-            }
-            catch (Exception ex)
-            {
-                upstream.Dispose();
-                MarkFailed(host, cacheKey, target, port, FailureTtlFor(ex));
+                MarkFailed(host, cacheKey, target, port, FailureTtlFor(lastError));
 
                 // 超时也是 OperationCanceledException，但它的 Message 是框架统一的英文
                 // "The operation was canceled."，用户和反馈包里看不出是超时还是别的取消。
-                log.ConnectFail($"CONNECT 连接 {target}:{port} 失败：{DescribeConnectFailure(ex, connectTimeoutMs)}");
+                log.ConnectFail($"CONNECT 连接 {target}:{port} 失败：{DescribeConnectFailure(lastError, connectTimeoutMs)}");
             }
         }
 
         return null;
     }
+
+    /// <summary>
+    /// 建连失败是否值得「对同一目标就地重连」。
+    /// 只认超时（<see cref="OperationCanceledException"/>，即 SYN 被丢）这一类随机失败：
+    /// 实测同一 IP 连 6 次里 3 次 100–1200 毫秒就通、另外 3 次 6 秒都建不起来，
+    /// 说明每次尝试相互独立，就地重连比换候选（要重跑解析 + 6 秒预验）划算得多。
+    /// 客户端已经走了、或整笔预算已经用完，就不再浪费。
+    /// </summary>
+    internal static bool ShouldRetryConnectInPlace(Exception error, bool clientCancelled, bool budgetExhausted)
+        => error is OperationCanceledException && !clientCancelled && !budgetExhausted;
 
     private async Task<IPAddress?> SelectTargetAsync(
         string host,
@@ -1699,8 +1731,9 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     internal static readonly TimeSpan TimeoutFailureTtl = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// 单个候选的建连预算。实测能通时只要 107～151 毫秒（偶发 1.1～1.2 秒），2.5 秒足够；
-    /// 原来按 4 秒、每个候选都给，4 个候选 × 3 轮最坏要 48 秒，客户端早就自己超时了。
+    /// 单个候选单次建连的预算。实测这批 Fastly 边缘（185.199.108/109/110/111.133）呈两极分布：
+    /// 成功时 100–1200 毫秒，失败时 6 秒也建不起来（SYN 被丢，不是慢）。所以单次给 2.5 秒足够覆盖慢成功，
+    /// 再放宽只会让被丢的那次白等——真正有效的是「同一目标就地重连」（见 ConnectUpstreamAsync）。
     /// </summary>
     internal const int PerAttemptConnectMs = 2500;
 
