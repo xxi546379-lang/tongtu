@@ -21,6 +21,7 @@ public sealed class LocalDnsServer : IDisposable
     private readonly DomainResolver resolver;
     private readonly DomainRuleTable rules;
     private readonly LogBus log;
+    private readonly IpReliability? reliability;
     private readonly LocalDnsHandler handler;
     private readonly IPEndPoint upstream;
 
@@ -32,12 +33,14 @@ public sealed class LocalDnsServer : IDisposable
         TongtuOptions options,
         DomainResolver resolver,
         DomainRuleTable rules,
-        LogBus log)
+        LogBus log,
+        IpReliability? reliability = null)
     {
         this.options = options;
         this.resolver = resolver;
         this.rules = rules;
         this.log = log;
+        this.reliability = reliability;
         upstream = ParseUpstream(options.LocalDnsUpstream);
         handler = new LocalDnsHandler(
             name => rules.TryGet(name, out var rule) && rule is not null,
@@ -197,7 +200,44 @@ public sealed class LocalDnsServer : IDisposable
         // GitHub 真实的 Sectigo DV 证书（CN=github.com），属于 GitHub 新扩的边缘网段，
         // 不是污染。所以这里不做任何裁剪：TLS 验证（在 SslCertificateValidator 里）才是信任锚，
         // 按「不在内置池里」删地址会把真节点误删成「域名解析不出来」。
-        return addresses.Select(item => item.Address).ToArray();
+        //
+        // 但顺序必须按「延迟 + 稳定性惩罚」排：DNS 返回顺序就是客户端的尝试顺序，
+        // 实测 github.com 的首位常是 20.247.166.64 这种「SYN 秒回、数据面拖几秒」的中间盒节点，
+        // 客户端先试到它就会卡十几秒（用户感受就是「有时很快、有时莫名打不开」）。
+        // 这里和 ConnectProxyServer 的选路评分同口径，保证「DNS 指过去的第一名」就是隧道会选的那个。
+        return addresses
+            .OrderBy(ScoreOf)
+            .Select(item => item.Address)
+            .ToArray();
+    }
+
+    /// <summary>
+    /// 把候选按「延迟 + 稳定性惩罚」排成客户端的尝试顺序。抽出来是为了能单测：
+    /// DNS 的返回顺序直接决定客户端先连谁，排错了就是「打开 GitHub 有时快有时卡十几秒」。
+    /// </summary>
+    internal static IPAddress[] OrderByScore(IEnumerable<ResolvedAddress> addresses, IpReliability? reliability)
+        => addresses
+            .OrderBy(item =>
+            {
+                if (item.LatencyMs is not { } latency)
+                {
+                    return int.MaxValue;
+                }
+
+                return reliability is null ? latency : reliability.Score(item.Address, latency);
+            })
+            .Select(item => item.Address)
+            .ToArray();
+
+    /// <summary>候选排序分：无实测延迟的排最后；有稳定性数据时加失败率惩罚。</summary>
+    private int ScoreOf(ResolvedAddress item)
+    {
+        if (item.LatencyMs is not { } latency)
+        {
+            return int.MaxValue;
+        }
+
+        return reliability is null ? latency : reliability.Score(item.Address, latency);
     }
 
     /// <summary>未命中规则的域名原样转发，保持「本地 DNS 就是个透明代理」的语义。</summary>

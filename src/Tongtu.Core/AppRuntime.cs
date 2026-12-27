@@ -159,7 +159,7 @@ public sealed class AppRuntime : IAsyncDisposable
             Resolver,
             Log,
             (host, address, score) => ConnectServer.OfferValidated(host, address, score));
-        LocalDns = new LocalDnsServer(options, Resolver, Rules, Log);
+        LocalDns = new LocalDnsServer(options, Resolver, Rules, Log, Reliability);
         Probe = new UpstreamProbe(Rules, Resolver, Reliability);
         Inspection = new InspectionService(options, Probe, Resolver, Hosts, Log, () => Server.IsRunning);
         // 巡检结果回流数据面：巡检每轮都会重测全部域名并按评分选出最优 IP，

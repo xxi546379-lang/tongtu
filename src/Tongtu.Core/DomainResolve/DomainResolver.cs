@@ -637,7 +637,23 @@ public sealed class DomainResolver : IDisposable
 // 会在「写」这一步就撞 "used by another process"（实测日志），后面的 Move 重试根本轮不到。
 // 进程内由 snapshotWriteLock 串行，进程间各写各的临时文件，最后由 Move 原子替换。
             var tempPath = $"{snapshotPath}.{Environment.ProcessId}.tmp";
-            await File.WriteAllTextAsync(tempPath, json);
+
+            // 写临时文件也可能撞窗口：索引服务 / 杀毒软件刚好抓着这个刚创建的文件时，
+            // 抛的是 UnauthorizedAccessException（"Access to the path is denied"，实测日志一条），
+            // 与「文件被占用」（IOException）同属可重试，统一退避重试几次再报。
+            for (var writeAttempt = 0; ; writeAttempt++)
+            {
+                try
+                {
+                    await File.WriteAllTextAsync(tempPath, json).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception writeError) when (
+                    (writeError is IOException or UnauthorizedAccessException) && writeAttempt < 3)
+                {
+                    await Task.Delay(80).ConfigureAwait(false);
+                }
+            }
 
             // 界面版与 CLI 同时跑时会抢同一个文件：Move 在该进程恰好持有句柄的瞬间报
             // “cannot access the file”，日志里就是 5 次 WARN。短重试即可跨过这个窗口，
