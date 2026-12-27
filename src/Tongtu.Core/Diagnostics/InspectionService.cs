@@ -275,8 +275,22 @@ public sealed class InspectionService : IAsyncDisposable
 
             if (success < ordered.Length)
             {
-                resolver.Clear();
-                log.Warn($"巡检：{success}/{ordered.Length} 通过，已清空 DNS 缓存");
+                // 只作废真正失败的域名。旧实现无论挂几个域名都走全局 Clear：
+                // 实测一次巡检只有 githubstatus.com 半死，照样把 26 个域名的好地址一起丢掉，
+                // 接下来几十秒所有请求都要重新解析 + 重新选路，表现为「突然卡一下」。
+                var failedHosts = ordered
+                    .Where(item => !item.TlsOk)
+                    .Select(item => item.Host)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                foreach (var failedHost in failedHosts)
+                {
+                    await resolver.InvalidateHostAsync(failedHost).ConfigureAwait(false);
+                }
+
+                var shown = string.Join("、", failedHosts.Take(4));
+                var more = failedHosts.Length > 4 ? $" 等 {failedHosts.Length} 个" : string.Empty;
+                log.Warn($"巡检：{success}/{ordered.Length} 通过，已作废失败域名的地址缓存（{shown}{more}），其余域名不受影响");
             }
             else
             {

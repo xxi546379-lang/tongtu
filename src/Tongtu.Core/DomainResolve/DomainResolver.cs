@@ -417,6 +417,41 @@ public sealed class DomainResolver : IDisposable
         await PersistSnapshotAsync();
     }
 
+    /// <summary>
+    /// 作废某个域名的全部缓存：内存里该域名的所有端口条目 + 持久化快照里的这一条。
+    /// 巡检发现「某个域名整体不通」时用它，而不是 <see cref="Clear"/>。
+    /// 实测一次巡检只有 1 个域名半死（githubstatus.com 半死节点），旧实现照样清空全部 26 个域名，
+    /// 接下来几十秒里所有请求都要重新解析 + 重新选路，用户感受就是「突然卡一下」。
+    /// </summary>
+    public async Task InvalidateHostAsync(string host)
+    {
+        host = host.TrimEnd('.').ToLowerInvariant();
+        var prefix = host + ":";
+        foreach (var key in cache.Keys)
+        {
+            if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                cache.TryRemove(key, out _);
+            }
+        }
+
+        // 代际自增：在途的后台刷新可能正抱着刚被作废的那批地址回写。
+        Interlocked.Increment(ref generation);
+
+        if (snapshotPath is null)
+        {
+            return;
+        }
+
+        await EnsureSnapshotLoadedAsync();
+        lock (snapshotMergeGate)
+        {
+            snapshot.TryRemove(host, out _);
+        }
+
+        await PersistSnapshotAsync();
+    }
+
     public void Clear()
     {
         cache.Clear();
@@ -440,6 +475,16 @@ public sealed class DomainResolver : IDisposable
 
     /// <summary>测试用：内存缓存键是否按忽略大小写比较（与快照/失败缓存口径一致）。</summary>
     internal bool CacheComparerIgnoresCase => cache.Comparer == StringComparer.OrdinalIgnoreCase;
+
+    /// <summary>测试用：往内存缓存里塞一条「刚解析好」的结果，用来验证作废粒度。</summary>
+    internal void CacheForTest(string key, IPAddress address)
+        => cache[key] = new CacheItem(
+            DateTimeOffset.UtcNow,
+            TimeSpan.FromMinutes(5),
+            [new ResolvedAddress(address, LatencyMs: 20)]);
+
+    /// <summary>测试用：内存缓存里是否还留着某个键。</summary>
+    internal bool HasCacheForTest(string key) => cache.ContainsKey(key);
 
     /// <summary>测试用：内存缓存当前键数。</summary>
     internal int CacheEntryCountForTest => cache.Count;
