@@ -22,7 +22,7 @@ public class HedgeConnectorTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var (client, error) = await HedgeConnector.ConnectAsync(
+        var (client, error, _) = await HedgeConnector.ConnectAsync(
             IPAddress.Loopback, port, connectTimeoutMs: 2000, budget.Token, CancellationToken.None);
 
         Assert.Null(error);
@@ -54,7 +54,7 @@ public class HedgeConnectorTests
         var sw = Stopwatch.StartNew();
         // 本机「拒绝」要 2 秒左右才回来（实测 2026–2139ms），单次超时必须给足，
         // 否则测到的是「超时」而不是「拒绝」，就验不出确定性失败的短路了。
-        var (client, error) = await HedgeConnector.ConnectAsync(
+        var (client, error, _) = await HedgeConnector.ConnectAsync(
             IPAddress.Loopback, port, connectTimeoutMs: 6000, budget.Token, CancellationToken.None);
         sw.Stop();
 
@@ -91,7 +91,7 @@ public class HedgeConnectorTests
         using var budget = new CancellationTokenSource();
         budget.Cancel();
 
-        var (client, _) = await HedgeConnector.ConnectAsync(
+        var (client, _, _) = await HedgeConnector.ConnectAsync(
             IPAddress.Loopback, port, connectTimeoutMs: 2000, budget.Token, CancellationToken.None);
 
         Assert.Null(client);
@@ -108,5 +108,59 @@ public class HedgeConnectorTests
         Assert.True(
             worstTotalMs <= ConnectProxyServer.TotalConnectBudgetMs,
             $"最坏 {worstTotalMs}ms 超过预算 {ConnectProxyServer.TotalConnectBudgetMs}ms");
+    }
+
+    [Fact]
+    public async Task 主目标整段不通时副路应立即接手并回报真实目标()
+    {
+        // 192.0.2.0/24 是 TEST-NET-1，保证不可路由：模拟「185.199.108-111 整段丢 SYN」。
+        var deadPrimary = IPAddress.Parse("192.0.2.77");
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var acceptGuard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var accepted = listener.AcceptTcpClientAsync(acceptGuard.Token);
+
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var (client, error, target) = await HedgeConnector.ConnectAsync(
+            deadPrimary, port, connectTimeoutMs: 2000, budget.Token, CancellationToken.None,
+            alternative: IPAddress.Loopback);
+
+        Assert.Null(error);
+        Assert.NotNull(client);
+        Assert.Equal(IPAddress.Loopback, target);
+
+        using (client)
+        using (await accepted)
+        {
+            Assert.True(client!.Connected);
+        }
+    }
+
+    [Fact]
+    public async Task 主目标可用时不应改走副路()
+    {
+        // 正常网络里副路只是备胎：主路 500 毫秒内建连成功，第二路根本不该发出去。
+        using var primary = new TcpListener(IPAddress.Loopback, 0);
+        primary.Start();
+        var port = ((IPEndPoint)primary.LocalEndpoint).Port;
+        using var acceptGuard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var accepted = primary.AcceptTcpClientAsync(acceptGuard.Token);
+
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var (client, error, target) = await HedgeConnector.ConnectAsync(
+            IPAddress.Loopback, port, connectTimeoutMs: 2000, budget.Token, CancellationToken.None,
+            alternative: IPAddress.Parse("192.0.2.88"));
+
+        Assert.Null(error);
+        Assert.NotNull(client);
+        Assert.Equal(IPAddress.Loopback, target);
+
+        using (client)
+        using (await accepted)
+        {
+            Assert.True(client!.Connected);
+        }
     }
 }

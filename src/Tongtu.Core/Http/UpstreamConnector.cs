@@ -338,10 +338,19 @@ public sealed class UpstreamConnector
     internal static TimeSpan? FailureTtlFor(Exception ex) => ex is TimeoutException ? TimeoutFailureTtl : null;
 
     /// <summary>输掉竞速但握手晚了一步成功的连接，必须回收，否则句柄泄漏。</summary>
-    private bool ValidateAndObserve(string host, RouteRule config, X509Certificate? certificate, SslPolicyErrors errors)
+    private bool ValidateAndObserve(
+        string host,
+        RouteRule config,
+        X509Certificate? certificate,
+        SslPolicyErrors errors,
+        IPAddress? address = null)
     {
         UpstreamTrustMonitor.Shared.Observe(host, certificate);
-        return SslCertificateValidator.Validate(host, config, certificate, errors, warn);
+
+        // Fastly 任播兜底地址返回的是 Fastly 默认证书（CN=o.ssl-262-default.ssl.fastly.net），
+        // 名称必然对不上；只对这一条连接放宽名称校验，其余候选仍按域名规则严格校验。
+        return SslCertificateValidator.Validate(
+            host, config, certificate, errors, warn, forceRelaxNameCheck: FastlyFallback.IsSeed(address!));
     }
 
     private static void DisposeLateWinners(List<Task<Stream?>> losers)
@@ -448,7 +457,7 @@ public sealed class UpstreamConnector
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                         RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                            ValidateAndObserve(host, config, certificate, errors),
+                            ValidateAndObserve(host, config, certificate, errors, address),
                     },
                     timeoutSource.Token).ConfigureAwait(false);
 
@@ -471,6 +480,13 @@ public sealed class UpstreamConnector
     }
     public static string GetTargetHost(string host, RouteRule config, IPAddress address)
     {
+        // Fastly 任播边缘靠 SNI 路由 vhost：把 IP 字面量当 SNI 会直接回 404。
+        // githubusercontent 系规则本身是「不发 SNI」，兜底路径必须覆盖它，否则兜底拿到了 200 之外的响应。
+        if (FastlyFallback.IsSeed(address))
+        {
+            return host;
+        }
+
         var value = config.ResolveSni().Render(host, address);
         return string.IsNullOrWhiteSpace(value) ? address.ToString() : value;
     }

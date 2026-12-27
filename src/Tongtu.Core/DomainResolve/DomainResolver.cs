@@ -822,16 +822,23 @@ public sealed class DomainResolver : IDisposable
 
         host = host.TrimEnd('.');
         var seeds = SeedAddresses(host);
-        if (seeds.Length == 0)
+        var fastly = FastlyFallback.For(host);
+        if (seeds.Length == 0 && fastly.Length == 0)
         {
             return Array.Empty<ResolvedAddress>();
         }
 
-        return seeds
+        // 排序：常规且未失败 → Fastly 兜底池 → 常规但已判死 → 兜底池且已判死。
+        // 兜底池必须排在「已判死的常规地址」之前：这类网络里 185.199.108-111 会被整段丢 SYN，
+        // 每次先去撞它们就要白等好几个建连超时，兜底池根本轮不上。
+        return seeds.Concat(fastly)
             .Where(address => !IsUnusable(address))
-            .Select(address => (address, failed: Failures.IsFailed(address, port)))
+            .Select(address => (
+                address,
+                failed: Failures.IsFailed(address, port),
+                fallback: FastlyFallback.IsSeed(address)))
             .Where(item => includeFailed || !item.failed)
-            .OrderBy(item => item.failed)
+            .OrderBy(item => item.fallback ? (item.failed ? 3 : 1) : (item.failed ? 2 : 0))
             .Select(item => new ResolvedAddress(item.address, null))
             .ToArray();
     }

@@ -25,12 +25,26 @@ internal static class HedgeConnector
     /// <summary>同一目标最多对冲几轮（每轮两路），再多就是白耗预算。</summary>
     public const int MaxRounds = 2;
 
-    public static async Task<(TcpClient? Client, Exception? Error)> ConnectAsync(
+    /// <summary>
+    /// 两路对冲建连。
+    /// </summary>
+    /// <param name="target">主目标地址。</param>
+    /// <param name="port">端口。</param>
+    /// <param name="connectTimeoutMs">单路建连超时。</param>
+    /// <param name="budgetToken">总预算取消令牌。</param>
+    /// <param name="clientToken">客户端取消令牌。</param>
+    /// <param name="alternative">
+    /// 副路目标；为空时两路都连 <paramref name="target"/>（原行为：抓 SYN 随机丢弃）。
+    /// 给定时副路改连这个地址（Fastly 任播兜底池），因为那时真正的问题是「整个地址段不通」，
+    /// 对同一个死地址再开一路只是白等，换成另一条网络路径才有意义。
+    /// </param>
+    public static async Task<(TcpClient? Client, Exception? Error, IPAddress? Target)> ConnectAsync(
         IPAddress target,
         int port,
         int connectTimeoutMs,
         CancellationToken budgetToken,
-        CancellationToken clientToken)
+        CancellationToken clientToken,
+        IPAddress? alternative = null)
     {
         Exception? lastError = null;
 
@@ -38,13 +52,13 @@ internal static class HedgeConnector
         {
             if (budgetToken.IsCancellationRequested)
             {
-                return (null, lastError);
+                return (null, lastError, null);
             }
 
             var waves = new[]
             {
                 BeginConnect(target, port, delayMs: 0, connectTimeoutMs, budgetToken, clientToken),
-                BeginConnect(target, port, delayMs: HedgeDelayMs, connectTimeoutMs, budgetToken, clientToken),
+                BeginConnect(alternative ?? target, port, delayMs: HedgeDelayMs, connectTimeoutMs, budgetToken, clientToken),
             };
 
             var pending = new List<Task>(2) { waves[0].Task, waves[1].Task };
@@ -107,7 +121,7 @@ internal static class HedgeConnector
 
             if (winner >= 0)
             {
-                return (waves[winner].Client, null);
+                return (waves[winner].Client, null, waves[winner].Target);
             }
 
             if (clientToken.IsCancellationRequested)
@@ -118,17 +132,17 @@ internal static class HedgeConnector
             // 确定性失败换候选比在同一目标上再来一轮划算。
             if (lastError is not null && !IsTimeout(lastError))
             {
-                return (null, lastError);
+                return (null, lastError, null);
             }
         }
 
-        return (null, lastError);
+        return (null, lastError, null);
     }
 
     /// <summary>超时（=SYN 被丢）才是「随机失败」，值得再来一轮。</summary>
     internal static bool IsTimeout(Exception? error) => error is OperationCanceledException;
 
-    private static (Task Task, TcpClient Client, CancellationTokenSource Source) BeginConnect(
+    private static (Task Task, TcpClient Client, CancellationTokenSource Source, IPAddress Target) BeginConnect(
         IPAddress target,
         int port,
         int delayMs,
@@ -145,7 +159,7 @@ internal static class HedgeConnector
         var token = source.Token;
 
         var task = ConnectAsync();
-        return (task, client, source);
+        return (task, client, source, target);
 
         async Task ConnectAsync()
         {

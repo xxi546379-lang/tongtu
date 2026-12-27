@@ -20,7 +20,8 @@ public static class SslCertificateValidator
         RouteRule config,
         X509Certificate? certificate,
         SslPolicyErrors errors,
-        Action<string>? onRelaxedName = null)
+        Action<string>? onRelaxedName = null,
+        bool forceRelaxNameCheck = false)
     {
         if (errors == SslPolicyErrors.None)
         {
@@ -33,7 +34,7 @@ public static class SslCertificateValidator
             return false;
         }
 
-        if (config.RelaxNameCheck)
+        if (config.RelaxNameCheck || forceRelaxNameCheck)
         {
             // .NET 报名称不匹配时先自己再判一次：放宽校验的初衷是「SNI 伪装导致对不上」，
             // 而证书 SAN 本身往往就覆盖当前域名（例如 codeload.github.com 的 *.github.com）。
@@ -41,7 +42,7 @@ public static class SslCertificateValidator
             // 日志里真正的错名证书反而被淹没。
             if (!NameMatchesCertificate(host, certificate))
             {
-                WarnRelaxed(host, certificate, onRelaxedName);
+                WarnRelaxed(host, certificate, onRelaxedName, config.RelaxNameCheck ? "按配置" : "Fastly 任播兜底");
             }
 
             return true;
@@ -72,7 +73,11 @@ public static class SslCertificateValidator
 
     private readonly record struct CertificateName(string Value, bool IsIp);
 
-    private static void WarnRelaxed(string host, X509Certificate? certificate, Action<string>? onRelaxedName)
+    private static void WarnRelaxed(
+        string host,
+        X509Certificate? certificate,
+        Action<string>? onRelaxedName,
+        string reason)
     {
         if (onRelaxedName is null)
         {
@@ -95,7 +100,9 @@ public static class SslCertificateValidator
         var subject = certificate is X509Certificate2 x509
             ? x509.Subject
             : certificate?.Subject ?? "未知";
-        onRelaxedName($"上游证书名称不匹配已按配置放行：{host}（证书主体 {subject}）");
+        // 必须写清是「配置放宽」还是「Fastly 兜底放宽」：后者是运行期为了绕过被整段阻断的官方地址段
+        // 临时做的取舍，用户看日志/反馈包时要能分清这是配置选择还是链路故障下的应急。
+        onRelaxedName($"上游证书名称不匹配已放行（{reason}）：{host}（证书主体 {subject}）");
     }
 
     private static IEnumerable<CertificateName> ReadNames(X509Certificate? certificate)

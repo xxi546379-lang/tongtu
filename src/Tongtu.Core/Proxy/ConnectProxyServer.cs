@@ -722,7 +722,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                        ValidateAndObserve(upstreamHost, upstreamConfig, certificate, errors),
+                        ValidateAndObserve(upstreamHost, upstreamConfig, certificate, errors, target),
                 },
                 upstreamSource.Token);
 
@@ -909,6 +909,22 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             var addresses = await resolver.ResolveAsync(host, port, config, resolveSource.Token);
             if (addresses.Count > 0)
             {
+                // 解析出的候选全被判死时补 Fastly 任播兜底池：
+                // GitHub 的 githubusercontent 系域名官方只会给出 185.199.108-111 这 4 个地址，
+                // 某些网络把它们整段丢 SYN；此时不补兜底就是每轮都在同一批死地址上空转到预算用完。
+                if (addresses.All(item => resolver.Failures.IsFailed(item.Address, port))
+                    && FastlyFallback.For(host) is { Length: > 0 })
+                {
+                    var fallback = resolver.GetSeedFallback(host, port, includeFailed: true)
+                        .Where(item => FastlyFallback.IsSeed(item.Address))
+                        .ToArray();
+                    if (fallback.Length > 0)
+                    {
+                        log.Detail($"CONNECT {host}:{port} 官方候选全部建连失败，改用 Fastly 任播兜底 {fallback.Length} 个地址");
+                        return fallback;
+                    }
+                }
+
                 return addresses;
             }
         }
@@ -986,11 +1002,30 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             var connectTimeoutMs = AttemptConnectTimeoutMs(options.ConnectTimeoutMs, remainingMs);
-            var (hedgeClient, hedgeError) = await HedgeConnectAsync(
-                target, port, connectTimeoutMs, budgetToken, cancellationToken);
+
+            // 主目标是 GitHub 官方 Fastly 边缘、目标是 githubusercontent 系域名时，副路改连 Fastly
+            // 任播兜底池：那种网络里 185.199.108-111 是「整段丢 SYN」，对同一个死地址再开一路只是白等。
+            // 副路延迟 500 毫秒才发，主路在建连成功的情况下根本走不到，正常网络行为不变。
+            IPAddress? alternative = null;
+            if (FastlyFallback.For(host) is { Length: > 0 } pool && !FastlyFallback.IsSeed(target))
+            {
+                alternative = pool
+                    .Where(item => (excluded is null || !excluded.Contains(item)) && !resolver.Failures.IsFailed(item, port))
+                    .Cast<IPAddress?>()
+                    .FirstOrDefault();
+            }
+
+            var (hedgeClient, hedgeError, hedgeTarget) = await HedgeConnectAsync(
+                target, port, connectTimeoutMs, budgetToken, cancellationToken, alternative);
             if (hedgeClient is not null)
             {
-                return (hedgeClient, target);
+                var won = hedgeTarget ?? target;
+                if (!won.Equals(target))
+                {
+                    log.Warn($"CONNECT 官方边缘 {target}:{port} 整段丢 SYN，已改走 Fastly 任播兜底 {won}:{port}（{host}）");
+                }
+
+                return (hedgeClient, won);
             }
 
             var lastError = hedgeError;
@@ -1024,13 +1059,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         => error is OperationCanceledException && !clientCancelled && !budgetExhausted;
 
     /// <summary>对冲建连放到 <see cref="HedgeConnector"/> 里，便于单测；这里只做日志与策略衔接。</summary>
-    private async Task<(TcpClient? Client, Exception? Error)> HedgeConnectAsync(
+    private async Task<(TcpClient? Client, Exception? Error, IPAddress? Target)> HedgeConnectAsync(
         IPAddress target,
         int port,
         int connectTimeoutMs,
         CancellationToken budgetToken,
-        CancellationToken clientToken)
-        => await HedgeConnector.ConnectAsync(target, port, connectTimeoutMs, budgetToken, clientToken)
+        CancellationToken clientToken,
+        IPAddress? alternative = null)
+        => await HedgeConnector.ConnectAsync(target, port, connectTimeoutMs, budgetToken, clientToken, alternative)
             .ConfigureAwait(false);
     private async Task<IPAddress?> SelectTargetAsync(
         string host,
@@ -1455,7 +1491,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 TargetHost = targetHost,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-                    ValidateAndObserve(host, config, certificate, errors),
+                    ValidateAndObserve(host, config, certificate, errors, address),
             },
             cancellationToken);
 
@@ -1797,7 +1833,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// </summary>
     internal const int PerAttemptConnectMs = 2500;
 
-    /// <summary>一次 CONNECT 的建连总预算。用完之后直接按「连不上」返回，让客户端快速失败重试。</summary>
+    /// <summary>
+    /// 一次 CONNECT 的建连总预算。用完之后直接按「连不上」返回，让客户端快速失败重试。
+    /// 保持 8 秒（不因为要多试兜底就抬高）：要覆盖 Fastly 兜底靠的是「副路对冲」，
+    /// 也就是一轮里同时试官方边缘与兜底池，而不是多给几轮预算——
+    /// 预算一旦超过 10 秒就会被 curl/浏览器先掐断，用户看到的是「卡住」而不是「失败」。
+    /// </summary>
     internal const int TotalConnectBudgetMs = 8000;
 
     /// <summary>本次尝试可用多久：取「配置上限、单次预算、剩余总预算」三者最小。</summary>
@@ -1959,10 +2000,19 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return stream.WriteAsync(Encoding.ASCII.GetBytes(text), cancellationToken).AsTask();
     }
 
-    private bool ValidateAndObserve(string host, RouteRule config, X509Certificate? certificate, SslPolicyErrors errors)
+    private bool ValidateAndObserve(
+        string host,
+        RouteRule config,
+        X509Certificate? certificate,
+        SslPolicyErrors errors,
+        IPAddress? address = null)
     {
         UpstreamTrustMonitor.Shared.Observe(host, certificate);
-        return SslCertificateValidator.Validate(host, config, certificate, errors, message => log.Warn(message));
+
+        // Fastly 任播兜底地址的证书是 Fastly 默认证书，名称对不上；只对这条连接放宽。
+        return SslCertificateValidator.Validate(
+            host, config, certificate, errors, message => log.Warn(message),
+            forceRelaxNameCheck: FastlyFallback.IsSeed(address!));
     }
 
     public async Task StopAsync()
