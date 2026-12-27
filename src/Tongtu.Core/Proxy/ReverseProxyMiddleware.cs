@@ -140,7 +140,10 @@ public sealed class ReverseProxyMiddleware
         var invoker = clients.Get(host, config);
         var requestConfig = new ForwarderRequestConfig
         {
-            ActivityTimeout = TimeSpan.FromSeconds(config.TimeoutSeconds is > 0 ? config.TimeoutSeconds.Value : 100),
+            // 数据面「卡住」的容忍上限。以前默认 100 秒：实测有大文件下载被丢进一条极慢的上游
+            // （1 KB/s）后，curl 一直挂到自己的 120 秒超时（exit 28）才结束，用户感受就是「下载卡死」。
+            // 30 秒足够覆盖正常大文件下载的两次数据到达间隔，又不会让卡死的连接占着用户半分钟以上。
+            ActivityTimeout = TimeSpan.FromSeconds(config.TimeoutSeconds is > 0 ? config.TimeoutSeconds.Value : 30),
             Version = HttpVersion.Version11,
         };
 

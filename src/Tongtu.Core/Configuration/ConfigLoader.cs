@@ -504,6 +504,10 @@ public static class ConfigLoader
             ["*.githubapp.com"] = new() { RelaxNameCheck = true },
             ["*.githubassets.com"] = new() { RelaxNameCheck = true },
             ["*.githubusercontent.com"] = new() { RelaxNameCheck = true },
+            // Releases 资产走 Fastly（185.199.x）：「不带 SNI」这条老经验对它不成立——
+            // 实测签名 URL 的 1 MB range 经隧道下载，5 次里 4 次只收到 48–80 KB 就被 RST（curl 56 截断），
+            // 改发 SNI 后同一条命令 5/5 完整下完（22–53 KB/s）。按域名精确覆盖上面的通配规则。
+            ["release-assets.githubusercontent.com"] = new() { SendSni = true, RelaxNameCheck = true },
             // 以下为根域，无法被上面的 *.xxx 通配覆盖（通配要求至少有一个点）
             ["github.io"] = new() { RelaxNameCheck = true },
             ["github.blog"] = new() { RelaxNameCheck = true },

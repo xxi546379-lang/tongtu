@@ -40,7 +40,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// 根路径慢的站点（实测 objects.githubusercontent.com 的 GET / 要 7.5 秒才回 404，
     /// 而真实资产路径很快）如果被当成坏节点，整条发布资产链路会直接 502。
     /// </summary>
-    private enum PreflightOutcome
+    internal enum PreflightOutcome
     {
         Rejected,
         Unverified,
@@ -936,7 +936,10 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var remainingMs = TotalConnectBudgetMs - (int)(DateTimeOffset.UtcNow - startedAt).TotalMilliseconds;
-            if (remainingMs <= 0)
+
+            // 一轮对冲建连至少要 PerAttemptConnectMs + HedgeDelayMs，剩得不够就别开这一轮，
+            // 否则这一轮必然被预算掐断，客户端还得多等一次超时。
+            if (remainingMs < 800)
             {
                 log.ConnectFail($"CONNECT 连不上 {host}:{port}：{TotalConnectBudgetMs / 1000d:F1} 秒总预算已用完");
                 break;
@@ -977,42 +980,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             var connectTimeoutMs = AttemptConnectTimeoutMs(options.ConnectTimeoutMs, remainingMs);
-            Exception? lastError = null;
-
-            // 同一目标就地重连，不换候选。实测这批 Fastly 边缘（185.199.108/109/110/111.133）
-            // 的 SYN 丢弃是「逐个连接随机」的：同一 IP 连 6 次，成功时 100/105/111/119/203/1112 毫秒，
-            // 失败时 6 秒仍是超时（不是慢，是被丢包）。既然每次尝试相互独立，
-            // 就地重连一次的成本只有几百毫秒，而换候选要重跑「解析 + 6 秒预验」。
-            // 3 次独立尝试把单次成功率从 55% 抬到约 91%（1-0.45³）。
-            for (var connectTry = 0; connectTry < 3; connectTry++)
+            var (hedgeClient, hedgeError) = await HedgeConnectAsync(
+                target, port, connectTimeoutMs, budgetToken, cancellationToken);
+            if (hedgeClient is not null)
             {
-                var upstream = new TcpClient(target.AddressFamily) { NoDelay = true };
-                try
-                {
-                    using var connectSource = CancellationTokenSource.CreateLinkedTokenSource(budgetToken);
-                    connectSource.CancelAfter(TimeSpan.FromMilliseconds(connectTimeoutMs));
-                    await upstream.ConnectAsync(new IPEndPoint(target, port), connectSource.Token);
-                    return (upstream, target);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    upstream.Dispose();
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    upstream.Dispose();
-                    lastError = ex;
-
-                    // 只有「超时」（=SYN 被丢）才值得就地重连：拒绝/不可达/RST 是确定性结论，
-                    // 立刻换候选比在这里重复踩同一个坑划算。
-                    if (!ShouldRetryConnectInPlace(ex, cancellationToken.IsCancellationRequested, budgetToken.IsCancellationRequested))
-                    {
-                        break;
-                    }
-                }
+                return (hedgeClient, target);
             }
 
+            var lastError = hedgeError;
             if (lastError is not null)
             {
                 MarkFailed(host, cacheKey, target, port, FailureTtlFor(lastError));
@@ -1020,6 +995,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 // 超时也是 OperationCanceledException，但它的 Message 是框架统一的英文
                 // "The operation was canceled."，用户和反馈包里看不出是超时还是别的取消。
                 log.ConnectFail($"CONNECT 连接 {target}:{port} 失败：{DescribeConnectFailure(lastError, connectTimeoutMs)}");
+
+                // 拒绝/不可达这类确定性失败换候选才划算；只有「超时 = SYN 被丢」值得再来一轮。
+                if (!ShouldRetryConnectInPlace(lastError, cancellationToken.IsCancellationRequested, budgetToken.IsCancellationRequested))
+                {
+                    break;
+                }
             }
         }
 
@@ -1036,6 +1017,15 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     internal static bool ShouldRetryConnectInPlace(Exception error, bool clientCancelled, bool budgetExhausted)
         => error is OperationCanceledException && !clientCancelled && !budgetExhausted;
 
+    /// <summary>对冲建连放到 <see cref="HedgeConnector"/> 里，便于单测；这里只做日志与策略衔接。</summary>
+    private async Task<(TcpClient? Client, Exception? Error)> HedgeConnectAsync(
+        IPAddress target,
+        int port,
+        int connectTimeoutMs,
+        CancellationToken budgetToken,
+        CancellationToken clientToken)
+        => await HedgeConnector.ConnectAsync(target, port, connectTimeoutMs, budgetToken, clientToken)
+            .ConfigureAwait(false);
     private async Task<IPAddress?> SelectTargetAsync(
         string host,
         int port,
@@ -1358,26 +1348,66 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(PreflightTimeout);
+        try
+        {
+            return await ValidateHttpCoreAsync(host, port, config, address, timeoutSource.Token);
+        }
+        catch (Exception ex)
+        {
+            return ResolvePreflightException(ex, cancellationToken.IsCancellationRequested);
+        }
+    }
+
+    /// <summary>
+    /// 预验抛异常时的结论。
+    /// <para>
+    /// 超时（本次预验的 6 秒上限或整笔预算到点）只说明「这次没验成」，不等于节点坏：
+    /// 在 SYN 被随机丢弃的链路上（实测 Fastly 边缘单次建连成功率约 55%），
+    /// 以前这里一路冒到上层被判死（Rejected），几个候选一起超时就变成「无可用上游」，
+    /// 而真去建连其实有一半概率能通。所以超时按「未证实」处理——
+    /// 不写 IP 快照，但允许拿它去试（上层对未证实候选有兜底）。
+    /// </para>
+    /// <para>
+    /// 外部取消（客户端断开 / 赢家已产生）与确定性失败（拒绝、证书不匹配）保持判死。
+    /// </para>
+    /// </summary>
+    internal static PreflightOutcome ResolvePreflightException(Exception error, bool externalCancelled)
+    {
+        if (error is OperationCanceledException && !externalCancelled)
+        {
+            return PreflightOutcome.Unverified;
+        }
+
+        return PreflightOutcome.Rejected;
+    }
+
+    private async Task<PreflightOutcome> ValidateHttpCoreAsync(
+        string host,
+        int port,
+        RouteRule config,
+        IPAddress address,
+        CancellationToken cancellationToken)
+    {
         if (port == 443)
         {
             var targetHost = UpstreamConnector.GetTargetHost(host, config, address);
             try
             {
-                return await ProbeTlsAsync(host, port, config, address, targetHost, timeoutSource.Token);
+                return await ProbeTlsAsync(host, port, config, address, targetHost, cancellationToken);
             }
             catch (System.Security.Authentication.AuthenticationException)
                 when (!string.Equals(targetHost, host, StringComparison.OrdinalIgnoreCase))
             {
                 // 伪装 SNI 时节点可能回兄弟站点的默认证书，而回调按原始域名比对 SAN，
                 // 口径错位会把可用节点误判为不可用。补一次原始域名 SNI 复验。
-                return await ProbeTlsAsync(host, port, config, address, host, timeoutSource.Token);
+                return await ProbeTlsAsync(host, port, config, address, host, cancellationToken);
             }
         }
 
         using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-        await socket.ConnectAsync(new IPEndPoint(address, port), timeoutSource.Token);
+        await socket.ConnectAsync(new IPEndPoint(address, port), cancellationToken);
         using var network = new NetworkStream(socket, ownsSocket: false);
-        return await ValidateGetResponseAsync(network, host, timeoutSource.Token)
+        return await ValidateGetResponseAsync(network, host, cancellationToken)
             ? PreflightOutcome.Verified
             : PreflightOutcome.Unverified;
     }
@@ -1612,7 +1642,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return builder.ToString();
     }
 
-    private static async Task PumpAsync(
+    private async Task PumpAsync(
         Stream source,
         Stream destination,
         CancellationToken cancellationToken,
@@ -1639,7 +1669,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
-                        // 上游长时间无数据，交给外层关闭连接
+                        // 上游长时间无数据，交给外层关闭连接。
+                        // 必须留一条日志：否则「下载到一半断掉」在服务端完全无迹可查，
+                        // 分不清是被空闲超时砍的、还是上游 RST 掉的。
+                        log.Detail(
+                            $"CONNECT {host ?? "-"} 上游 {timeout.TotalSeconds:0.#} 秒无新数据，关闭连接" +
+                            $"（本次已转发 {total} 字节）");
                         return;
                     }
                 }
