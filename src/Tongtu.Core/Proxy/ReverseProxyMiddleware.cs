@@ -150,6 +150,17 @@ public sealed class ReverseProxyMiddleware
         using (AttachTrafficCounting(context, host))
         {
             error = await forwarder.SendAsync(context, destination.ToString(), invoker, requestConfig, HttpTransformer.Default);
+
+            // 传输层在「请求还没发出去」就失败时换上游重发一次。
+            // 实测 release-assets/objects 这类 Fastly 边缘在国内链路上会间歇性 RST：
+            // 同一 URL 上一次 6 MB/s、下一次直接 502（日志里是 Request HttpRequestException），
+            // 而失败的那个 IP 已被上游连接器记进失败缓存，重发一次自然会落到另一个候选上。
+            // 只对无请求体的 GET/HEAD 重试：POST 流已被读取，重放会改变服务端语义。
+            if (ShouldRetryForwardOnce(error, context.Request.Method, context.Response.HasStarted, context.RequestAborted.IsCancellationRequested))
+            {
+                log.Detail($"反向代理首次发包失败，换上游重试一次：{host}");
+                error = await forwarder.SendAsync(context, destination.ToString(), invoker, requestConfig, HttpTransformer.Default);
+            }
         }
 
         RecordUpload(context, host);
@@ -243,6 +254,27 @@ public sealed class ReverseProxyMiddleware
         }
 
         public void Dispose() => context.Features.Set(prior);
+    }
+
+    /// <summary>
+    /// 判断这次转发失败是否值得「换上游重试一次」。
+    /// 只认传输层发包失败（<see cref="ForwarderError.Request"/>）：这类失败发生在请求离开本机之前，
+    /// 服务端一定没收到，重发不会产生重复副作用。
+    /// 必须同时满足：无请求体可重放（GET/HEAD）、响应还没开始写、客户端没走。
+    /// 超时（RequestTimedOut）不重试——那是等待 100 秒后的结论，再等一轮只会让用户更久看不到结果。
+    /// </summary>
+    internal static bool ShouldRetryForwardOnce(
+        ForwarderError error,
+        string method,
+        bool responseStarted,
+        bool clientAborted)
+    {
+        if (error != ForwarderError.Request || responseStarted || clientAborted)
+        {
+            return false;
+        }
+
+        return HttpMethods.IsGet(method) || HttpMethods.IsHead(method);
     }
 
     /// <summary>

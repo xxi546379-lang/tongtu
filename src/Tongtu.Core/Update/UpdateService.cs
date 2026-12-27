@@ -351,7 +351,7 @@ public sealed class UpdateService : IDisposable
             // 但这不是用户主动取消：按网络中断/超时提示，避免误导排查方向。
             return UpdateCheckResult.Fail(current, $"检查更新超时或网络中断：{ex.Message}");
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException or UriFormatException)
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException or UriFormatException or InvalidOperationException)
         {
             return UpdateCheckResult.Fail(current, ex.Message);
         }
@@ -429,7 +429,7 @@ public sealed class UpdateService : IDisposable
         string atom;
         try
         {
-            atom = await http.GetStringAsync(atomUrl, cancellationToken).ConfigureAwait(false);
+            atom = await GetStringWithRetryAsync(atomUrl, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
@@ -444,7 +444,7 @@ public sealed class UpdateService : IDisposable
         string json;
         try
         {
-            json = await http.GetStringAsync(manifestUrl, cancellationToken).ConfigureAwait(false);
+            json = await GetStringWithRetryAsync(manifestUrl, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
@@ -453,6 +453,41 @@ public sealed class UpdateService : IDisposable
         }
 
         return ParseReleaseManifest(json, owner, repo, tag);
+    }
+
+    /// <summary>清单链路重试前的等待：上游 5xx 多为边缘节点的瞬时错，隔一小会重发就好。</summary>
+    private static readonly TimeSpan ManifestRetryDelay = TimeSpan.FromMilliseconds(700);
+
+    /// <summary>
+    /// 清单链路值得重跑一次的失败：GitHub 前端与 release-assets CDN 会偶发 500 与连接重置。
+    /// 实测启动瞬间取 release-manifest.json 拿到一次 500，紧接着连测三次都是 200 ——
+    /// 这种一次性失败重试即可，不该变成用户日志里的一条红色告警。
+    /// 4xx（仓库改名 404、限流 403）重试也一样失败，直接交给上层处理。
+    /// </summary>
+    internal static bool IsRetryableManifestError(Exception exception) => exception switch
+    {
+        // 没有状态码 = 连接阶段就失败（重置/掉线/建连超时），重发有意义
+        HttpRequestException { StatusCode: null } => true,
+        HttpRequestException { StatusCode: HttpStatusCode.InternalServerError } => true,
+        HttpRequestException { StatusCode: HttpStatusCode.BadGateway } => true,
+        HttpRequestException { StatusCode: HttpStatusCode.ServiceUnavailable } => true,
+        HttpRequestException { StatusCode: HttpStatusCode.GatewayTimeout } => true,
+        IOException => true,
+        _ => false,
+    };
+
+    /// <summary>取一个字符串资源，瞬时失败时重试一次。</summary>
+    private async Task<string> GetStringWithRetryAsync(string url, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsRetryableManifestError(ex))
+        {
+            await Task.Delay(ManifestRetryDelay, cancellationToken).ConfigureAwait(false);
+            return await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>从 API 地址里取 owner/repo：/repos/{owner}/{repo}/releases…</summary>
