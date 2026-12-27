@@ -672,14 +672,20 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            // 客户端握手失败分三类，归因不能都写「需信任本机根 CA」：
+            // - AuthenticationException：客户端真的验证了我方中间 CA 的证书并拒绝（证书问题）。
+            // - IOException（EOF/连接重置）：客户端在收到 ServerHello 前就断开，多半是取消/探测，
+            //   也可能是不带证书验证的客户端直接放弃——归到证书上会误导用户去重装 CA。
+            // - 超时（OperationCanceledException）：客户端没发完 ClientHello。
             // 不信任本机根 CA 的客户端会「每个请求都握手失败」：一次 24 并发就能刷满一屏，
             // 把真正的链路故障挤掉。按域名 30 秒放行一条并带上被压掉的次数。
             if (mitmHandshakeFails.TryReport(host, out var suppressed))
             {
                 var tail = suppressed > 0 ? $"，过去 30 秒另有 {suppressed} 次同类失败（已合并）" : string.Empty;
+                var hint = DescribeMitmClientHandshakeFailure(ex);
                 log.Warn($"CONNECT MITM 客户端握手失败 {host}：{ex.GetType().Name}: {ex.Message}" +
                     (ex.InnerException is null ? string.Empty : $"（内层：{ex.InnerException.GetType().Name}: {ex.InnerException.Message}）") +
-                    "（客户端需信任本机根 CA）" + tail);
+                    $"（{hint}）" + tail);
             }
 
             return false;
@@ -1057,6 +1063,19 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// </summary>
     internal static bool ShouldRetryConnectInPlace(Exception error, bool clientCancelled, bool budgetExhausted)
         => error is OperationCanceledException && !clientCancelled && !budgetExhausted;
+
+    /// <summary>
+    /// MITM 客户端握手失败的一行归因。不能全归到「需信任本机根 CA」：
+    /// EOF/连接重置多半是客户端取消或探测，证书问题才该让用户去装 CA。
+    /// </summary>
+    internal static string DescribeMitmClientHandshakeFailure(Exception ex)
+        => ex switch
+        {
+            AuthenticationException => "客户端拒绝了本机根 CA 签发的证书（需信任本机根 CA）",
+            IOException => "客户端在 TLS 握手完成前断开连接（EOF/连接重置，多为取消或探测）",
+            OperationCanceledException => "客户端握手超时（未在时限内完成 ClientHello）",
+            _ => $"客户端握手失败（{ex.GetType().Name}）",
+        };
 
     /// <summary>对冲建连放到 <see cref="HedgeConnector"/> 里，便于单测；这里只做日志与策略衔接。</summary>
     private async Task<(TcpClient? Client, Exception? Error, IPAddress? Target)> HedgeConnectAsync(

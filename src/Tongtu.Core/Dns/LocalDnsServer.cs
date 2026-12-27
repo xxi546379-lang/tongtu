@@ -145,6 +145,15 @@ public sealed class LocalDnsServer : IDisposable
                     continue;
                 }
 
+                // UDP 上收到 ConnectionReset/ConnectionRefused 不是本服务故障：客户端发完查询就关 socket，
+                // 我方回包时对方已放弃，系统回 ICMP 端口不可达，映射成这条「前一次回包目标已关闭」的延迟信号。
+                // 这在 DNS/SNTP 这类一发一收的 UDP 服务里是常态，记 Warn 只会把真故障淹没。
+                if (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionRefused)
+                {
+                    log.Detail($"本地 DNS 收包收到客户端已关闭信号：{ex.SocketErrorCode}");
+                    continue;
+                }
+
                 log.Warn($"本地 DNS 收包失败：{ex.SocketErrorCode}");
                 continue;
             }

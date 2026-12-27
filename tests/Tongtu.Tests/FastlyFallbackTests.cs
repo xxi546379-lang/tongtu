@@ -30,7 +30,6 @@ public sealed class FastlyFallbackTests
     [InlineData("camo.githubusercontent.com")]
     [InlineData("private-user-images.githubusercontent.com")]
     [InlineData("github.githubassets.com")]
-    [InlineData("githubstatus.com")]
     [InlineData("RAW.GITHUBUSERCONTENT.COM")]
     public void AppliesTo_FastlyHostedHosts(string host)
         => Assert.True(FastlyFallback.AppliesTo(host), $"{host} 应由 Fastly 承载");
@@ -40,6 +39,7 @@ public sealed class FastlyFallbackTests
     [InlineData("codeload.github.com")]
     [InlineData("api.github.com")]
     [InlineData("gist.github.com")]
+    [InlineData("githubstatus.com")] // GitHub Pages 托管，Fastly 兜底对其返回 unknown domain，不能误归入
     [InlineData("example.com")]
     [InlineData("notgithubusercontent.com")]
     [InlineData("")]

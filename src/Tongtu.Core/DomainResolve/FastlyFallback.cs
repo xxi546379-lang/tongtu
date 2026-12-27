@@ -44,6 +44,11 @@ internal static class FastlyFallback
     /// 该域名是否由 Fastly 承载、适合用任播兜底。
     /// 只认 Fastly 系后缀：把 Azure 前端的 <c>github.com</c>／<c>codeload.github.com</c> 也塞进来只会
     /// 让常规链路变差——那些域名本来就有可用地址，且证书与 Fastly 默认证书无关。
+    ///
+    /// 注意 <c>githubstatus.com</c> 不在此列：它是 GitHub Pages（185.199.108-111.<b>.153</b>）托管，
+    /// 301 重定向到 Statuspage 的 www.githubstatus.com，**不是 Fastly 服务的 vhost**。
+    /// 实测把它指到 199.232.x.6 会得到 `Fastly error: unknown domain githubstatus.com`（500），
+    /// 兜底对它无效还误导。它仍由 <see cref="DomainResolver.SeedAddresses"/> 的 Pages 段兜底。
     /// </summary>
     internal static bool AppliesTo(string host)
     {
@@ -55,8 +60,7 @@ internal static class FastlyFallback
         host = host.TrimEnd('.');
 
         return host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("github.githubassets.com", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("githubstatus.com", StringComparison.OrdinalIgnoreCase);
+            || host.Equals("github.githubassets.com", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>兜底池里是否有这个地址；用于决定「强制真域名 SNI」与「本次连接放宽名称校验」。</summary>
