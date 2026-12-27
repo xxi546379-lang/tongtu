@@ -102,6 +102,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// </summary>
     private readonly SemaphoreSlim lifecycleGate = new(1, 1);
 
+    /// <summary>MITM 客户端握手失败的按域名节流（不信任根 CA 的客户端会连续刷屏）。</summary>
+    private readonly KeyedReportThrottle mitmHandshakeFails = new(TimeSpan.FromSeconds(30));
+
+    /// <summary>「裸隧道与 MITM 回退均失败」的按域名节流：同一个不可用目标每请求都会失败一次。</summary>
+    private readonly KeyedReportThrottle tunnelFallbackFails = new(TimeSpan.FromSeconds(30));
+
     private sealed record CachedTarget(IPAddress Address, DateTimeOffset Expires, int Score = 0);
 
     public bool IsListening { get; private set; }
@@ -572,7 +578,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 if (!await TryMitmFallbackAsync(
                         client, stream, host, port, config, cacheKey, remote, cancellationToken))
                 {
-                    log.ConnectFail($"CONNECT 裸隧道与 MITM 回退均失败：{host}:{port}");
+                    // 与上面那条握手失败是同一件事的两行：连续重试时同样只留一条 + 合并次数。
+                    if (tunnelFallbackFails.TryReport(host, out var suppressedFallback))
+                    {
+                        var tail = suppressedFallback > 0 ? $"，过去 30 秒另有 {suppressedFallback} 次同类失败（已合并）" : string.Empty;
+                        log.ConnectFail($"CONNECT 裸隧道与 MITM 回退均失败：{host}:{port}{tail}");
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -655,9 +666,16 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            log.Warn($"CONNECT MITM 客户端握手失败 {host}：{ex.GetType().Name}: {ex.Message}" +
-                (ex.InnerException is null ? string.Empty : $"（内层：{ex.InnerException.GetType().Name}: {ex.InnerException.Message}）") +
-                "（客户端需信任本机根 CA）");
+            // 不信任本机根 CA 的客户端会「每个请求都握手失败」：一次 24 并发就能刷满一屏，
+            // 把真正的链路故障挤掉。按域名 30 秒放行一条并带上被压掉的次数。
+            if (mitmHandshakeFails.TryReport(host, out var suppressed))
+            {
+                var tail = suppressed > 0 ? $"，过去 30 秒另有 {suppressed} 次同类失败（已合并）" : string.Empty;
+                log.Warn($"CONNECT MITM 客户端握手失败 {host}：{ex.GetType().Name}: {ex.Message}" +
+                    (ex.InnerException is null ? string.Empty : $"（内层：{ex.InnerException.GetType().Name}: {ex.InnerException.Message}）") +
+                    "（客户端需信任本机根 CA）" + tail);
+            }
+
             return false;
         }
 
