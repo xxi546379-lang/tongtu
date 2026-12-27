@@ -501,6 +501,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                                 $"CONNECT 隧道结束 {host}:{port} -> {target}，下行 {down} 字节 / 上行 {up} 字节 / {lasted.TotalSeconds:0.#} 秒");
                         }
 
+                        // 把这次连接的实测吞吐回写给选路：选路以前只看「延迟 + 成功率」，
+                        // 于是这种「建连 20 毫秒、实际 1 KB/s」的节点会永远排第一，
+                        // 用户看到的就是「下载慢、日志里却一切正常」。
+                        // 样本门槛：至少传了 32 KB 且持续 3 秒，否则客户端刚连上就关掉也会被算成慢速。
+                        RecordTunnelThroughput(target, down, lasted);
+
                         bareSucceeded = true;
                         break;
                     }
@@ -1328,6 +1334,25 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         var basis = usableMs is { } value && value > latency ? value : latency;
         return reliability?.Score(item.Address, basis) ?? basis;
     }
+
+    /// <summary>
+    /// 隧道传输结束时把实测吞吐回写给选路评分。
+    /// 门槛 32 KB / 3 秒：小样本（客户端刚连上就关、只拉了个响应头）不代表节点速度，
+    /// 用它评分会把正常节点误判成慢速。
+    /// </summary>
+    internal void RecordTunnelThroughput(IPAddress target, long downBytes, TimeSpan lasted)
+    {
+        if (reliability is null || downBytes < MinThroughputSampleBytes || lasted.TotalSeconds < 3)
+        {
+            return;
+        }
+
+        var kbps = downBytes / 1024d / lasted.TotalSeconds;
+        reliability.RecordThroughput(target, kbps);
+    }
+
+    /// <summary>吞吐样本门槛：小于这个下行量不参与评分。</summary>
+    internal const int MinThroughputSampleBytes = 32 * 1024;
 
     /// <summary>测试用：直接放一条已选路缓存，用于验证巡检回流的切换门槛。</summary>
     internal void SeedTargetForTest(string host, IPAddress address, int score, TimeSpan ttl, int port = 443)

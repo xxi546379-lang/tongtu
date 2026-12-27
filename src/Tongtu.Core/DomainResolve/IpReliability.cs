@@ -33,10 +33,40 @@ public sealed class IpReliability
     /// </summary>
     private const int PenaltyConfidenceSamples = 2;
 
+    /// <summary>
+    /// 吞吐观测的权重。比成功率低一些：一次下载受文件大小、客户端读速影响，
+    /// 单次样本没有单次失败那么确定，用更平缓的 EMA。
+    /// </summary>
+    private const double ThroughputAlpha = 0.3;
+
+    /// <summary>
+    /// 慢速分档（KB/s → 附加惩罚毫秒）。
+    /// <para>
+    /// 为什么需要这一维：选路以前只看「延迟 + 成功率」，于是一个建连只要 20 毫秒、
+    /// 但实际只有 1 KB/s 的节点会永远排第一（实测 release 资产经隧道下载 1 MB 要 47 秒，
+    /// 而同时段的直连路径能到 1.2 MB/s）。用户的感受是「下载慢」，日志里却一切正常。
+    /// 分档而不是线性：128 KB/s 以上一律不罚（这条链路的正常水位就是几十到几百 KB/s，
+    /// 再加权会把正常节点也压下去）。
+    /// </para>
+    /// </summary>
+    private static readonly (double BelowKbps, int PenaltyMs)[] ThroughputTiers =
+    {
+        (8, 1500),
+        (32, 800),
+        (128, 300),
+    };
+
+    /// <summary>吞吐惩罚最长生效的观测有效期：链路状态会变，一小时前的慢不该永远罚。</summary>
+    private static readonly TimeSpan ThroughputTtl = TimeSpan.FromMinutes(30);
+
     private sealed class State
     {
         public double SuccessRate;
         public int Samples;
+
+        /// <summary>观测到的下行吞吐（KB/s），0 表示还没测过。</summary>
+        public double ThroughputKbps;
+        public DateTimeOffset ThroughputAt;
     }
 
     private readonly ConcurrentDictionary<string, State> states = new(StringComparer.OrdinalIgnoreCase);
@@ -102,8 +132,63 @@ public sealed class IpReliability
         return (int)Math.Round(Math.Clamp(penalty, 0, MaxPenaltyMs));
     }
 
-    /// <summary>综合得分：延迟 + 稳定性惩罚。越小越好。</summary>
-    public int Score(IPAddress address, int latencyMs) => latencyMs + GetPenaltyMs(address);
+    /// <summary>综合得分：延迟 + 稳定性惩罚 + 慢速惩罚。越小越好。</summary>
+    public int Score(IPAddress address, int latencyMs)
+        => latencyMs + GetPenaltyMs(address) + GetThroughputPenaltyMs(address);
+
+    /// <summary>
+    /// 记录一次实际传输的吞吐（KB/s）。只在「这条连接确实传了足够数据」时调用：
+    /// 客户端刚连上就关掉的小样本会把节点误判成慢速。
+    /// </summary>
+    public void RecordThroughput(IPAddress address, double kbps)
+    {
+        if (kbps <= 0 || double.IsNaN(kbps) || double.IsInfinity(kbps))
+        {
+            return;
+        }
+
+        var state = states.GetOrAdd(address.ToString(), _ => new State());
+        lock (state)
+        {
+            // 首个样本直接取观测值：新节点没历史，用中性初值会把「1 KB/s」稀释成「看起来还行」。
+            state.ThroughputKbps = state.ThroughputKbps <= 0
+                ? kbps
+                : (state.ThroughputKbps * (1 - ThroughputAlpha)) + (kbps * ThroughputAlpha);
+            state.ThroughputAt = DateTimeOffset.UtcNow;
+        }
+    }
+
+    /// <summary>慢速折算的延迟惩罚。没观测过、或观测已过期的不罚。</summary>
+    public int GetThroughputPenaltyMs(IPAddress address)
+    {
+        if (!states.TryGetValue(address.ToString(), out var state))
+        {
+            return 0;
+        }
+
+        double kbps;
+        DateTimeOffset at;
+        lock (state)
+        {
+            kbps = state.ThroughputKbps;
+            at = state.ThroughputAt;
+        }
+
+        if (kbps <= 0 || DateTimeOffset.UtcNow - at > ThroughputTtl)
+        {
+            return 0;
+        }
+
+        foreach (var (belowKbps, penaltyMs) in ThroughputTiers)
+        {
+            if (kbps < belowKbps)
+            {
+                return penaltyMs;
+            }
+        }
+
+        return 0;
+    }
 
     public void Clear() => states.Clear();
 
