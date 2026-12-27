@@ -83,10 +83,13 @@ $payload = @{
     tag_name   = $tag
     name       = "Tongtu $version"
     body       = $body
-    draft      = [bool]$Draft
+    # 先建成草稿：附件逐个传完再转公开。曾经因为第 8 个附件被断流中断，
+    # 脚本直接中止而 Release 已经公开可见，附件停在 7/12；草稿态下同样的失败
+    # 对外不可见，重跑一次即可覆盖。
+    draft      = $true
     prerelease = [bool]$Prerelease
 } | ConvertTo-Json -Depth 5
-Write-Host "[1/2] 创建 Release $tag"
+Write-Host "[1/3] 创建草稿 Release $tag"
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases" -Headers $headers -Method Post -Body $payload -ContentType "application/json"
 $releaseId = $release.id
 
@@ -94,19 +97,44 @@ $releaseId = $release.id
 $assets = Get-ChildItem $dist -File | Where-Object {
     $_.Name -match '\.(zip|tar\.gz)$' -or $_.Name -in @("SHA256SUMS.txt", "release-manifest.json")
 }
-Write-Host "[2/2] 上传 $($assets.Count) 个附件"
+Write-Host "[2/3] 上传 $($assets.Count) 个附件"
+$failed = @()
 foreach ($a in $assets) {
-    Write-Host "  -> $($a.Name) ($([math]::Round($a.Length/1MB,1)) MB)"
     $uri = "https://uploads.github.com/repos/$owner/$repo/releases/$releaseId/assets?name=$([uri]::EscapeDataString($a.Name))"
     $ctype = if ($a.Extension -eq ".gz") { "application/gzip" }
              elseif ($a.Extension -eq ".zip") { "application/zip" }
              elseif ($a.Name -eq "release-manifest.json") { "application/json" }
              else { "text/plain" }
-    Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -InFile $a.FullName -ContentType $ctype -TimeoutSec 600 | Out-Null
+
+    # 单件重试：大文件（通用包 467 MB）在国内链路上一次传完的概率不高，
+    # 断流属于常态而非异常；每件最多 4 次、退避 5/15/30 秒。
+    $ok = $false
+    for ($attempt = 1; $attempt -le 4 -and -not $ok; $attempt++) {
+        try {
+            Write-Host "  -> $($a.Name) ($([math]::Round($a.Length/1MB,1)) MB) 第 $attempt 次"
+            Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -InFile $a.FullName -ContentType $ctype -TimeoutSec 3600 | Out-Null
+            $ok = $true
+        }
+        catch {
+            Write-Host "     失败：$($_.Exception.Message)"
+            if ($attempt -lt 4) { Start-Sleep -Seconds (5 * $attempt * $attempt) }
+        }
+    }
+
+    if (-not $ok) { $failed += $a.Name }
 }
 
-# 3. 同步说明正文（复用已有 Release 时也刷新）
-$patch = @{ body = $body } | ConvertTo-Json -Depth 5
+if ($failed.Count -gt 0) {
+    # 关键：不转公开，避免外部看到一个附件不全的 Release。草稿会留在仓库里，
+    # 修好网络后重跑本脚本即可（脚本会先删掉同名草稿再重建）。
+    Write-Host "上传未完成：$($failed -join ', ')"
+    Write-Host "Release 保持草稿态（$($release.html_url)），未对外公开；重跑本脚本重试。"
+    exit 2
+}
+
+# 3. 附件齐了再转公开，并同步说明正文
+Write-Host "[3/3] 附件齐全，转为公开"
+$patch = @{ body = $body; draft = [bool]$Draft } | ConvertTo-Json -Depth 5
 Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/$releaseId" -Headers $headers -Method Patch -Body $patch -ContentType "application/json" | Out-Null
 
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/$releaseId" -Headers $headers

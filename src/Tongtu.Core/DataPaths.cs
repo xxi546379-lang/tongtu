@@ -15,6 +15,9 @@ public sealed class DataPaths
 
     public string IpCachePath => Path.Combine(Root, "ip-cache.json");
 
+    /// <summary>IP 稳定性评分落盘位置。跨进程复用，避免每次启动都重新踩一遍已知坏节点。</summary>
+    public string IpReliabilityPath => Path.Combine(Root, "ip-reliability.json");
+
     public DataPaths(string? root = null)
     {
         var envHome = Environment.GetEnvironmentVariable("TONGTU_HOME");

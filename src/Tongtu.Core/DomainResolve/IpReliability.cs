@@ -106,4 +106,63 @@ public sealed class IpReliability
     public int Score(IPAddress address, int latencyMs) => latencyMs + GetPenaltyMs(address);
 
     public void Clear() => states.Clear();
+
+    /// <summary>当前样本条数，用于落盘前的「有没有东西可存」判断。</summary>
+    public int Count => states.Count;
+
+    /// <summary>
+    /// 导出当前评分（地址文本 → 成功率 / 样本数），供落盘复用。
+    /// 只读快照：导出期间新写入的样本不影响本次结果。
+    /// </summary>
+    public IReadOnlyList<(string Address, double SuccessRate, int Samples)> Export()
+    {
+        var list = new List<(string, double, int)>(states.Count);
+        foreach (var pair in states)
+        {
+            double rate;
+            int samples;
+            lock (pair.Value)
+            {
+                rate = pair.Value.SuccessRate;
+                samples = pair.Value.Samples;
+            }
+
+            if (samples <= 0)
+            {
+                continue;
+            }
+
+            list.Add((pair.Key, rate, samples));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// 载入历史评分，返回真正接受的条数。
+    /// 逐条校验：地址必须能被解析、成功率截断到 [0,1]、样本数必须为正——
+    /// 落盘文件是可被用户手改的，坏数据不能污染选路。
+    /// </summary>
+    public int Import(IEnumerable<(string Address, double SuccessRate, int Samples)> entries)
+    {
+        var accepted = 0;
+        foreach (var (addressText, rate, samples) in entries)
+        {
+            if (samples <= 0 || !IPAddress.TryParse(addressText, out var address))
+            {
+                continue;
+            }
+
+            var state = states.GetOrAdd(address.ToString(), _ => new State());
+            lock (state)
+            {
+                state.SuccessRate = Math.Clamp(rate, 0d, 1d);
+                state.Samples = samples;
+            }
+
+            accepted++;
+        }
+
+        return accepted;
+    }
 }

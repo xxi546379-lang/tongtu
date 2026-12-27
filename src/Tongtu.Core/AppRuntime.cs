@@ -73,6 +73,12 @@ public sealed class AppRuntime : IAsyncDisposable
 
     private Timer? bundleTimer;
 
+    /// <summary>评分上次落盘时间，用于节流（巡检每轮都回调，不能每轮都写盘）。</summary>
+    private DateTimeOffset reliabilitySavedAt = DateTimeOffset.MinValue;
+
+    /// <summary>启动时从磁盘恢复的评分数，供 StartProxyAsync 在日志通道就绪后补打一条。</summary>
+    private readonly int reliabilityRestored;
+
     /// <summary>Runtime 层释放幂等标记：1 表示释放序列已进入，重复 DisposeAsync 直接返回。</summary>
     private int disposed;
 
@@ -116,6 +122,17 @@ public sealed class AppRuntime : IAsyncDisposable
 
         Rules = new DomainRuleTable(options.RouteRules);
         Reliability = new IpReliability();
+        // 评分跨进程复用：进程刚起时没有历史，选路只能按 DNS 顺序挨个试，
+        // 撞上死边缘就要等满探测超时（实测 objects.githubusercontent.com 首轮 15 秒）。
+        // 载入失败只当没有历史，不影响启动。
+        var restored = IpReliabilityStore.Load(Paths.IpReliabilityPath, Reliability, DateTimeOffset.Now);
+        reliabilityRestored = restored;
+        if (restored > 0)
+        {
+            // 构造阶段的日志还没有文件订阅者（LogFile 在界面初始化时才挂上），
+            // 所以这里只是给 CLI/控制台看；界面用户看到的是 StartProxyAsync 里的那一条。
+            Log.Info($"已载入 IP 稳定性历史：{restored} 条（{Paths.IpReliabilityPath}）");
+        }
 
         doh = new DohDnsClient(options.DohServers);
         Resolver = new DomainResolver(doh, new PlainDnsClient(options.FallbackDns), Log, Paths.IpCachePath);
@@ -195,6 +212,37 @@ public sealed class AppRuntime : IAsyncDisposable
 
             ConnectServer.OfferValidated(result.Host, address, score);
         }
+
+        MaybePersistReliability();
+    }
+
+    /// <summary>
+    /// 评分落盘：最多每 10 分钟写一次。
+    /// 巡检 2 分钟一轮，每轮都写会让数据目录每秒都在被动；只在退出时写又会被「强制结束」吞掉
+    /// （本机实测频繁 Stop-Process，退出钩子经常跑不到），所以用「节流 + 定时」两头兜。
+    /// </summary>
+    private void MaybePersistReliability()
+    {
+        var now = DateTimeOffset.Now;
+        if (now - reliabilitySavedAt < TimeSpan.FromMinutes(10))
+        {
+            return;
+        }
+
+        reliabilitySavedAt = now;
+        if (Reliability.Count == 0)
+        {
+            return;
+        }
+
+        if (!IpReliabilityStore.Save(Paths.IpReliabilityPath, Reliability, now))
+        {
+            Log.Warn($"IP 稳定性历史保存失败（{Paths.IpReliabilityPath}），下次启动将没有历史可用");
+        }
+        else
+        {
+            Log.Detail($"IP 稳定性历史已保存：{Reliability.Count} 条");
+        }
     }
 
     public static AppRuntime Create(string? configPath = null) => new(ConfigLoader.Load(configPath));
@@ -217,6 +265,12 @@ public sealed class AppRuntime : IAsyncDisposable
             if (Certs.LastStoreCleanupMessage is { } cleanup)
             {
                 Log.Info(cleanup);
+            }
+
+            // 构造阶段的载入结论在这里补一条：此时文件日志通道已接上，用户能在日志里看到「有历史可用」。
+            if (reliabilityRestored > 0)
+            {
+                Log.Info($"IP 稳定性历史已载入：{reliabilityRestored} 条，首轮选路先按历史排序（超过 7 天自动作废）");
             }
         }
         catch (Exception ex)
@@ -588,6 +642,12 @@ public sealed class AppRuntime : IAsyncDisposable
             bundleTimer = null;
             Network.Changed -= OnNetworkChanged;
             Network.Dispose();
+            // 正常退出要留最后一次历史：节流可能刚好压着没写，退出后重启就会退回到「没有历史」。
+            if (Reliability.Count > 0)
+            {
+                IpReliabilityStore.Save(Paths.IpReliabilityPath, Reliability, DateTimeOffset.Now);
+                reliabilitySavedAt = DateTimeOffset.Now;
+            }
             // 逐项释放并各自吞异常：任何一项失败都不能让后面的监听漏停。
             await StopStepAsync("巡检", () => Inspection.DisposeAsync().AsTask());
             await StopStepAsync("CONNECT 代理", () => ConnectServer.DisposeAsync().AsTask());
