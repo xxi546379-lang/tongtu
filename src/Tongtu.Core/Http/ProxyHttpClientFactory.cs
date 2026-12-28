@@ -27,6 +27,12 @@ public sealed class ProxyHttpClientFactory : IDisposable
 
     public int Count => invokers.Count;
 
+    /// <summary>
+    /// 上游连接器：协议升级（WebSocket）要自己做"连上游 → 写握手 → 双向拷贝"，
+    /// 不能走 HttpMessageInvoker（它不暴露 101 之后的裸流）。
+    /// </summary>
+    public UpstreamConnector Connector => connector;
+
     private bool disposed;
 
     /// <summary>停止/释放时主动回收全部连接池：否则池中 SocketsHttpHandler 的套接字与句柄残留到进程结束。</summary>

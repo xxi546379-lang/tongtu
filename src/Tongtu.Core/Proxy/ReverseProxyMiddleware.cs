@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
@@ -33,6 +35,13 @@ public sealed class ReverseProxyMiddleware
     /// </summary>
     private static readonly TimeSpan UpgradeReportWindow = TimeSpan.FromSeconds(60);
     private readonly AbortReportThrottle upgradeReports = new(UpgradeReportWindow);
+
+    /// <summary>
+    /// 升级直通成功也要能看见，但不能每 40 秒一条：每个窗口只留一条 INFO，
+    /// 其余走 DEBUG（DEBUG 不落盘，只是界面日志页可见）。
+    /// </summary>
+    private static readonly TimeSpan UpgradeSuccessReportWindow = TimeSpan.FromMinutes(5);
+    private readonly AbortReportThrottle upgradeSuccessReports = new(UpgradeSuccessReportWindow);
 
     public ReverseProxyMiddleware(
         IHttpForwarder forwarder,
@@ -136,29 +145,15 @@ public sealed class ReverseProxyMiddleware
             return;
         }
 
-        // 协议升级（WebSocket 等）反代转发不了：YARP 的默认 transformer 会把 hop-by-hop 头
-        // （Connection / Upgrade）去掉，上游收不到升级请求就不会回 101，这一路只能挂在
-        // ActivityTimeout 上干等 30~40 秒。实测 github.com 的实时更新
-        // （alive.github.com/_sockets/…）每 40 秒重连一次、永远失败，日志被反复刷同一行。
-        // 这里直接快速失败：前端立刻走自己的降级逻辑，不占着连接等超时。
-        // 真要 WebSocket，走 CONNECT 隧道端口即可（那边是字节流直通，不解析协议）。
+        // 协议升级（WebSocket 等）：YARP 的默认 transformer 会把 hop-by-hop 头
+        // （Connection / Upgrade）去掉，上游收不到升级请求就不会回 101，
+        // 这一路只能挂在 ActivityTimeout 上干等 30~40 秒。实测 github.com 的实时更新
+        // （alive.github.com/_sockets/…）每 40 秒重连一次、永远失败。
+        // 所以这里自己直通：连上游 → 原样写握手 → 读到 101 就用 IHttpUpgradeFeature
+        // 把客户端裸流和上游裸流对接（直连实测 140.82.112.26 返回 101 Switching Protocols）。
         if (context.Request.Headers.TryGetValue("Upgrade", out var upgrade) && !string.IsNullOrWhiteSpace(upgrade))
         {
-            if (upgradeReports.TryReport(out var suppressedUpgrades))
-            {
-                var tail = suppressedUpgrades > 0
-                    ? $"（过去 {UpgradeReportWindow.TotalSeconds:0} 秒另有 {suppressedUpgrades} 次未逐条记录）"
-                    : string.Empty;
-                log.ConnectFail(
-                    $"反向代理不支持协议升级，已快速拒绝：{host}{context.Request.Path}（Upgrade: {upgrade}）{tail}；" +
-                    $"需要 WebSocket 的站点请走 CONNECT 端口 {options.ConnectProxyPort}");
-            }
-
-            context.Response.Headers.Connection = "close";
-            await WriteErrorAsync(
-                context,
-                StatusCodes.Status501NotImplemented,
-                $"反向代理不转发协议升级（Upgrade: {upgrade}）；需要 WebSocket 的站点请改用 CONNECT 正向代理端口 {options.ConnectProxyPort}。");
+            await ProxyUpgradeAsync(context, host, config, upgrade.ToString()).ConfigureAwait(false);
             return;
         }
 
@@ -227,6 +222,282 @@ public sealed class ReverseProxyMiddleware
                 await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"代理失败：{error} {feature?.Exception?.Message}");
             }
         }
+    }
+
+    /// <summary>
+    /// 协议升级（WebSocket）直通。
+    ///
+    /// 为什么要自己写：YARP 的 <c>HttpTransformer.Default</c> 按 hop-by-hop 规则会去掉
+    /// <c>Connection: Upgrade</c> 与 <c>Upgrade: websocket</c>，上游于是把它当普通 GET 处理、
+    /// 永远不回 101，请求只能挂在 ActivityTimeout（30~40 秒）上。实测 GitHub 的实时更新
+    /// （<c>alive.github.com/_sockets/…</c>）就是这样每 40 秒重连一次、永远失败。
+    ///
+    /// 做法：自己连上游（TLS 由 <see cref="UpstreamConnector"/> 负责，证书照常校验）、
+    /// 原样写握手请求、读到 <c>101 Switching Protocols</c> 后用 Kestrel 的
+    /// <see cref="IHttpUpgradeFeature"/> 拿到客户端裸流，两边对拷。
+    ///
+    /// 限制：Kestrel 不支持 RFC 8441（HTTP/2 上的扩展 CONNECT），所以 HTTP/2 客户端拿不到
+    /// 可升级的流，仍按 501 快速失败——这种情况浏览器会自己换 HTTP/1.1 重试。
+    /// </summary>
+    private async Task ProxyUpgradeAsync(HttpContext context, string host, RouteRule config, string upgrade)
+    {
+        if (context.Features.Get<IHttpUpgradeFeature>() is not { IsUpgradableRequest: true } upgradeFeature
+            || !HttpMethods.IsGet(context.Request.Method))
+        {
+            ReportUpgradeRejected(host, context.Request.Path, upgrade, "客户端连接不是可升级的 HTTP/1.1 请求");
+            await WriteErrorAsync(
+                context,
+                StatusCodes.Status501NotImplemented,
+                $"当前连接不支持协议升级（{upgrade}）；请让客户端用 HTTP/1.1 发起，或改用 CONNECT 正向代理端口 {options.ConnectProxyPort}。");
+            return;
+        }
+
+        // hosts 接管只落在 443/80；升级的目标一律按 443 上的 TLS 上游处理
+        // （80 上发 WebSocket 的站点极少，且现代浏览器对非 TLS 页面才会这样）。
+        const int upstreamPort = 443;
+        Stream upstream;
+        try
+        {
+            upstream = await clients.Connector.ConnectAsync(host, upstreamPort, config, useTls: true, context.RequestAborted)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            ReportUpgradeRejected(host, context.Request.Path, upgrade, $"上游连接失败：{DescribeException(ex)}");
+            await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"协议升级失败：连不上上游 {host}（{DescribeException(ex)}）");
+            return;
+        }
+
+        var upstreamOwned = true;
+        try
+        {
+            var head = BuildUpgradeRequestHead(context, host, upgrade);
+            await upstream.WriteAsync(Encoding.ASCII.GetBytes(head), context.RequestAborted).ConfigureAwait(false);
+            await upstream.FlushAsync(context.RequestAborted).ConfigureAwait(false);
+
+            var (status, responseHead) = await ReadUpstreamUpgradeResponseAsync(upstream, context.RequestAborted)
+                .ConfigureAwait(false);
+            if (status != StatusCodes.Status101SwitchingProtocols)
+            {
+                ReportUpgradeRejected(host, context.Request.Path, upgrade, $"上游回 {status}，不是 101");
+                await WriteErrorAsync(
+                    context,
+                    StatusCodes.Status502BadGateway,
+                    $"协议升级失败：上游 {host} 返回 {status}，未同意升级到 {upgrade}。");
+                return;
+            }
+
+            // Kestrel 收到 101 + 这些头之后才会把连接交给裸流；头由我们原样带过去
+            // （Sec-WebSocket-Accept 等都在里面）。
+            context.Response.StatusCode = StatusCodes.Status101SwitchingProtocols;
+            foreach (var (name, value) in responseHead)
+            {
+                context.Response.Headers[name] = value;
+            }
+
+            Stream client;
+            try
+            {
+                client = await upgradeFeature.UpgradeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ReportUpgradeRejected(host, context.Request.Path, upgrade, $"客户端升级失败：{DescribeException(ex)}");
+                return;
+            }
+
+            if (upgradeSuccessReports.TryReport(out _))
+            {
+                log.Info($"反向代理协议升级已直通：{host}{context.Request.Path}（{upgrade}）");
+            }
+            else
+            {
+                log.Detail($"反向代理协议升级已直通：{host}{context.Request.Path}（{upgrade}）");
+            }
+            upstreamOwned = false;
+            await RelayUpgradeAsync(client, upstream, host, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        {
+            // 浏览器关闭页面/切换站点属正常结束
+        }
+        catch (Exception ex)
+        {
+            ReportUpgradeRejected(host, context.Request.Path, upgrade, DescribeException(ex));
+            if (!context.Response.HasStarted)
+            {
+                await WriteErrorAsync(context, StatusCodes.Status502BadGateway, $"协议升级失败：{DescribeException(ex)}");
+            }
+        }
+        finally
+        {
+            if (upstreamOwned)
+            {
+                await upstream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>按 HTTP/1.1 语义重建升级请求头：跳过 hop-by-hop 与 Host，其余原样带上。</summary>
+    internal static string BuildUpgradeRequestHead(HttpContext context, string host, string upgrade)
+    {
+        var request = context.Request;
+        var target = request.Path.HasValue ? request.Path.Value! : "/";
+        if (request.QueryString.HasValue)
+        {
+            target += request.QueryString.Value;
+        }
+
+        var builder = new StringBuilder(512);
+        builder.Append("GET ").Append(target).Append(" HTTP/1.1\r\n");
+        builder.Append("Host: ").Append(host).Append("\r\n");
+        foreach (var header in request.Headers)
+        {
+            if (IsHopByHopHeader(header.Key) || header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (var value in header.Value)
+            {
+                if (value is null)
+                {
+                    continue;
+                }
+
+                // 头值里的 CR/LF 会在上游拼成一条新头（请求走私），一律剔除。
+                builder.Append(header.Key).Append(": ").Append(value.Replace("\r", string.Empty).Replace("\n", string.Empty)).Append("\r\n");
+            }
+        }
+
+        builder.Append("Connection: Upgrade\r\n");
+        builder.Append("Upgrade: ").Append(upgrade).Append("\r\n\r\n");
+        return builder.ToString();
+    }
+
+    internal static bool IsHopByHopHeader(string name)
+        => name.Equals("Connection", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Proxy-Authenticate", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TE", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Trailer", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 读上游的升级响应头（101 之后就是裸流，必须在字节这一层收住）。
+    /// 只读到空行为止，超过 16 KB 视为畸形响应。
+    /// </summary>
+    private static async Task<(int Status, List<(string Name, string Value)> Headers)> ReadUpstreamUpgradeResponseAsync(
+        Stream upstream,
+        CancellationToken cancellationToken)
+    {
+        const int maxHeadBytes = 16 * 1024;
+        var buffer = new byte[1];
+        var sb = new StringBuilder(512);
+        var status = 0;
+        var headers = new List<(string, string)>();
+
+        while (sb.Length < maxHeadBytes)
+        {
+            var read = await upstream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            var ch = (char)buffer[0];
+            if (ch == '\n')
+            {
+                var line = sb.ToString().TrimEnd('\r');
+                sb.Clear();
+                if (line.Length == 0)
+                {
+                    break;
+                }
+
+                if (status == 0 && line.StartsWith("HTTP/", StringComparison.Ordinal))
+                {
+                    var parts = line.Split(' ', 3);
+                    status = parts.Length >= 2 && int.TryParse(parts[1], out var code) ? code : 0;
+                    continue;
+                }
+
+                var colon = line.IndexOf(':');
+                if (colon > 0)
+                {
+                    headers.Add((line[..colon].Trim(), line[(colon + 1)..].Trim()));
+                }
+
+                continue;
+            }
+
+            sb.Append(ch);
+        }
+
+        return (status, headers);
+    }
+
+    /// <summary>双向对拷，并把字节数记进流量表（升级之后不走 Response.Body，计数要自己做）。</summary>
+    private static async Task RelayUpgradeAsync(Stream client, Stream upstream, string host, CancellationToken cancellationToken)
+    {
+        var clientToUpstream = CopyUpgradeAsync(client, upstream, upload: true, host, cancellationToken);
+        var upstreamToClient = CopyUpgradeAsync(upstream, client, upload: false, host, cancellationToken);
+        await Task.WhenAll(clientToUpstream, upstreamToClient).ConfigureAwait(false);
+    }
+
+    private static async Task CopyUpgradeAsync(Stream from, Stream to, bool upload, string host, CancellationToken cancellationToken)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (true)
+            {
+                var read = await from.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                await to.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                await to.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+                if (upload)
+                {
+                    TrafficMeter.Shared.AddUpload(read);
+                    HostTrafficTable.Shared.AddUpload(host, read);
+                }
+                else
+                {
+                    TrafficMeter.Shared.AddDownload(read);
+                    HostTrafficTable.Shared.AddDownload(host, read);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            // 任一侧断开就收工：WebSocket 关闭、页面刷新都走这里，不算故障
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    /// <summary>升级失败/被拒的日志：60 秒窗口合并，避免页面反复重连刷屏。</summary>
+    private void ReportUpgradeRejected(string host, PathString path, string upgrade, string reason)
+    {
+        if (!upgradeReports.TryReport(out var suppressed))
+        {
+            return;
+        }
+
+        var tail = suppressed > 0
+            ? $"（过去 {UpgradeReportWindow.TotalSeconds:0} 秒另有 {suppressed} 次未逐条记录）"
+            : string.Empty;
+        log.ConnectFail($"反向代理协议升级未建立：{host}{path}（{upgrade}）—— {reason}{tail}");
     }
 
     /// <summary>
