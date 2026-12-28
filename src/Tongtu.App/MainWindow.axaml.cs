@@ -277,7 +277,9 @@ public partial class MainWindow : Window
 
     // ---------- 日志跟随 ----------
 
-    private ScrollViewer? FindLogScrollViewer() => LogScroll;
+    // 日志列表已经是 ListBox（虚拟化），滚动跟随要拿它内部模板里的 ScrollViewer。
+    private ScrollViewer? FindLogScrollViewer()
+        => LogList.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
 
     // 日志改成按级别着色的列表后，"新增一行"从 Text 变更变成集合变更，跟随逻辑挂到集合上。
     private void OnLogLinesChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)

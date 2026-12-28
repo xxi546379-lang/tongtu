@@ -596,35 +596,61 @@
           </Grid>
 
           <Border Grid.Row="2" Classes="card" Padding="12,10">
-            <ScrollViewer x:Name="LogScroll" VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled">
-              <ItemsControl ItemsSource="{Binding LogLines}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate>
-                    <Border Classes="logrow"
-                            Classes.warn="{Binding IsWarn}"
-                            Classes.error="{Binding IsError}"
-                            Classes.fatal="{Binding IsFatal}"
-                            Padding="8,3" CornerRadius="4">
-                      <Grid ColumnDefinitions="60,52,*">
-                        <TextBlock Grid.Column="0" Text="{Binding Time}" Classes="logline"
-                                   Classes.debug="{Binding IsDebug}" Foreground="{DynamicResource Ink3}" />
-                        <TextBlock Grid.Column="1" Text="{Binding Level}" Classes="logline"
-                                   Classes.debug="{Binding IsDebug}"
-                                   Classes.warn="{Binding IsWarn}"
-                                   Classes.error="{Binding IsError}"
-                                   Classes.fatal="{Binding IsFatal}" />
-                        <TextBlock Grid.Column="2" Text="{Binding Message}" Classes="logline"
-                                   Classes.debug="{Binding IsDebug}"
-                                   Classes.warn="{Binding IsWarn}"
-                                   Classes.error="{Binding IsError}"
-                                   Classes.fatal="{Binding IsFatal}" />
-                      </Grid>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
+            <!-- 日志列表改 ListBox：它的 ItemsPanel 是虚拟化面板，只实例化可见的十几行。
+                 原来是 ScrollViewer + ItemsControl，1200 行上限时每行 5 个控件（约 6000 个）
+                 会全部建出来并参与布局，日志越积越多、滚动越重。 -->
+            <!-- 不设 SelectionMode：Avalonia 的 ListBox 没有「None」，而容器的自定义模板
+                 不带选中/悬停视觉，选中状态对日志页没有可见影响。 -->
+            <ListBox x:Name="LogList"
+                     ItemsSource="{Binding LogLines}"
+                     Background="Transparent"
+                     BorderThickness="0"
+                     Padding="0"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto">
+              <ListBox.Styles>
+                <!-- 日志行不需要选中/悬停底色：容器只负责呈现内容，
+                     级别底色由行内 Border 的 logrow/warn/error/fatal 控制。 -->
+                <Style Selector="ListBoxItem">
+                  <Setter Property="Padding" Value="0" />
+                  <Setter Property="MinHeight" Value="0" />
+                  <Setter Property="Background" Value="Transparent" />
+                  <Setter Property="Focusable" Value="False" />
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                  <Setter Property="Template">
+                    <ControlTemplate>
+                      <ContentPresenter Content="{TemplateBinding Content}"
+                                        ContentTemplate="{TemplateBinding ContentTemplate}"
+                                        HorizontalContentAlignment="Stretch" />
+                    </ControlTemplate>
+                  </Setter>
+                </Style>
+              </ListBox.Styles>
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <Border Classes="logrow"
+                          Classes.warn="{Binding IsWarn}"
+                          Classes.error="{Binding IsError}"
+                          Classes.fatal="{Binding IsFatal}"
+                          Padding="8,3" CornerRadius="4">
+                    <Grid ColumnDefinitions="60,52,*">
+                      <TextBlock Grid.Column="0" Text="{Binding Time}" Classes="logline"
+                                 Classes.debug="{Binding IsDebug}" Foreground="{DynamicResource Ink3}" />
+                      <TextBlock Grid.Column="1" Text="{Binding Level}" Classes="logline"
+                                 Classes.debug="{Binding IsDebug}"
+                                 Classes.warn="{Binding IsWarn}"
+                                 Classes.error="{Binding IsError}"
+                                 Classes.fatal="{Binding IsFatal}" />
+                      <TextBlock Grid.Column="2" Text="{Binding Message}" Classes="logline"
+                                 Classes.debug="{Binding IsDebug}"
+                                 Classes.warn="{Binding IsWarn}"
+                                 Classes.error="{Binding IsError}"
+                                 Classes.fatal="{Binding IsFatal}" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
           </Border>
         </Grid>
 
