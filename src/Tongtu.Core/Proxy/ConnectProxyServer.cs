@@ -1,4 +1,5 @@
 using Tongtu.Core.Traffic;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
@@ -69,6 +70,18 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// <summary>同时处理的客户端上限，超出的直接断开，避免慢连接把句柄吃光。</summary>
     private const int MaxConcurrentClients = 512;
 
+    /// <summary>
+    /// 选路缓存 / 选路闸门的条目上限。键是客户端 CONNECT 的 host（外部输入）：
+    /// 代理端口开着多久，被扫过的随机域名就可能有多少。原实现只增不减——
+    /// 过期条目要等同一个 key 再来访问才删，selectionGates 干脆永远不删，
+    /// 长跑进程的这两本字典会一路爬。封顶后按「先用过期、再按最久未用」回收。
+    /// </summary>
+    private const int MaxValidatedTargets = 512;
+    private const int MaxSelectionGates = 512;
+
+    /// <summary>闸门闲置这么久且无人持有时可以回收（选路缓存本身只有 2 分钟）。</summary>
+    private static readonly TimeSpan GateIdleEvictAfter = TimeSpan.FromMinutes(10);
+
     private readonly TongtuOptions options;
     private readonly DomainRuleTable rules;
     private readonly DomainResolver resolver;
@@ -92,7 +105,21 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// 直接把上游打进黑洞（实测单条隧道由 0.6s 退化到 6s+ 全灭）。
     /// 后到的连接等闸门放开后直接命中刚写好的 2 分钟选路缓存。
     /// </summary>
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> selectionGates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, GateEntry> selectionGates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>闸门回收的空转计数：每 64 次取用才查一次总数，避免每次连接都读 Count（要取全部分段锁）。</summary>
+    private int gateTrimTicks;
+
+    /// <summary>
+    /// 选路闸门 + 最近使用时间。时间只用于回收：条目被回收后并发方可能拿到两把不同的闸门，
+    /// 最坏退化成同一域名有两条连接同时选路（少合并一次预验），不影响正确性。
+    /// </summary>
+    private sealed class GateEntry
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+
+        public long LastUsedTicks = Environment.TickCount64;
+    }
     private CancellationTokenSource? cts;
 
     /// <summary>
@@ -1102,8 +1129,9 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             return hit;
         }
 
-        var gate = selectionGates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
-        return await WithGateAsync(gate, cancellationToken, SelectBodyAsync).ConfigureAwait(false);
+        var gateEntry = selectionGates.GetOrAdd(key, static _ => new GateEntry());
+        NoteGateUsed(gateEntry);
+        return await WithGateAsync(gateEntry.Gate, cancellationToken, SelectBodyAsync).ConfigureAwait(false);
 
         async Task<IPAddress?> SelectBodyAsync()
         {
@@ -1143,6 +1171,106 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             {
                 gate.Release();
             }
+        }
+    }
+
+    /// <summary>
+    /// 记录闸门最近使用时间，并按需回收。回收只移除字典条目、不 Dispose 闸门：
+    /// 条目被移除时可能仍有连接在 WaitAsync 上排队，Dispose 会把那个等待者打成
+    /// ObjectDisposedException（表现为一次莫名其妙的连接失败）。SemaphoreSlim 不 Dispose
+    /// 只是晚一点被 GC 回收，它不持有句柄（WaitHandle 是惰性创建的，这里只用 WaitAsync）。
+    /// </summary>
+    private void NoteGateUsed(GateEntry gate)
+    {
+        Volatile.Write(ref gate.LastUsedTicks, Environment.TickCount64);
+        if (Interlocked.Increment(ref gateTrimTicks) % 64 != 0)
+        {
+            return;
+        }
+
+        TrimSelectionGates();
+    }
+
+    /// <summary>闸门条目封顶：先回收「闲置足够久且无人持有」的，仍超限再按最久未用淘汰。</summary>
+    private void TrimSelectionGates()
+    {
+        if (selectionGates.Count <= MaxSelectionGates)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var idleLimit = (long)GateIdleEvictAfter.TotalMilliseconds;
+        foreach (var pair in selectionGates)
+        {
+            if (selectionGates.Count <= MaxSelectionGates)
+            {
+                return;
+            }
+
+            if (now - Volatile.Read(ref pair.Value.LastUsedTicks) < idleLimit
+                || pair.Value.Gate.CurrentCount == 0)
+            {
+                continue;
+            }
+
+            selectionGates.TryRemove(pair.Key, out _);
+        }
+
+        if (selectionGates.Count <= MaxSelectionGates)
+        {
+            return;
+        }
+
+        // 短时间内被扫进大量陌生域名时（都还没到闲置线）按最久未用淘汰。
+        // CurrentCount==0 的闸门说明正有人持着，跳过；否则会让持有者 Release 时抛 SemaphoreFullException。
+        var excess = selectionGates.Count - MaxSelectionGates;
+        foreach (var pair in selectionGates
+                     .OrderBy(pair => Volatile.Read(ref pair.Value.LastUsedTicks))
+                     .Take(excess))
+        {
+            if (pair.Value.Gate.CurrentCount == 0)
+            {
+                continue;
+            }
+
+            selectionGates.TryRemove(pair.Key, out _);
+        }
+    }
+
+    /// <summary>选路缓存条目封顶：先清过期项，仍超限再淘汰最早到期的。</summary>
+    private void TrimValidatedTargets()
+    {
+        if (validatedTargets.Count <= MaxValidatedTargets)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var pair in validatedTargets)
+        {
+            if (validatedTargets.Count <= MaxValidatedTargets)
+            {
+                return;
+            }
+
+            if (pair.Value.Expires <= now)
+            {
+                validatedTargets.TryRemove(pair.Key, out _);
+            }
+        }
+
+        if (validatedTargets.Count <= MaxValidatedTargets)
+        {
+            return;
+        }
+
+        var excess = validatedTargets.Count - MaxValidatedTargets;
+        foreach (var pair in validatedTargets
+                     .OrderBy(pair => pair.Value.Expires)
+                     .Take(excess))
+        {
+            validatedTargets.TryRemove(pair.Key, out _);
         }
     }
 
@@ -1244,6 +1372,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             // 同样写进选路缓存：否则 SSH 每次连接都把整轮解析+测速重做一遍。
             validatedTargets[key] = new CachedTarget(
                 candidates[0].Address, DateTimeOffset.UtcNow.Add(TargetCacheTtl), ScoreOf(candidates[0]));
+            TrimValidatedTargets();
             return candidates[0].Address;
         }
 
@@ -1333,6 +1462,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     candidate.Address,
                     DateTimeOffset.UtcNow.Add(TargetCacheTtl),
                     ScoreOf(candidate, (int)Math.Min(usableMs, int.MaxValue)));
+                TrimValidatedTargets();
                 return candidate.Address;
             }
 
@@ -1412,6 +1542,25 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// <summary>测试用：直接放一条已选路缓存，用于验证巡检回流的切换门槛。</summary>
     internal void SeedTargetForTest(string host, IPAddress address, int score, TimeSpan ttl, int port = 443)
         => validatedTargets[$"{host}:{port}"] = new CachedTarget(address, DateTimeOffset.UtcNow.Add(ttl), score);
+
+    /// <summary>测试用：确认选路缓存/闸门确实有上限，长跑不会被随机域名撑爆。</summary>
+    internal int ValidatedTargetsCountForTest => validatedTargets.Count;
+
+    internal int SelectionGatesCountForTest => selectionGates.Count;
+
+    /// <summary>测试用：塞一个「已经闲置 10 分钟」的闸门，不必真的等。</summary>
+    internal void SeedIdleGateForTest(string key)
+    {
+        var entry = selectionGates.GetOrAdd(key, static _ => new GateEntry());
+        Volatile.Write(ref entry.LastUsedTicks, Environment.TickCount64 - 10 * 60 * 1000);
+    }
+
+    /// <summary>测试用：主动跑一次回收，不必等 64 次取用的空转计数。</summary>
+    internal void TrimForTest()
+    {
+        TrimValidatedTargets();
+        TrimSelectionGates();
+    }
 
     /// <summary>测试用：读回当前选路缓存里的地址与分数。</summary>
     internal (IPAddress Address, int Score)? GetTargetForTest(string host, int port = 443)
@@ -1731,7 +1880,15 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         string? host = null,
         Action<long, Exception?>? onDone = null)
     {
-        var buffer = new byte[81920];
+        // 每条连接两个方向各一块 80 KB：短连接密集时，纯分配就能把 Gen0 打满。
+        // 从池里租、用完清零归还（缓冲区里可能是明文 HTTP，不给同进程的其他租用者留残留）。
+        var buffer = ArrayPool<byte>.Shared.Rent(81920);
+        // 空闲超时原来每读一次就新建一个 linked CTS（连带一个定时器），一次 100 MB 下载
+        // 就是上千次创建/注销。这里整条连接只建一次，读之前重置计时即可；
+        // 超时真触发后直接 return，取消状态不需要复位。
+        using var idleSource = idleTimeout is null
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         long total = 0;
         Exception? fault = null;
         try
@@ -1739,13 +1896,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 int read;
-                if (idleTimeout is { } timeout)
+                if (idleTimeout is { } timeout && idleSource is not null)
                 {
-                    using var readSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    readSource.CancelAfter(timeout);
+                    idleSource.CancelAfter(timeout);
                     try
                     {
-                        read = await source.ReadAsync(buffer, readSource.Token);
+                        read = await source.ReadAsync(buffer, idleSource.Token);
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -1797,6 +1953,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
         finally
         {
+            // 归还前清零：池里的块会被同进程其他代码租到，明文 HTTP 内容不该留给他们。
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
             // 总字节数与结束原因给调用方做诊断用
             onDone?.Invoke(total, fault);
         }
@@ -2077,7 +2235,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             // 选路闸门与目标缓存随进程停止一并释放：否则反复启停时旧 SemaphoreSlim 句柄残留。
             foreach (var gate in selectionGates.Values)
             {
-                gate.Dispose();
+                gate.Gate.Dispose();
             }
 
             selectionGates.Clear();

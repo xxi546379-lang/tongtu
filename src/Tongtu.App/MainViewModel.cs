@@ -26,6 +26,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly StringBuilder logBuilder = new();
     private readonly DispatcherTimer stateTimer;
     private readonly DispatcherTimer trafficTimer;
+
+    /// <summary>
+    /// 日志先入队、每 250ms 批量刷一次界面。原来每条日志都 Post 到 UI 线程并整段重建
+    /// LogText（最多 60 KB），开明细排障时一秒几十条，界面就是被这些整段复制和文本重排拖卡的。
+    /// </summary>
+    private readonly LogBatchBuffer pendingLogs = new();
+    private readonly List<LogEntry> logDrain = new(1024);
+    private readonly DispatcherTimer logTimer;
     private const int TrafficHistoryLength = 60;
     private readonly double[] uploadRates = new double[TrafficHistoryLength];
     private readonly double[] downloadRates = new double[TrafficHistoryLength];
@@ -986,6 +994,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         trafficTimer.Tick += (_, _) => SampleTraffic();
         trafficTimer.Start();
         SampleTraffic();
+
+        // 日志统一走「先攒后刷」：写日志的线程（代理热路径）只入队，界面线程每 250ms 取一批。
+        logTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        logTimer.Tick += (_, _) => FlushPendingLogs();
+        logTimer.Start();
 
         RefreshRuntimeState();
         StatusText = recovery switch
@@ -2334,11 +2347,58 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void OnLogWritten(LogEntry entry)
     {
-        Dispatcher.UIThread.Post(() =>
+        // 这里是代理热路径的回调线程：只做过滤和入队，绝不碰 UI 对象、也不做字符串拼接。
+        // 明细开关关着时直接丢，连队列都不进（原来是在 UI 线程里判断完再丢，等于白排一次队）。
+        if (!showLogDetails && entry.Level == "DEBUG")
+        {
+            return;
+        }
+
+        pendingLogs.Add(entry);
+    }
+
+    /// <summary>界面线程每 250ms 一次：把积压的日志批量追加，最后只整段重建一次 LogText。</summary>
+    private void FlushPendingLogs()
+    {
+        if (pendingLogs.PendingCount == 0)
+        {
+            return;
+        }
+
+        logDrain.Clear();
+        if (pendingLogs.Drain(logDrain) == 0)
+        {
+            return;
+        }
+
+        foreach (var entry in logDrain)
         {
             AppendLogLine(entry);
-            LogText = logBuilder.ToString();
-        });
+        }
+
+        logDrain.Clear();
+        TrimLogLines();
+        LogText = logBuilder.ToString();
+    }
+
+    /// <summary>
+    /// 着色列表超过 1200 行时一次性丢到 1000 行（低水位），而不是每来一条就 RemoveAt(0) 挪一次数组：
+    /// 后者在日志密集时每次追加都要搬移上千个引用。
+    /// </summary>
+    private void TrimLogLines()
+    {
+        const int maxLines = 1200;
+        const int lowWatermark = 1000;
+        if (LogLines.Count <= maxLines)
+        {
+            return;
+        }
+
+        var drop = LogLines.Count - lowWatermark;
+        for (var i = 0; i < drop; i++)
+        {
+            LogLines.RemoveAt(0);
+        }
     }
 
     // ===== 日志与反馈 =====
@@ -2382,6 +2442,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void RebuildLogText()
     {
+        // 整页重建以 LogBus 快照为准：先把攒着没刷的队列清掉，
+        // 否则旧队列会在下一次 250ms 刷新里把同一批行再追加一遍。
+        pendingLogs.Clear();
+        logDrain.Clear();
+
         logBuilder.Clear();
         LogLines.Clear();
         foreach (var entry in runtime.Log.Snapshot)
@@ -2389,6 +2454,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             AppendLogLine(entry);
         }
 
+        TrimLogLines();
         LogText = logBuilder.ToString();
     }
 
@@ -2406,11 +2472,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         LogLines.Add(new LogLine(entry.Time.ToString("HH:mm:ss"), entry.Level, entry.Message));
-        // 着色列表上限比文本宽松一点（1200 行，滚起来不吃内存），超出从头丢。
-        while (LogLines.Count > 1200)
-        {
-            LogLines.RemoveAt(0);
-        }
+        // 裁剪统一在批量刷新的收尾里做一次（TrimLogLines），
+        // 不再每追加一行就 RemoveAt(0) 搬移整个列表。
     }
 
     public void DismissStartupNotice() => HasStartupNotice = false;
@@ -2682,6 +2745,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         stateTimer.Stop();
         trafficTimer.Stop();
+        logTimer.Stop();
+        pendingLogs.Clear();
         warmupCts?.Cancel();
         warmupCts?.Dispose();
         warmupCts = null;

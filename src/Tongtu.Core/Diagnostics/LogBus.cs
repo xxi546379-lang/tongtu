@@ -33,6 +33,12 @@ public sealed class LogBus
     private const int MaxEntries = 500;
     private readonly ConcurrentQueue<LogEntry> entries = new();
 
+    /// <summary>
+    /// 近似条数。ConcurrentQueue 的 Count 要遍历分段链表，而这里每写一条日志都要判断一次上限；
+    /// 用一个 Interlocked 计数器把这次遍历省掉（并发下允许差一两条，内存上限本来就是近似的）。
+    /// </summary>
+    private int entryCount;
+
     public event Action<LogEntry>? Written;
 
     public IReadOnlyList<LogEntry> Snapshot => entries.ToArray();
@@ -93,8 +99,13 @@ public sealed class LogBus
     {
         var entry = new LogEntry(DateTimeOffset.Now, level, message, category);
         entries.Enqueue(entry);
-        while (entries.Count > MaxEntries && entries.TryDequeue(out _))
+        if (Interlocked.Increment(ref entryCount) > MaxEntries)
         {
+            // 并发下计数器可能被多个线程一起推高，这里循环到真正回到上限（正常只有一次出队）。
+            while (Volatile.Read(ref entryCount) > MaxEntries && entries.TryDequeue(out _))
+            {
+                Interlocked.Decrement(ref entryCount);
+            }
         }
 
         var handlers = Written;
