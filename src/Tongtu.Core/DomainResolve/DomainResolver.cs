@@ -259,6 +259,36 @@ public sealed class DomainResolver : IDisposable
             }
         }
 
+        // 最后一道路径：官方候选一个都连不上时，Fastly 系域名换任播兜底池再试一轮。
+        // 实测（2026-12-28，camo.githubusercontent.com）：DNS 给 4 个 185.199.108-111.133，
+        // 其中 3 个早前被判死留在负缓存里，healthy 过滤把候选压到 1 个；上面那段种子补充
+        // 又因为「已判死」把这 3 个跳过，最后只剩一个地址挨一次超时就整域名失败——
+        // 同一时刻 199.232.x 任播边缘其实是通的（GitHub 页面头像/图片因此经常破图）。
+        // 负缓存只是「最近一次」的判断，这条兜底宁可多试几次真实握手。
+        if (reachable.Length == 0 && (port is 443 or 80) && FastlyFallback.For(host) is { Length: > 0 })
+        {
+            var attempted = new HashSet<IPAddress>(candidates);
+            foreach (var item in measurements)
+            {
+                attempted.Add(item.Address);
+            }
+
+            var backfill = PickFastlyBackfill(host, port, attempted);
+            if (backfill.Length > 0)
+            {
+                var backfillMeasurements = await MeasureAsync(backfill, port, cancellationToken);
+                measurements = measurements.Concat(backfillMeasurements).ToArray();
+                reachable = measurements
+                    .Where(item => item.LatencyMs.HasValue)
+                    .OrderBy(item => item.LatencyMs)
+                    .Take(6)
+                    .ToArray();
+                log.Info(
+                    $"{host}:{port} 官方候选全部不可达，改用 Fastly 任播兜底 {backfill.Length} 个，" +
+                    $"新增可用 {backfillMeasurements.Count(item => item.LatencyMs.HasValue)} 个");
+            }
+        }
+
         if (reachable.Length == 0)
         {
             // 解析结果全部连不上：大概率是污染或本网络阻断，不写正缓存。
@@ -840,6 +870,27 @@ public sealed class DomainResolver : IDisposable
             .Where(item => includeFailed || !item.failed)
             .OrderBy(item => item.fallback ? (item.failed ? 3 : 1) : (item.failed ? 2 : 0))
             .Select(item => new ResolvedAddress(item.address, null))
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Fastly 任播兜底池里这次还没试过的地址（按实测快慢排序，最多 6 个）。
+    /// 与常规候选不同：这里不因负缓存跳过——负缓存只代表「最近一次失败」，
+    /// 而走到这一步说明官方候选已经整批不可用，多试几次真实握手的代价远小于整域名失败。
+    /// </summary>
+    internal IPAddress[] PickFastlyBackfill(string host, int port, IEnumerable<IPAddress> attempted)
+    {
+        _ = port;
+        var pool = FastlyFallback.For(host);
+        if (pool.Length == 0)
+        {
+            return [];
+        }
+
+        var tried = new HashSet<IPAddress>(attempted);
+        return pool
+            .Where(address => !IsUnusable(address) && !tried.Contains(address))
+            .Take(6)
             .ToArray();
     }
 

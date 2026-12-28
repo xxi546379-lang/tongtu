@@ -27,6 +27,13 @@ public sealed class ReverseProxyMiddleware
     private static readonly TimeSpan ClientAbortReportWindow = TimeSpan.FromSeconds(30);
     private readonly AbortReportThrottle clientAborts = new(ClientAbortReportWindow);
 
+    /// <summary>
+    /// 协议升级请求的日志窗口。实测 github.com 的实时更新（alive.github.com/_sockets/…）会在
+    /// 失败后每 40 秒重连一次，整站开着不关就一直在写，逐条记录没有价值。
+    /// </summary>
+    private static readonly TimeSpan UpgradeReportWindow = TimeSpan.FromSeconds(60);
+    private readonly AbortReportThrottle upgradeReports = new(UpgradeReportWindow);
+
     public ReverseProxyMiddleware(
         IHttpForwarder forwarder,
         ProxyHttpClientFactory clients,
@@ -126,6 +133,32 @@ public sealed class ReverseProxyMiddleware
                 await context.Response.WriteAsync(config.Preset.Body);
             }
 
+            return;
+        }
+
+        // 协议升级（WebSocket 等）反代转发不了：YARP 的默认 transformer 会把 hop-by-hop 头
+        // （Connection / Upgrade）去掉，上游收不到升级请求就不会回 101，这一路只能挂在
+        // ActivityTimeout 上干等 30~40 秒。实测 github.com 的实时更新
+        // （alive.github.com/_sockets/…）每 40 秒重连一次、永远失败，日志被反复刷同一行。
+        // 这里直接快速失败：前端立刻走自己的降级逻辑，不占着连接等超时。
+        // 真要 WebSocket，走 CONNECT 隧道端口即可（那边是字节流直通，不解析协议）。
+        if (context.Request.Headers.TryGetValue("Upgrade", out var upgrade) && !string.IsNullOrWhiteSpace(upgrade))
+        {
+            if (upgradeReports.TryReport(out var suppressedUpgrades))
+            {
+                var tail = suppressedUpgrades > 0
+                    ? $"（过去 {UpgradeReportWindow.TotalSeconds:0} 秒另有 {suppressedUpgrades} 次未逐条记录）"
+                    : string.Empty;
+                log.ConnectFail(
+                    $"反向代理不支持协议升级，已快速拒绝：{host}{context.Request.Path}（Upgrade: {upgrade}）{tail}；" +
+                    $"需要 WebSocket 的站点请走 CONNECT 端口 {options.ConnectProxyPort}");
+            }
+
+            context.Response.Headers.Connection = "close";
+            await WriteErrorAsync(
+                context,
+                StatusCodes.Status501NotImplemented,
+                $"反向代理不转发协议升级（Upgrade: {upgrade}）；需要 WebSocket 的站点请改用 CONNECT 正向代理端口 {options.ConnectProxyPort}。");
             return;
         }
 
