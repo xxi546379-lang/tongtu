@@ -1,3 +1,4 @@
+using System.Net;
 using Tongtu.Core.Bundle;
 using Tongtu.Core.Certs;
 using Tongtu.Core.Configuration;
@@ -136,7 +137,7 @@ public sealed class AppRuntime : IAsyncDisposable
 
         doh = new DohDnsClient(options.DohServers);
         Resolver = new DomainResolver(doh, new PlainDnsClient(options.FallbackDns), Log, Paths.IpCachePath);
-        var connector = new UpstreamConnector(Resolver, options.ConnectTimeoutMs, message => Log.Warn(message));
+        var connector = new UpstreamConnector(Resolver, options.ConnectTimeoutMs, message => Log.Warn(message), Reliability);
         Certs = new CertService(
             Paths.CertDir,
             Log,
@@ -151,6 +152,9 @@ public sealed class AppRuntime : IAsyncDisposable
         // 反向代理（真实页面请求）连上的地址同样回馈给隧道选路：
         // 隧道选路要先跑一轮 6 秒起步的预验，而前端此刻已经证明这个 IP 能用。
         connector.OnUsable = (host, address, score) => ConnectServer.OfferValidated(host, address, score);
+        // 反代是 hosts 直连的日常主链路，传输结束的吞吐回写同样接入慢速降权：
+        // 否则选路只看握手延迟，会撞上「握手快、传得慢」的节点把大文件下载拖到几百秒才截断。
+        connector.OnThroughput = (host, address, downBytes, lasted) => RecordReverseThroughput(address, downBytes, lasted);
         // 前端实测能用的地址回馈给隧道选路：否则同一分钟里「浏览器打得开、git clone 说无可用上游」，
         // 隧道还得自己再预验一轮（6 秒起），坏链路下这一轮经常直接吃掉整笔建连预算。
         FrontServer = new ProtocolFrontServer(
@@ -243,6 +247,20 @@ public sealed class AppRuntime : IAsyncDisposable
         {
             Log.Detail($"IP 稳定性历史已保存：{Reliability.Count} 条");
         }
+    }
+
+    /// <summary>
+    /// 反代路径一次真实传输结束后的吞吐回写：与隧道路径共用采样门槛（至少 32 KB 且持续 3 秒），
+    /// 低于门槛的小样本不参与评分，避免客户端刚连上就断的连接把节点误判成慢速。
+    /// </summary>
+    private void RecordReverseThroughput(IPAddress address, long downBytes, TimeSpan lasted)
+    {
+        if (downBytes < ConnectProxyServer.MinThroughputSampleBytes || lasted.TotalSeconds < 3)
+        {
+            return;
+        }
+
+        Reliability.RecordThroughput(address, downBytes / 1024d / lasted.TotalSeconds);
     }
 
     public static AppRuntime Create(string? configPath = null) => new(ConfigLoader.Load(configPath));

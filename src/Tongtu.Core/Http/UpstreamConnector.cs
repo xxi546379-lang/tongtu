@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -78,6 +79,7 @@ public sealed class UpstreamConnector
     }
 
     private readonly DomainResolver resolver;
+    private readonly IpReliability? reliability;
     private readonly TimeSpan connectTimeout;
     private readonly TimeSpan totalBudget;
     private readonly Action<string>? warn;
@@ -89,9 +91,18 @@ public sealed class UpstreamConnector
     /// </summary>
     public Action<string, IPAddress, int>? OnUsable { get; set; }
 
-    public UpstreamConnector(DomainResolver resolver, int connectTimeoutMs, Action<string>? warn = null)
+    /// <summary>
+    /// 前端（反向代理）一次真实传输结束后的吞吐回馈（host、地址、下行字节数、耗时）。
+    /// 反代是 hosts 直连的日常主链路，选路只看延迟会撞上「握手快、传得慢」的节点：
+    /// 这类节点延迟分漂亮，一旦被选中就拖着用户几百秒（实测 release 资产 3 KB/s 下到 224 秒截断）。
+    /// 接入慢速降权后与隧道路径同口径，采样门槛由回调方把关。
+    /// </summary>
+    public Action<string, IPAddress, long, TimeSpan>? OnThroughput { get; set; }
+
+    public UpstreamConnector(DomainResolver resolver, int connectTimeoutMs, Action<string>? warn = null, IpReliability? reliability = null)
     {
         this.resolver = resolver;
+        this.reliability = reliability;
         // 单候选最多 4 秒：正常边缘 200～400 毫秒，4 秒已有十倍余量；黑洞场景不再白等 10 秒。
         connectTimeout = TimeSpan.FromMilliseconds(Math.Clamp(connectTimeoutMs, 1, PerAttemptConnectMs));
         totalBudget = TimeSpan.FromMilliseconds(Math.Clamp(connectTimeoutMs, 1, TotalConnectBudgetMs));
@@ -113,7 +124,7 @@ public sealed class UpstreamConnector
         var token = budget.Token;
 
         var failures = new ConcurrentBag<Exception>();
-        var addresses = await ResolveAsync(host, port, config, token).ConfigureAwait(false);
+        var addresses = OrderByScore(await ResolveAsync(host, port, config, token).ConfigureAwait(false), reliability);
         var seedOnly = false;
         if (addresses.Count == 0)
         {
@@ -130,9 +141,9 @@ public sealed class UpstreamConnector
             // 7.4~9 秒才必定 502。这里只做一次短探测：真恢复了 TCP 握手几百毫秒就通，
             // 探测不到就尽快失败，让客户端自己重试并把等待还给用户。
             var probed = await RaceAsync(addresses, SeedProbeBudget).ConfigureAwait(false);
-            if (probed is not null)
+            if (probed is { Stream: { } probedStream })
             {
-                return probed;
+                return WrapThroughput(probedStream, probed.Address, host);
             }
 
             ThrowIfExhausted();
@@ -140,9 +151,9 @@ public sealed class UpstreamConnector
         }
 
         var stream = await RaceAsync(addresses).ConfigureAwait(false);
-        if (stream is not null)
+        if (stream is { Stream: { } winnerStream })
         {
-            return stream;
+            return WrapThroughput(winnerStream, stream.Address, host);
         }
 
         // 外部取消不能被竞速失败路径吞成“全候选不可达”：否则请求中止会被误记为连接失败。
@@ -153,9 +164,9 @@ public sealed class UpstreamConnector
         resolver.Invalidate(host, port);
         var refreshed = await ResolveAsync(host, port, config, token).ConfigureAwait(false);
         stream = await RaceAsync(refreshed).ConfigureAwait(false);
-        if (stream is not null)
+        if (stream is { Stream: { } refreshedStream })
         {
-            return stream;
+            return WrapThroughput(refreshedStream, stream.Address, host);
         }
 
         ThrowIfExhausted();
@@ -200,7 +211,7 @@ public sealed class UpstreamConnector
             }
         }
 
-        async Task<Stream?> RaceAsync(IReadOnlyList<ResolvedAddress> candidates, TimeSpan? roundBudget = null)
+        async Task<AttemptResult?> RaceAsync(IReadOnlyList<ResolvedAddress> candidates, TimeSpan? roundBudget = null)
         {
             if (candidates.Count == 0)
             {
@@ -221,7 +232,7 @@ public sealed class UpstreamConnector
             var attemptToken = roundSource is null
                 ? raceSource
                 : CancellationTokenSource.CreateLinkedTokenSource(raceSource.Token, roundSource.Token);
-            var pending = new List<Task<Stream?>>(candidates.Count);
+            var pending = new List<Task<AttemptResult>>(candidates.Count);
             for (var index = 0; index < candidates.Count; index++)
             {
                 pending.Add(AttemptAsync(candidates[index], index, raceSource, attemptToken, staggerMs));
@@ -234,7 +245,7 @@ public sealed class UpstreamConnector
                     var completed = await Task.WhenAny(pending).ConfigureAwait(false);
                     pending.Remove(completed);
                     var winner = await completed.ConfigureAwait(false);
-                    if (winner is not null)
+                    if (winner.Stream is not null)
                     {
                         raceSource.Cancel();
                         DisposeLateWinners(pending);
@@ -276,7 +287,7 @@ public sealed class UpstreamConnector
             return null;
         }
 
-        async Task<Stream?> AttemptAsync(
+        async Task<AttemptResult> AttemptAsync(
             ResolvedAddress candidate,
             int index,
             CancellationTokenSource raceSource,
@@ -297,12 +308,12 @@ public sealed class UpstreamConnector
 
                 // 这个地址刚刚被真实请求验证过，立刻交给隧道选路，省掉隧道自己那轮预验
                 OnUsable?.Invoke(host, candidate.Address, (int)Math.Max(clock.ElapsedMilliseconds, 1));
-                return connected;
+                return new AttemptResult(connected, candidate.Address);
             }
             catch (OperationCanceledException) when (attemptSource.IsCancellationRequested)
             {
                 // 已经有人赢了，或者这一轮短探测到点：都不必再报错
-                return null;
+                return AttemptResult.Empty;
             }
             catch (Exception ex)
             {
@@ -315,7 +326,7 @@ public sealed class UpstreamConnector
                     resolver.Failures.MarkFailed(candidate.Address, FailureTtlFor(ex), port: port);
                 }
 
-                return null;
+                return AttemptResult.Empty;
             }
         }
     }
@@ -353,14 +364,14 @@ public sealed class UpstreamConnector
             host, config, certificate, errors, warn, forceRelaxNameCheck: FastlyFallback.IsSeed(address!));
     }
 
-    private static void DisposeLateWinners(List<Task<Stream?>> losers)
+    private static void DisposeLateWinners(List<Task<AttemptResult>> losers)
     {
         foreach (var loser in losers)
         {
             _ = loser.ContinueWith(
                 task =>
                 {
-                    if (task.Status == TaskStatus.RanToCompletion && task.Result is { } stream)
+                    if (task.Status == TaskStatus.RanToCompletion && task.Result.Stream is { } stream)
                     {
                         stream.Dispose();
                     }
@@ -369,6 +380,51 @@ public sealed class UpstreamConnector
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
         }
+    }
+
+    /// <summary>
+    /// 反代候选按「延迟 + 稳定性惩罚 + 慢速惩罚」重排，与隧道路径同口径。
+    /// 只看 TCP 握手延迟会选中「握手快、传得慢」的中间盒节点：这类节点延迟分漂亮，
+    /// 一旦被选中就拖着大文件下载几百秒才截断。吞吐回写（<see cref="OnThroughput"/>）
+    /// 把这类节点标记成慢速后，这里让它往后排。没有可靠性数据时退回纯延迟序。
+    /// internal static：仅测试需要直接验证排序口径。
+    /// </summary>
+    internal static IReadOnlyList<ResolvedAddress> OrderByScore(IReadOnlyList<ResolvedAddress> addresses, IpReliability? reliability)
+    {
+        if (reliability is null || addresses.Count <= 1)
+        {
+            return addresses;
+        }
+
+        return addresses
+            .OrderBy(item => item.LatencyMs is { } latency
+                ? reliability.Score(item.Address, latency)
+                : int.MaxValue)
+            .ToArray();
+    }
+
+    /// <summary>
+    /// 竞速成功拿到的连接 + 实际命中的上游地址。地址在传输结束的吞吐回写时要用，
+    /// 否则只知道传了多少字节、不知道是哪个 IP 的账。
+    /// </summary>
+    private sealed record AttemptResult(Stream? Stream, IPAddress? Address)
+    {
+        public static readonly AttemptResult Empty = new(null, null);
+    }
+
+    /// <summary>
+    /// 给反代路径的成功连接套一层吞吐采样：传输结束（连接被上层释放）时把
+    /// 累计下行字节与耗时通过 <see cref="OnThroughput"/> 回馈，用于慢速降权。
+    /// 地址未知或没有订阅者时直接返回原流，零开销。
+    /// </summary>
+    private Stream WrapThroughput(Stream stream, IPAddress? address, string host)
+    {
+        if (address is null || OnThroughput is null)
+        {
+            return stream;
+        }
+
+        return new ThroughputSampleStream(stream, (bytes, elapsed) => OnThroughput(host, address, bytes, elapsed));
     }
 
     private async Task<Stream> ConnectOneAsync(
@@ -489,6 +545,97 @@ public sealed class UpstreamConnector
 
         var value = config.ResolveSni().Render(host, address);
         return string.IsNullOrWhiteSpace(value) ? address.ToString() : value;
+    }
+
+    /// <summary>
+    /// 吞吐采样流包装：透传内层流的所有读写，只在下行方向累计字节，
+    /// 连接被上层释放时把「累计下行字节 + 存活时长」一次性回馈。
+    /// 与隧道路径的吞吐记账同口径：这条连接是谁的账、传了多少、传了多久，
+    /// 慢速降权据此判断节点是「真慢」还是「客户端刚连就断」。
+    /// 释放内层流：SocketsHttpHandler 拿到的是这个包装流，连接关闭时它 Dispose 的就是我们，
+    /// 不转发会漏关内层 SslStream 造成句柄泄漏。
+    /// internal：仅测试需要直接构造以验证计数与回馈。
+    /// </summary>
+    internal sealed class ThroughputSampleStream : Stream
+    {
+        private readonly Stream inner;
+        private readonly Action<long, TimeSpan> onDispose;
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private long totalRead;
+        private int disposed;
+
+        public ThroughputSampleStream(Stream inner, Action<long, TimeSpan> onDispose)
+        {
+            this.inner = inner;
+            this.onDispose = onDispose;
+        }
+
+        public override bool CanRead => inner.CanRead;
+
+        public override bool CanSeek => inner.CanSeek;
+
+        public override bool CanWrite => inner.CanWrite;
+
+        public override long Length => inner.Length;
+
+        public override long Position
+        {
+            get => inner.Position;
+            set => inner.Position = value;
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = inner.Read(buffer, offset, count);
+            if (read > 0)
+            {
+                totalRead += read;
+            }
+
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read > 0)
+            {
+                totalRead += read;
+            }
+
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            => await inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => inner.SetLength(value);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                clock.Stop();
+                onDispose(totalRead, clock.Elapsed);
+                inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }
 
