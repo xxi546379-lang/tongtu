@@ -98,6 +98,32 @@ public sealed class UpstreamThroughputTests
     }
 
     [Fact]
+    public void Dispose_ActiveTime_ExcludesKeepAliveIdle()
+    {
+        var payload = new byte[64 * 1024];
+        var inner = new MemoryStream(payload, writable: false);
+        TimeSpan? reported = null;
+        var stream = new UpstreamConnector.ThroughputSampleStream(inner, (_, elapsed) => reported = elapsed);
+
+        var buffer = new byte[payload.Length];
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            total += stream.Read(buffer, total, buffer.Length - total);
+        }
+
+        // 模拟 keep-alive 空闲：读完后连接在池里闲置，这段时间不应摊进吞吐时长。
+        Thread.Sleep(500);
+        stream.Dispose();
+
+        Assert.NotNull(reported);
+        // MemoryStream 读 64 KB 是内存拷贝（微秒级），活跃时长应远小于 500ms 空闲。
+        Assert.True(
+            reported!.Value < TimeSpan.FromMilliseconds(300),
+            $"活跃时长 {reported.Value.TotalMilliseconds:0}ms 应排除 500ms 空闲");
+    }
+
+    [Fact]
     public void OrderByScore_PushesSlowThroughputNodeBehind()
     {
         var slow = new ResolvedAddress(IPAddress.Parse("1.2.3.4"), 30);

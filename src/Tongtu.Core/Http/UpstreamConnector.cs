@@ -560,7 +560,7 @@ public sealed class UpstreamConnector
     {
         private readonly Stream inner;
         private readonly Action<long, TimeSpan> onDispose;
-        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private long activeTicks;
         private long totalRead;
         private int disposed;
 
@@ -590,10 +590,12 @@ public sealed class UpstreamConnector
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            var started = Stopwatch.GetTimestamp();
             var read = inner.Read(buffer, offset, count);
+            Interlocked.Add(ref activeTicks, Stopwatch.GetTimestamp() - started);
             if (read > 0)
             {
-                totalRead += read;
+                Interlocked.Add(ref totalRead, read);
             }
 
             return read;
@@ -601,10 +603,12 @@ public sealed class UpstreamConnector
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            var started = Stopwatch.GetTimestamp();
             var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Interlocked.Add(ref activeTicks, Stopwatch.GetTimestamp() - started);
             if (read > 0)
             {
-                totalRead += read;
+                Interlocked.Add(ref totalRead, read);
             }
 
             return read;
@@ -629,8 +633,11 @@ public sealed class UpstreamConnector
         {
             if (disposing && Interlocked.Exchange(ref disposed, 1) == 0)
             {
-                clock.Stop();
-                onDispose(totalRead, clock.Elapsed);
+                // 只算「有数据在读」的活跃时长，不算 keep-alive 连接的空闲：
+                // 否则一条连接传完 32 KB 后在连接池里闲置 10 分钟才关，会把空闲摊进吞吐，
+                // 把快节点误判成 0.05 KB/s 的慢速并降权 30 分钟。
+                var active = TimeSpan.FromSeconds(Interlocked.Read(ref activeTicks) / (double)Stopwatch.Frequency);
+                onDispose(Interlocked.Read(ref totalRead), active);
                 inner.Dispose();
             }
 
