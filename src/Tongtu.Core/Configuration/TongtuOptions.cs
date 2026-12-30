@@ -75,6 +75,15 @@ public sealed class TongtuOptions
     /// </summary>
     public bool ConnectAllowUnlisted { get; set; }
 
+    /// <summary>
+    /// 是否启用 SOCKS5 入口。给终端里的 git / 其它只认 SOCKS5 的客户端用，
+    /// 请求最终转交给本机 CONNECT 代理，因此依赖 EnableConnectProxy。
+    /// </summary>
+    public bool EnableSocks5 { get; set; }
+
+    /// <summary>SOCKS5 监听端口，默认 38456（与 CONNECT 的 38457 错开）。</summary>
+    public int Socks5Port { get; set; } = 38456;
+
     /// <summary>是否启用 SSH 原始 TCP 转发。</summary>
     public bool EnableSshProxy { get; set; } = true;
 
@@ -206,6 +215,12 @@ public sealed class TongtuOptions
     /// 与 <see cref="FeedbackUrl"/> 拆分：邮箱走 mailto，工单仓库走网页链接。
     /// </summary>
     public string? FeedbackEmail { get; set; }
+
+    /// <summary>
+    /// 在线规则源地址（http/https）。留空表示不启用在线同步。
+    /// 同步只下载并存入本地仓库，不自动启用——网络内容直接改 hosts/路由清单风险太高。
+    /// </summary>
+    public string? RuleFeedUrl { get; set; }
 
     /// <summary>
     /// 工单仓库地址（http/https 开头，如 GitHub 仓库主页）。留空时反馈面板只提供「复制」「存文件」；

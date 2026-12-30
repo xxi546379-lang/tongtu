@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Network;
 
 namespace Tongtu.Core.Configuration;
 
@@ -399,6 +400,14 @@ public static class ConfigLoader
         options.HttpsBackendPort = ClampPort(options.HttpsBackendPort, 18443);
         options.SshOver443UpstreamPort = ClampPort(options.SshOver443UpstreamPort, 443);
         options.ConnectProxyPort = ClampPort(options.ConnectProxyPort, 38457);
+        // SOCKS5 与 CONNECT 共用同一条隧道，端口撞一起会直接起不来：
+        // 只把 SOCKS5 换到相邻端口，不去动用户设的 CONNECT 端口。
+        if (options.Socks5Port <= 0 || options.Socks5Port == options.ConnectProxyPort)
+        {
+            options.Socks5Port = PortGuard.PickFree([38456, 48456, 38458], options.ConnectProxyPort);
+        }
+
+        options.Socks5Port = ClampPort(options.Socks5Port, 38456);
         options.LocalDnsPort = ClampPort(options.LocalDnsPort, 53);
         if (string.IsNullOrWhiteSpace(options.LocalDnsUpstream) ||
             !options.LocalDnsUpstream.Contains(':'))

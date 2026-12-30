@@ -202,12 +202,20 @@
                 <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,2" />
 
                 <!-- 端口与 DNS 同组两行，不再各占一条分隔线，右卡整体矮一截 -->
-                <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto">
-                  <TextBlock Grid.Row="0" Grid.Column="0" Text="正向代理" Classes="label" />
-                  <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding ConnectText}" Classes="mono"
-                             HorizontalAlignment="Right" />
-                  <TextBlock Grid.Row="1" Grid.Column="0" Text="本地 DNS" Classes="label" Margin="0,2,0,0" />
-                  <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding LinkDnsText}" Classes="micro"
+                <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto">
+                  <TextBlock Grid.Row="0" Grid.Column="0" Text="加速" Classes="label" />
+                  <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding AccelStateText}" Classes="mono"
+                             HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
+                             ToolTip.Tip="只看可观察事实：服务是否在跑、443 有没有被占、探测域名是否有可达的。" />
+                  <TextBlock Grid.Row="1" Grid.Column="0" Text="Top 域名" Classes="label" Margin="0,2,0,0" />
+                  <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding TopHostText}" Classes="micro mono"
+                             HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
+                             Margin="8,2,0,0" />
+                  <TextBlock Grid.Row="2" Grid.Column="0" Text="正向代理" Classes="label" Margin="0,2,0,0" />
+                  <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ConnectText}" Classes="mono"
+                             HorizontalAlignment="Right" Margin="0,2,0,0" />
+                  <TextBlock Grid.Row="3" Grid.Column="0" Text="本地 DNS" Classes="label" Margin="0,2,0,0" />
+                  <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding LinkDnsText}" Classes="micro"
                              HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
                              Margin="8,2,0,0" />
                 </Grid>
@@ -491,6 +499,8 @@
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
+                  <TextBlock Text="暂无数据 · 浏览器走一次 GitHub 就会出现" Classes="micro"
+                             TextWrapping="Wrap" IsVisible="{Binding !HasHostTraffic}" Margin="0,2,0,2" />
                   <TextBlock Text="只统计经本机代理的连接；百分比为前 8 名合计占比" Classes="micro" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
@@ -528,7 +538,10 @@
             </ItemsControl.ItemsPanel>
             <ItemsControl.ItemTemplate>
               <DataTemplate>
-                <Border Classes="step" Margin="0,0,12,0" Padding="14"
+                <!-- 五张卡等宽等高，文字必须完整换行显示：
+                     早前这里用 MaxLines=3 + 省略号，hosts 这类长说明会被切在半行上，
+                     卡片底部看着像「文字溢出」。UniformGrid 会让同一行所有卡片取最大高度。 -->
+                <Border Classes="step" Margin="0,0,12,0" Padding="14" MinHeight="74"
                         Classes.warn="{Binding IsWarn}" Classes.fail="{Binding IsFail}">
                   <StackPanel Spacing="7">
                     <StackPanel Orientation="Horizontal" Spacing="6">
@@ -539,7 +552,6 @@
                       <TextBlock Text="{Binding Name}" Classes="label" VerticalAlignment="Center" />
                     </StackPanel>
                     <TextBlock Text="{Binding Detail}" Classes="muted" TextWrapping="Wrap"
-                               MaxLines="3" TextTrimming="CharacterEllipsis"
                                ToolTip.Tip="{Binding Detail}" />
                   </StackPanel>
                 </Border>
@@ -657,7 +669,7 @@
         <!-- ================= 设置 ================= -->
         <ScrollViewer x:Name="SettingsScroll" IsVisible="{Binding IsSettingsPage}" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,20,*" RowDefinitions="Auto,20,Auto,20,Auto,20,Auto,20,Auto">
+          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,20,*" RowDefinitions="Auto,20,Auto,20,Auto,20,Auto,20,Auto,20,Auto">
 
             <Border Grid.Row="0" Grid.Column="0" Classes="card">
               <StackPanel Spacing="14">
@@ -680,6 +692,33 @@
                       <TextBlock Text="开启后清单外站点也经本机直连，整机代理可用" Classes="micro" />
                     </StackPanel>
                     <ToggleSwitch Grid.Column="1" IsChecked="{Binding ConnectEnabled, Mode=TwoWay}"
+                                  OnContent="" OffContent="" VerticalAlignment="Center" />
+                  </Grid>
+
+                  <!-- SOCKS5 入口：给只认 SOCKS5 的终端工具用，请求转交给本机 CONNECT -->
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2">
+                      <TextBlock Text="SOCKS5 入口" FontSize="13" />
+                      <TextBlock Text="给 git / 终端等只认 SOCKS5 的客户端用；开启时会一并打开正向代理"
+                                 Classes="micro" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding Socks5Text}" Classes="micro mono" TextWrapping="Wrap"
+                                 Margin="0,2,0,0" />
+                    </StackPanel>
+                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding Socks5Enabled, Mode=TwoWay}"
+                                  OnContent="" OffContent="" VerticalAlignment="Center" />
+                  </Grid>
+
+                  <!-- 一键系统代理：只在用户点的时候写 HKCU 三项，退出自动还原 -->
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2">
+                      <TextBlock Text="系统代理一键接管" FontSize="13" />
+                      <TextBlock Text="把 Windows 系统代理指向本程序端口；退出或取消勾选即原样还原"
+                                 Classes="micro" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding SystemProxyText}" Classes="micro"
+                                 TextWrapping="Wrap" Margin="0,2,0,0" />
+                    </StackPanel>
+                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding SystemProxyEnabled, Mode=TwoWay}"
+                                  IsEnabled="{Binding SystemProxySupported}"
                                   OnContent="" OffContent="" VerticalAlignment="Center" />
                   </Grid>
                 </StackPanel>
@@ -743,7 +782,10 @@
                 </Grid>
                 <Border Height="1" Background="{DynamicResource BorderBrush}" />
                 <TextBlock Text="主题切换即时生效，不重启代理。" Classes="micro" />
-                <Button Content="打开配置目录" Classes="ghost" HorizontalAlignment="Left" Click="OnOpenCertClick" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <Button Content="打开配置目录" Classes="ghost" Click="OnOpenCertClick" />
+                  <Button Content="重新查看引导" Classes="plain" Click="OnShowGuideClick" />
+                </StackPanel>
               </StackPanel>
             </Border>
 
@@ -872,8 +914,125 @@
                            Classes.warn="{Binding !HostsDomainsResultOk}" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
+
+            <!-- 规则包：把「只覆盖 GitHub 生态」变成可导入可扩展。
+                 规则是纯 JSON，启用后并进接管域名 + RouteRules，重启生效 -->
+            <Border Grid.Row="10" Grid.Column="0" Grid.ColumnSpan="3" Classes="card">
+              <StackPanel Spacing="12">
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="规则包" Classes="h2" />
+                    <TextBlock Text="一份规则包 = 一组接管域名 + 一组链路规则。启用后并入当前配置，已启用的再点一次可撤销；都需重启程序生效。"
+                               Classes="micro" TextWrapping="Wrap" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button Content="导入规则包…" Classes="plain" Click="OnImportRulePackClick" />
+                    <Button Content="导出当前规则…" Classes="ghost" Click="OnExportRulePackClick" />
+                  </StackPanel>
+                </Grid>
+
+                <ItemsControl ItemsSource="{Binding RulePacks}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
+                        <Grid ColumnDefinitions="*,Auto">
+                          <StackPanel Grid.Column="0" Spacing="2">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                              <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" />
+                              <TextBlock Text="{Binding Summary}" Classes="micro" VerticalAlignment="Center" />
+                              <Border Background="{DynamicResource Panel2}" CornerRadius="4" Padding="5,1"
+                                      VerticalAlignment="Center">
+                                <TextBlock Text="{Binding SourceText}" Classes="micro" />
+                              </Border>
+                            </StackPanel>
+                            <TextBlock Text="{Binding Description}" Classes="micro" TextWrapping="Wrap" />
+                          </StackPanel>
+                          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <!-- 删除只对导入/同步进来的包开放：内置包是代码的一部分，删了下次启动还会出现 -->
+                            <Button Content="删除" Classes="plain" IsVisible="{Binding !IsBuiltIn}"
+                                    Tag="{Binding Name}" Click="OnDeleteRulePackClick"
+                                    ToolTip.Tip="从本地规则包仓库删掉这份包；已启用时会先撤销再删除" />
+                            <Button Content="{Binding ActionText}" Classes="ghost"
+                                    Tag="{Binding Name}" Click="OnApplyRulePackClick" />
+                          </StackPanel>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <TextBlock Text="{Binding RulePackResult}" IsVisible="{Binding HasRulePackResult}"
+                           Classes="micro" Classes.ok="{Binding RulePackResultOk}"
+                           Classes.warn="{Binding !RulePackResultOk}" TextWrapping="Wrap" />
+
+                <!-- 在线规则源：只下载不自动启用，必须用户逐包点「启用」 -->
+                <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto">
+                  <TextBlock Grid.Row="0" Grid.Column="0" Text="在线规则源" Classes="label"
+                             VerticalAlignment="Center" />
+                  <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding RuleFeedInput, Mode=TwoWay}"
+                           Width="360" Watermark="https://…/tongtu-rulepacks.json" Margin="0,0,8,0" />
+                  <Button Grid.Row="0" Grid.Column="2" Content="保存并同步" Classes="plain"
+                          Click="OnSyncRuleFeedClick" />
+                  <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding RuleFeedHint}"
+                             Classes="micro" TextWrapping="Wrap" Margin="0,6,0,0" />
+                </Grid>
+
+                <TextBlock Text="格式与 config.json 的 RouteRules 同口径：{ &quot;Name&quot;: &quot;...&quot;, &quot;Domains&quot;: [&quot;example.com&quot;], &quot;RouteRules&quot;: { &quot;*.example.com&quot;: { &quot;TlsSni&quot;: true } } }"
+                           Classes="micro" TextWrapping="Wrap" />
+                <TextBlock Text="规则源支持单个包、包数组，或 { &quot;Packs&quot;: [ … ] } 包装；导入和同步进来的包会存进数据目录 rulepacks\，重启后仍在列表里、仍可撤销。"
+                           Classes="micro" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
           </Grid>
         </ScrollViewer>
+
+        <!-- ================= 首次启动引导 ================= -->
+        <Grid IsVisible="{Binding IsGuideOpen}">
+          <Border Background="{DynamicResource Scrim}" />
+          <Border Width="680" MaxHeight="620" Classes="card" Padding="26"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                  BoxShadow="0 24 60 -20 #66000000">
+            <StackPanel Spacing="14">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="{Binding GuideProgressText}" Classes="label" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Content="跳过引导" Classes="plain" Click="OnGuideSkipClick" />
+              </Grid>
+
+              <TextBlock Text="{Binding GuideTitle}" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding GuideBody}" Classes="muted" TextWrapping="Wrap" />
+
+              <ItemsControl ItemsSource="{Binding GuideBullets}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Grid ColumnDefinitions="Auto,*" Margin="0,4,0,0">
+                      <TextBlock Grid.Column="0" Text="▸" Foreground="{DynamicResource Accent}"
+                                 FontSize="12" Margin="0,1,8,0" />
+                      <TextBlock Grid.Column="1" Text="{Binding}" FontSize="12.5"
+                                 Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+
+              <Border IsVisible="{Binding HasGuideHint}" Background="{DynamicResource Panel2}"
+                      CornerRadius="8" Padding="10,8">
+                <TextBlock Text="{Binding GuideHint}" Classes="micro" TextWrapping="Wrap" />
+              </Border>
+
+              <Border Height="1" Background="{DynamicResource BorderBrush}" />
+
+              <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                <Button Grid.Column="0" Content="上一步" Classes="ghost" IsVisible="{Binding GuideCanBack}"
+                        Click="OnGuideBackClick" />
+                <Button Grid.Column="2" Content="关闭" Classes="plain" Margin="0,0,10,0"
+                        Click="OnGuideSkipClick" />
+                <Button Grid.Column="3" Content="{Binding GuidePrimaryText}" Classes="primary"
+                        Click="OnGuideNextClick" />
+              </Grid>
+            </StackPanel>
+          </Border>
+        </Grid>
 
         <!-- ================= 反馈面板 ================= -->
         <Grid IsVisible="{Binding IsFeedbackOpen}">

@@ -8,6 +8,7 @@ using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Platform;
+using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -641,4 +642,127 @@ public partial class MainWindow : Window
     private void OnOpenCertClick(object? sender, RoutedEventArgs e) => viewModel.OpenCertFolder();
 
     private void OnDiagnoseClick(object? sender, RoutedEventArgs e) => Run(viewModel.DiagnoseAsync, "诊断");
+
+    // ---------- 首次引导 ----------
+
+    private void OnGuideNextClick(object? sender, RoutedEventArgs e) => viewModel.GuideNext();
+
+    private void OnGuideBackClick(object? sender, RoutedEventArgs e) => viewModel.GuideBack();
+
+    private void OnGuideSkipClick(object? sender, RoutedEventArgs e) => viewModel.GuideSkip();
+
+    private void OnShowGuideClick(object? sender, RoutedEventArgs e) => viewModel.OpenGuide();
+
+    // ---------- 规则包 ----------
+
+    private void OnApplyRulePackClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string name } && !string.IsNullOrWhiteSpace(name))
+        {
+            Run(() => viewModel.ApplyRulePackAsync(name), "启用规则包");
+        }
+    }
+
+    private async void OnImportRulePackClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "选择规则包（.json）",
+                AllowMultiple = false,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("规则包") { Patterns = ["*.json"] },
+                ],
+            });
+
+            if (files.Count == 0)
+            {
+                return;
+            }
+
+            var path = files[0].TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                viewModel.Runtime.Log.Warn("规则包导入：无法解析所选文件的本地路径");
+                return;
+            }
+
+            await viewModel.ImportRulePackAsync(path);
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("导入规则包", ex);
+        }
+    }
+
+    private async void OnExportRulePackClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "导出当前规则",
+                SuggestedFileName = "tongtu-rulepack.json",
+                DefaultExtension = "json",
+                FileTypeChoices =
+                [
+                    new FilePickerFileType("规则包") { Patterns = ["*.json"] },
+                ],
+            });
+
+            if (file is null)
+            {
+                return;
+            }
+
+            var path = file.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                viewModel.Runtime.Log.Warn("规则包导出：无法解析保存路径");
+                return;
+            }
+
+            await viewModel.ExportRulePackAsync(path);
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("导出规则包", ex);
+        }
+    }
+
+    /// <summary>
+    /// 同步在线规则源。下载与解析都在 VM 里做（同步方法，网络在后台线程），
+    /// 这里只负责把 UI 异常兜住——async void 里抛出去会变成进程级未处理异常。
+    /// </summary>
+    private async void OnSyncRuleFeedClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await viewModel.SyncRuleFeedAsync();
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("同步规则源", ex);
+        }
+    }
+
+    /// <summary>删除本地仓库里的某份规则包（内置包没有这个入口）。</summary>
+    private async void OnDeleteRulePackClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (sender is not Button { Tag: string name } || string.IsNullOrWhiteSpace(name))
+            {
+                return;
+            }
+
+            await viewModel.DeleteRulePackAsync(name);
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("删除规则包", ex);
+        }
+    }
 }

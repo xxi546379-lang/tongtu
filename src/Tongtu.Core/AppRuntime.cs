@@ -61,6 +61,9 @@ public sealed class AppRuntime : IAsyncDisposable
 
     public ConnectProxyServer ConnectServer { get; }
 
+    /// <summary>SOCKS5 入口：把请求转交给 ConnectServer，供只认 SOCKS5 的客户端使用。</summary>
+    public Socks5Server Socks5Server { get; }
+
     /// <summary>可选的本地 DNS 接管（配置 EnableLocalDns 才真正监听）。</summary>
     public LocalDnsServer LocalDns { get; }
 
@@ -149,6 +152,7 @@ public sealed class AppRuntime : IAsyncDisposable
         Server = new ProxyServer(options, Rules, Clients, Certs, Log);
         TcpServer = new TcpForwardServer(options, Rules, Resolver, Log);
         ConnectServer = new ConnectProxyServer(options, Rules, Resolver, Certs, Log, Reliability);
+        Socks5Server = new Socks5Server(options, Log);
         // 反向代理（真实页面请求）连上的地址同样回馈给隧道选路：
         // 隧道选路要先跑一轮 6 秒起步的预验，而前端此刻已经证明这个 IP 能用。
         connector.OnUsable = (host, address, score) => ConnectServer.OfferValidated(host, address, score);
@@ -303,6 +307,8 @@ public sealed class AppRuntime : IAsyncDisposable
             await FrontServer.StartAsync(cancellationToken);
             await TcpServer.StartAsync(cancellationToken);
             await ConnectServer.StartAsync(cancellationToken);
+            // SOCKS5 依赖 CONNECT 已经就绪，放在它之后启动
+            await Socks5Server.StartAsync(cancellationToken);
         }
         catch
         {
@@ -480,6 +486,7 @@ public sealed class AppRuntime : IAsyncDisposable
         Network.Stop();
         LocalDns.Stop();
         await StopStepAsync("巡检", () => Inspection.StopAsync());
+        await StopStepAsync("SOCKS5 入口", () => Socks5Server.StopAsync());
         await StopStepAsync("CONNECT 代理", () => ConnectServer.StopAsync());
         await StopStepAsync("SSH/Git 转发", () => TcpServer.StopAsync());
         await StopStepAsync("443 分流", () => FrontServer.StopAsync());
@@ -643,6 +650,21 @@ public sealed class AppRuntime : IAsyncDisposable
                 Options.ConnectProxyPort = proxy;
             }
         }
+
+        // SOCKS5 撞到 CONNECT 或 80/443 时只挪 SOCKS5 自己：
+        // 它是最外层的兼容入口，换端口只影响用户填的那一个数，不动主链路。
+        if (Options.EnableSocks5
+            && (Options.Socks5Port == Options.ConnectProxyPort
+                || Options.Socks5Port == Options.HttpPort
+                || Options.Socks5Port == Options.HttpsPort))
+        {
+            var socks = PortGuard.PickFree([38456, 48456, 38458], Options.HttpsPort);
+            if (socks > 0)
+            {
+                Log.Warn($"SOCKS5 端口 {Options.Socks5Port} 与其它服务冲突，改用 {socks}");
+                Options.Socks5Port = socks;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -668,6 +690,7 @@ public sealed class AppRuntime : IAsyncDisposable
             }
             // 逐项释放并各自吞异常：任何一项失败都不能让后面的监听漏停。
             await StopStepAsync("巡检", () => Inspection.DisposeAsync().AsTask());
+            await StopStepAsync("SOCKS5 入口", () => Socks5Server.DisposeAsync().AsTask());
             await StopStepAsync("CONNECT 代理", () => ConnectServer.DisposeAsync().AsTask());
             await StopStepAsync("SSH/Git 转发", () => TcpServer.DisposeAsync().AsTask());
             await StopStepAsync("443 分流", () => FrontServer.DisposeAsync().AsTask());

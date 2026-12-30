@@ -13,6 +13,7 @@ using Tongtu.Core.Certs;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Http;
+using Tongtu.Core.Network;
 using Tongtu.Core.Traffic;
 using Tongtu.Core.Ui;
 using Tongtu.Core.Update;
@@ -71,6 +72,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool connectApplyPending;
     private bool connectApplyHasPending;
 
+    private string accelStateText = "未生效";
+    private string topHostText = "暂无流量";
+
+    // SOCKS5 入口开关：与 CONNECT 同一套「落盘 + 串行热启停」范式
+    private bool socks5Enabled;
+    private bool socks5ApplyBusy;
+    private bool socks5ApplyPending;
+    private bool socks5ApplyHasPending;
+
     // 证书安装重入闸门：与 Core 侧单飞闸门配合，避免并发两次 certutil。
     private bool installCaBusy;
     private bool autoInspection;
@@ -109,6 +119,45 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool canMailFeedback;
     private bool canOpenIssue;
 
+    // 系统代理一键开关：只改 HKCU 三项，退出自动还原
+    private readonly SystemProxySwitch? systemProxy;
+    private bool systemProxyEnabled;
+    private string systemProxyText = "未接管系统代理";
+    private bool systemProxyBusy;
+
+    // 首次启动引导
+    private readonly OnboardingState onboarding;
+    private bool isGuideOpen;
+    private int guideStep;
+    private string guideTitle = string.Empty;
+    private string guideBody = string.Empty;
+    private string guideHint = string.Empty;
+    private string guideStepText = string.Empty;
+    private bool guideIsLast;
+    private static readonly GuideStep[] GuideSteps =
+    [
+        new("通途做什么",
+            "把 GitHub 相关域名（网页、代码克隆、Release 下载、README 图片）的流量接管到本机做加速。",
+            ["启动即自动测速选线并写入 hosts，不需要你理解原理",
+             "退出或点「还原 hosts」会原样还回去，改了什么就还原什么",
+             "全程零遥测，不收集任何使用数据"]),
+        new("选一种接管方式",
+            "两种方式可以同时开，也可以只用一种。绝大多数人只用默认的 hosts 就行。",
+            ["hosts 重定向：只接管 GitHub 相关域名，系统设置一动不动",
+             "系统代理一键开关：把整机流量交给本程序，非 GitHub 站点直连透传",
+             "不确定就都别动，默认配置已经能用"]),
+        new("需要 https 解密时才装证书",
+            "只有「浏览器里访问 GitHub 网页」这类需要本机改写的场景才要装根证书；git clone / 下载不受影响。",
+            ["点右侧「安装证书」→ 系统弹窗允许即可",
+             "换电脑或重装系统后需要重新安装一次",
+             "还原 hosts 后证书留着也不影响任何安全行为"]),
+        new("随时可以退出",
+            "点窗口的 × 只是收进托盘、加速继续；真正退出请用托盘菜单「退出（还原 hosts）」。",
+            ["托盘菜单里有还原与退出入口",
+             "可在设置页重新打开本引导，也可以直接关掉",
+             "出了问题：「反馈问题」一键生成诊断包，附上情况发我即可"]),
+    ];
+
     private readonly DateTime startedAt = DateTime.Now;
     private string averageLatencyValue = "-";
     private string latencySpreadText = "等待首次测速";
@@ -145,6 +194,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>流量页的「按域名」榜，按累计字节降序，最多 8 行。</summary>
     public ObservableCollection<HostTrafficRow> HostTrafficRows { get; } = new();
 
+    /// <summary>「按域名」榜是否有内容：空榜时界面上要给一句空态说明，别留一片空白。</summary>
+    public bool HasHostTraffic => HostTrafficRows.Count > 0;
+
     /// <summary>诊断页的域名结果，按探测域名顺序排列。</summary>
     public ObservableCollection<DomainDiagnosis> Diagnoses { get; } = new();
 
@@ -156,6 +208,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     /// <summary>主页「当前链路」卡：此刻真正生效的接管方式，而不是配置里写的。</summary>
     public ObservableCollection<LinkRow> LinkRows { get; } = new();
+
+    /// <summary>引导当前这一步的要点列表。</summary>
+    public ObservableCollection<string> GuideBullets { get; } = new();
+
+    /// <summary>内置规则包列表（带「已启用」状态）。</summary>
+    public ObservableCollection<RulePackRow> RulePacks { get; } = new();
 
     /// <summary>接管方式一行文案，如「hosts → 127.0.0.1:443 · CONNECT 38457」。</summary>
     public string LinkModeText
@@ -282,6 +340,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string AvailableDomainsText { get => availableDomainsText; private set => SetField(ref availableDomainsText, value); }
 
     public string DomainsSummary { get => domainsSummary; private set => SetField(ref domainsSummary, value); }
+
+    /// <summary>
+    /// 状态页「加速是否生效」一句话结论。原来要看三个地方（链路文案、可用域名数、
+    /// 健康分）才能判断，现在直接给结论：没跑 / 半接管 / 生效中。
+    /// </summary>
+    public string AccelStateText
+    {
+        get => accelStateText;
+        private set => SetField(ref accelStateText, value);
+    }
+
+    /// <summary>Top 流量域名一句话，取按域名榜单第一名；没有流量时说清楚是「暂无」。</summary>
+    public string TopHostText
+    {
+        get => topHostText;
+        private set => SetField(ref topHostText, value);
+    }
 
     public string CertText { get => certText; private set => SetField(ref certText, value); }
 
@@ -889,6 +964,141 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         Raise(nameof(TrafficHintText));
     }
 
+    /// <summary>
+    /// SOCKS5 入口开关。给终端里只认 SOCKS5 的客户端（git、ssh 转发、各类 CLI）用，
+    /// 请求会转交给本机 CONNECT 代理，所以未开 CONNECT 时开 SOCKS5 也访问不了。
+    /// </summary>
+    public bool Socks5Enabled
+    {
+        get => socks5Enabled;
+        set
+        {
+            if (!SetField(ref socks5Enabled, value))
+            {
+                return;
+            }
+
+            runtime.Options.EnableSocks5 = value;
+
+            if (value)
+            {
+                // SOCKS5 的请求最后都走 CONNECT：没开就一起开，省得用户点了开关还是 403
+                if (!runtime.Options.EnableConnectProxy)
+                {
+                    ConnectEnabled = true;
+                }
+
+                if (!runtime.Options.ConnectAllowUnlisted)
+                {
+                    runtime.Options.ConnectAllowUnlisted = true;
+                }
+            }
+
+            if (!ConfigLoader.Save(runtime.Options))
+            {
+                runtime.Log.Warn("SOCKS5 开关写入配置失败：重启后可能回到上次状态");
+            }
+
+            if (!IsRunning)
+            {
+                Raise(nameof(Socks5Text));
+                RefreshRuntimeState();
+                return;
+            }
+
+            QueueSocks5Apply(value);
+            runtime.Log.Info(value
+                ? $"已开启 SOCKS5 入口 :{runtime.Options.Socks5Port}"
+                : "已关闭 SOCKS5 入口");
+            RefreshRuntimeState();
+        }
+    }
+
+    public string Socks5Text => Socks5Enabled
+        ? $"SOCKS5 已开启 127.0.0.1:{runtime.Options.Socks5Port}"
+        : "SOCKS5 已关闭";
+
+    private void QueueSocks5Apply(bool enabled)
+    {
+        if (socks5ApplyBusy)
+        {
+            socks5ApplyPending = enabled;
+            socks5ApplyHasPending = true;
+            return;
+        }
+
+        _ = ApplySocks5StateAsync(enabled);
+    }
+
+    private async Task ApplySocks5StateAsync(bool enabled)
+    {
+        socks5ApplyBusy = true;
+        var target = enabled;
+        try
+        {
+            while (true)
+            {
+                if (target)
+                {
+                    await runtime.Socks5Server.StartAsync();
+                    if (!runtime.Socks5Server.IsListening)
+                    {
+                        var port = runtime.Options.Socks5Port;
+                        RollbackSocks5Switch();
+                        StatusText = $"SOCKS5 启动失败：{port} 端口不可用，开关已保持关闭";
+                        runtime.Log.Warn($"SOCKS5 启动失败：{port} 端口不可用，已回退开关状态");
+                        return;
+                    }
+                }
+                else
+                {
+                    await runtime.Socks5Server.StopAsync();
+                }
+
+                if (!socks5ApplyHasPending)
+                {
+                    break;
+                }
+
+                target = socks5ApplyPending;
+                socks5ApplyHasPending = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (socks5Enabled)
+            {
+                RollbackSocks5Switch();
+            }
+
+            StatusText = $"SOCKS5 切换失败：{ex.Message}";
+            runtime.Log.Error($"SOCKS5 切换失败：{ex}");
+        }
+        finally
+        {
+            socks5ApplyBusy = false;
+            socks5ApplyHasPending = false;
+            Raise(nameof(Socks5Text));
+            RefreshRuntimeState();
+        }
+    }
+
+    private void RollbackSocks5Switch()
+    {
+        runtime.Options.EnableSocks5 = false;
+        if (!SetField(ref socks5Enabled, false, nameof(Socks5Enabled)))
+        {
+            return;
+        }
+
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            runtime.Log.Warn("SOCKS5 开关回退写入配置失败：重启后可能回到上次状态");
+        }
+
+        Raise(nameof(Socks5Text));
+    }
+
     public string ConnectText
     {
         get => connectText;
@@ -959,10 +1169,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         autoInspection = runtime.Options.EnableInspection;
         localDnsEnabled = runtime.Options.EnableLocalDns;
         connectEnabled = runtime.Options.EnableConnectProxy;
+        socks5Enabled = runtime.Options.EnableSocks5;
         updateFeedInput = runtime.Options.UpdateFeedUrl ?? string.Empty;
         feedbackEmailInput = FeedbackLinks.ResolveEmail(runtime.Options.FeedbackEmail, runtime.Options.FeedbackUrl)
             ?? string.Empty;
         useUpdateMirrors = runtime.Options.UpdateUseMirrors;
+        ruleFeedInput = runtime.Options.RuleFeedUrl ?? string.Empty;
 
         // 装完开一次就自动挂上开机自启，重启后不必再手动点
         try
@@ -977,6 +1189,34 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         runtime.Log.Written += OnLogWritten;
         runtime.Inspection.Completed += OnInspectionCompleted;
+
+        // 系统代理：只在本机 Windows 上提供。上次异常退出可能把系统代理指在本程序端口上，
+        // 那时程序已经不在跑，浏览器会整片打不开——启动第一件事就是把自己留下的接管还原掉。
+        if (OperatingSystem.IsWindows())
+        {
+            systemProxy = new SystemProxySwitch(runtime.Paths.Root, runtime.Options.ConnectProxyPort);
+            try
+            {
+                if (systemProxy.HasBackup || systemProxy.IsEnabled)
+                {
+                    systemProxy.Disable();
+                    runtime.Log.Warn("检测到上次退出未还原的系统代理，已自动还原为用户原设置");
+                }
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"还原上次系统代理快照失败：{ex.Message}");
+            }
+        }
+
+        // 首次启动引导：只在真的没走过时弹一次，读不到状态文件也算没走过。
+        onboarding = OnboardingState.Load(runtime.Paths.Root);
+        RefreshRulePackRows();
+        if (!onboarding.Completed && !Environment.GetCommandLineArgs().Contains("--tray"))
+        {
+            ShowGuideStep(0);
+            isGuideOpen = true;
+        }
 
         // 启动自检必须早于任何 hosts 操作：上次强杀留下的 127.0.0.1 会直接让整机断网。
         // 传期望域名进去：没有管理员权限时，若残留块正好就是本次要写的内容，可以安全「认领」，
@@ -2043,6 +2283,32 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             HostTrafficRows.Add(row);
         }
+
+        Raise(nameof(HasHostTraffic));
+        UpdateTopHost();
+    }
+
+    /// <summary>
+    /// 「Top 流量域名」一句话。榜单本身在流量页，状态页只给抬头一行，
+    /// 让用户不用切页也能知道当前是谁在吃带宽。
+    /// </summary>
+    private void UpdateTopHost()
+    {
+        string text;
+        if (HostTrafficRows.Count == 0)
+        {
+            text = "暂无流量";
+        }
+        else
+        {
+            var top = HostTrafficRows[0];
+            text = $"{top.Host} {top.TotalText}";
+        }
+
+        if (TopHostText != text)
+        {
+            TopHostText = text;
+        }
     }
 
     public void ResetTraffic()
@@ -2050,6 +2316,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         Tongtu.Core.Traffic.TrafficMeter.Shared.Reset();
         HostTrafficTable.Shared.Reset();
         HostTrafficRows.Clear();
+        Raise(nameof(HasHostTraffic));
+        UpdateTopHost();
         lastUploadBytes = 0;
         lastDownloadBytes = 0;
         lastSampleTimestamp = 0;
@@ -2062,6 +2330,642 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         SampleTraffic();
     }
 
+    // ==================== 系统代理一键开关 ====================
+
+    /// <summary>
+    /// 系统代理开关。勾选 ＝ 把 Windows 的「系统代理」指向本程序的正向代理端口，
+    /// 取消 ＝ 原样还原用户原来的设置。只在用户点的时候动注册表。
+    /// </summary>
+    public bool SystemProxyEnabled
+    {
+        get => systemProxyEnabled;
+        set
+        {
+            if (systemProxy is null)
+            {
+                systemProxyText = "系统代理接管仅在 Windows 上可用";
+                Raise(nameof(SystemProxyText));
+                return;
+            }
+
+            if (!SetField(ref systemProxyEnabled, value))
+            {
+                return;
+            }
+
+            _ = ApplySystemProxyAsync(value);
+        }
+    }
+
+    public string SystemProxyText
+    {
+        get => systemProxyText;
+        private set
+        {
+            if (SetField(ref systemProxyText, value))
+            {
+                Raise(nameof(HasSystemProxyText));
+            }
+        }
+    }
+
+    public bool HasSystemProxyText => true;
+
+    public bool SystemProxySupported => systemProxy is not null;
+
+    private async Task ApplySystemProxyAsync(bool enabled)
+    {
+        if (systemProxy is null || systemProxyBusy)
+        {
+            return;
+        }
+
+        systemProxyBusy = true;
+        try
+        {
+            if (enabled)
+            {
+                // 开系统代理前必须先有可用的正向代理：否则整机浏览器指向一个没有监听的端口，
+                // 用户看到的现象是「打开网页全部失败」，而不是「开关没生效」。
+                if (!runtime.ConnectServer.IsListening)
+                {
+                    ConnectEnabled = true;
+                    for (var i = 0; i < 20 && !runtime.ConnectServer.IsListening; i++)
+                    {
+                        await Task.Delay(150);
+                    }
+                }
+
+                if (!runtime.ConnectServer.IsListening)
+                {
+                    systemProxyEnabled = false;
+                    Raise(nameof(SystemProxyEnabled));
+                    SystemProxyText = "正向代理未能启动，系统代理没有修改";
+                    runtime.Log.Warn("系统代理未接管：正向代理端口未监听");
+                    return;
+                }
+
+                systemProxy.Enable();
+                SystemProxyText = $"已接管系统代理 → {systemProxy.Server}（退出自动还原）";
+                runtime.Log.Info($"已接管系统代理 → {systemProxy.Server}");
+            }
+            else
+            {
+                systemProxy.Disable();
+                SystemProxyText = "已还原系统代理原设置";
+                runtime.Log.Info("已还原系统代理原设置");
+            }
+        }
+        catch (Exception ex)
+        {
+            systemProxyEnabled = systemProxy.IsEnabled;
+            Raise(nameof(SystemProxyEnabled));
+            SystemProxyText = $"系统代理切换失败：{ex.Message}";
+            runtime.Log.Error($"系统代理切换失败：{ex}");
+        }
+        finally
+        {
+            systemProxyBusy = false;
+        }
+    }
+
+    /// <summary>把界面状态对齐到注册表真值（用户可能在系统设置里手动关过）。</summary>
+    private void RefreshSystemProxyState()
+    {
+        if (systemProxy is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var actual = systemProxy.IsEnabled;
+            if (systemProxyEnabled != actual)
+            {
+                systemProxyEnabled = actual;
+                Raise(nameof(SystemProxyEnabled));
+            }
+
+            var text = actual
+                ? $"已接管系统代理 → {systemProxy.Server}（退出自动还原）"
+                : "未接管系统代理";
+            if (systemProxyText != text)
+            {
+                SystemProxyText = text;
+            }
+        }
+        catch (Exception)
+        {
+            // 注册表读不出来时保持上一次显示，不打断界面刷新
+        }
+    }
+
+    // ==================== 首次启动引导 ====================
+
+    public bool IsGuideOpen
+    {
+        get => isGuideOpen;
+        private set => SetField(ref isGuideOpen, value);
+    }
+
+    public int GuideStep
+    {
+        get => guideStep;
+        private set
+        {
+            if (SetField(ref guideStep, value))
+            {
+                Raise(nameof(GuideProgressText));
+            }
+        }
+    }
+
+    public string GuideTitle
+    {
+        get => guideTitle;
+        private set => SetField(ref guideTitle, value);
+    }
+
+    public string GuideBody
+    {
+        get => guideBody;
+        private set => SetField(ref guideBody, value);
+    }
+
+    public string GuideStepText
+    {
+        get => guideStepText;
+        private set => SetField(ref guideStepText, value);
+    }
+
+    public bool GuideIsLast
+    {
+        get => guideIsLast;
+        private set => SetField(ref guideIsLast, value);
+    }
+
+    public string GuideProgressText => $"第 {guideStep + 1} / {GuideSteps.Length} 步";
+
+    public string GuidePrimaryText => GuideIsLast ? "开始使用" : "下一步";
+
+    public bool GuideCanBack => guideStep > 0;
+
+    /// <summary>设置页里的「重新查看引导」。</summary>
+    public void OpenGuide()
+    {
+        ShowGuideStep(0);
+        IsGuideOpen = true;
+    }
+
+    public void GuideNext()
+    {
+        if (guideStep >= GuideSteps.Length - 1)
+        {
+            FinishGuide(skipped: false);
+            return;
+        }
+
+        ShowGuideStep(guideStep + 1);
+    }
+
+    public void GuideBack()
+    {
+        if (guideStep > 0)
+        {
+            ShowGuideStep(guideStep - 1);
+        }
+    }
+
+    public void GuideSkip() => FinishGuide(skipped: true);
+
+    private void ShowGuideStep(int index)
+    {
+        var step = GuideSteps[Math.Clamp(index, 0, GuideSteps.Length - 1)];
+        GuideStep = Math.Clamp(index, 0, GuideSteps.Length - 1);
+        GuideTitle = step.Title;
+        GuideBody = step.Body;
+        GuideStepText = $"第 {GuideStep + 1} / {GuideSteps.Length} 步";
+        GuideIsLast = GuideStep == GuideSteps.Length - 1;
+        Raise(nameof(GuideIsLast));
+        Raise(nameof(GuidePrimaryText));
+        Raise(nameof(GuideCanBack));
+
+        GuideBullets.Clear();
+        foreach (var bullet in step.Bullets)
+        {
+            GuideBullets.Add(bullet);
+        }
+
+        // 第 3 步（证书）给一句和当前真实状态挂钩的提示，避免用户装完不知道装没装上
+        GuideHint = string.Empty;
+        if (index == 2)
+        {
+            GuideHint = CertOk ? "当前证书已安装并通过校验，这一步可以直接跳过" : "当前尚未检测到已信任的根证书";
+        }
+    }
+
+    public string GuideHint
+    {
+        get => guideHint;
+        private set
+        {
+            if (SetField(ref guideHint, value))
+            {
+                Raise(nameof(HasGuideHint));
+            }
+        }
+    }
+
+    public bool HasGuideHint => !string.IsNullOrEmpty(guideHint);
+
+    private void FinishGuide(bool skipped)
+    {
+        onboarding.Completed = true;
+        onboarding.Skipped = skipped;
+        onboarding.CompletedVersion = ProductInfo.VersionLabel;
+        onboarding.Save(runtime.Paths.Root);
+        IsGuideOpen = false;
+        runtime.Log.Info(skipped ? "首次引导：用户跳过" : "首次引导：已完成");
+        if (!skipped)
+        {
+            StatusText = "引导已完成，加速正在后台运行；随时可在设置页重新打开";
+        }
+    }
+
+    // ==================== 规则包 ====================
+
+    private string rulePackResult = string.Empty;
+    private bool rulePackResultOk;
+
+    /// <summary>本地仓库里的规则包（导入/同步进来的），与内置包合并展示。</summary>
+    private List<RulePack> localPacks = new();
+    private bool localPacksLoaded;
+    private string ruleFeedInput = string.Empty;
+    private bool ruleFeedSyncing;
+
+    public string RulePackResult
+    {
+        get => rulePackResult;
+        private set
+        {
+            if (SetField(ref rulePackResult, value))
+            {
+                Raise(nameof(HasRulePackResult));
+            }
+        }
+    }
+
+    public bool HasRulePackResult => !string.IsNullOrEmpty(rulePackResult);
+
+    public bool RulePackResultOk
+    {
+        get => rulePackResultOk;
+        private set => SetField(ref rulePackResultOk, value);
+    }
+
+    /// <summary>启用一份规则包：并进当前配置并落盘，重启后 hosts/PAC 才覆盖到新域名。</summary>
+    public Task ApplyRulePackAsync(string name)
+    {
+        var pack = FindPack(name);
+        if (pack is null)
+        {
+            RulePackResultOk = false;
+            RulePackResult = $"找不到规则包「{name}」";
+            return Task.CompletedTask;
+        }
+
+        return ApplyRulePackAsync(pack);
+    }
+
+    /// <summary>
+    /// 按名字找包：先内置，再本地仓库（导入过的包重启后就靠这一步找回来）。
+    /// 只查内存里的 RulePacks 不够——重建列表时它们同样是查这个来源。
+    /// </summary>
+    private RulePack? FindPack(string name)
+    {
+        var builtIn = RulePackCatalog.Find(name);
+        if (builtIn is not null)
+        {
+            return builtIn;
+        }
+
+        EnsureLocalPacks();
+        return localPacks.FirstOrDefault(pack => string.Equals(pack.Name, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>本地仓库里的包，首次用时从数据目录读一次。</summary>
+    private void EnsureLocalPacks()
+    {
+        if (localPacksLoaded)
+        {
+            return;
+        }
+
+        localPacksLoaded = true;
+        localPacks = RulePackStore.Load(runtime.Paths.Root).ToList();
+    }
+
+    private Task ApplyRulePackAsync(RulePack pack)
+    {
+        // 已启用时点同一个按钮 = 撤销：把这份包带来的域名与规则撤回去，
+        // 不用让用户去手改 config.json（那是上一版最大的槽点）。
+        if (pack.IsAppliedTo(runtime.Options))
+        {
+            return RemoveRulePackAsync(pack);
+        }
+
+        var (addedDomains, addedRules) = pack.ApplyTo(runtime.Options);
+        RefreshRulePackRows();
+
+        if (addedDomains == 0 && addedRules == 0)
+        {
+            RulePackResultOk = true;
+            RulePackResult = $"「{pack.Name}」已经是启用状态，无需重复添加";
+            return Task.CompletedTask;
+        }
+
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            RulePackResultOk = false;
+            RulePackResult = "规则写入配置失败：配置文件不可写，请检查数据目录权限";
+            runtime.Log.Warn($"规则包 {pack.Name} 写入配置失败");
+            return Task.CompletedTask;
+        }
+
+        HostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
+        RulePackResultOk = true;
+        RulePackResult = $"已启用「{pack.Name}」：新增 {addedDomains} 个域名、{addedRules} 条规则；重启程序后生效";
+        StatusText = RulePackResult;
+        runtime.Log.Info($"启用规则包 {pack.Name}：+{addedDomains} 域名 / +{addedRules} 规则");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>撤销一份已启用的规则包：撤掉它带来的域名与规则并落盘。</summary>
+    private Task RemoveRulePackAsync(RulePack pack)
+    {
+        var (removedDomains, removedRules) = pack.RemoveFrom(runtime.Options);
+        RefreshRulePackRows();
+
+        if (removedDomains == 0 && removedRules == 0)
+        {
+            RulePackResultOk = true;
+            RulePackResult = $"「{pack.Name}」没有可撤销的条目（相关域名/规则已被手动改过）";
+            return Task.CompletedTask;
+        }
+
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            RulePackResultOk = false;
+            RulePackResult = "撤销写入配置失败：配置文件不可写，请检查数据目录权限";
+            runtime.Log.Warn($"规则包 {pack.Name} 撤销时写入配置失败");
+            return Task.CompletedTask;
+        }
+
+        HostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
+        RulePackResultOk = true;
+        RulePackResult = $"已撤销「{pack.Name}」：移除 {removedDomains} 个域名、{removedRules} 条规则；重启程序后生效";
+        StatusText = RulePackResult;
+        runtime.Log.Info($"撤销规则包 {pack.Name}：-{removedDomains} 域名 / -{removedRules} 规则");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>导入外部规则包文件（用户自己写的或别人分享的 JSON）。</summary>
+    public Task ImportRulePackAsync(string path)
+    {
+        string text;
+        try
+        {
+            text = File.ReadAllText(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            RulePackResultOk = false;
+            RulePackResult = $"读取失败：{ex.Message}";
+            return Task.CompletedTask;
+        }
+
+        var pack = RulePack.Parse(text, out var error);
+        if (pack is null)
+        {
+            RulePackResultOk = false;
+            RulePackResult = $"导入失败：{error}";
+            runtime.Log.Warn($"规则包导入失败（{path}）：{error}");
+            return Task.CompletedTask;
+        }
+
+        // 先落进本地仓库再启用：否则重启后列表里看不到这个包，用户也就没有撤销入口。
+        EnsureLocalPacks();
+        if (RulePackStore.Save(runtime.Paths.Root, pack, out var saveError))
+        {
+            localPacks.RemoveAll(item => string.Equals(item.Name, pack.Name, StringComparison.OrdinalIgnoreCase));
+            localPacks.Add(pack);
+            runtime.Log.Info($"规则包已存入本地仓库：{pack.Name}（{RulePackStore.FileNameOf(pack)}）");
+        }
+        else
+        {
+            runtime.Log.Warn($"规则包存入本地仓库失败（仍会并入配置）：{saveError}");
+        }
+
+        RefreshRulePackRows();
+        return ApplyRulePackAsync(pack);
+    }
+
+    /// <summary>把当前配置导出成一份规则包，便于备份或分享。</summary>
+    public async Task ExportRulePackAsync(string path)
+    {
+        try
+        {
+            var pack = RulePack.FromOptions(runtime.Options);
+            await File.WriteAllTextAsync(path, pack.ToJson(), new UTF8Encoding(false));
+            RulePackResultOk = true;
+            RulePackResult = $"已导出 {pack.Domains.Length} 个域名 / {pack.RouteRules.Count} 条规则到 {path}";
+            runtime.Log.Info($"导出规则包：{path}");
+        }
+        catch (Exception ex)
+        {
+            RulePackResultOk = false;
+            RulePackResult = $"导出失败：{ex.Message}";
+        }
+    }
+
+    /// <summary>按当前配置刷新规则包列表与「已启用」标记（内置 + 本地仓库，同名以内置为准）。</summary>
+    private void RefreshRulePackRows()
+    {
+        EnsureLocalPacks();
+
+        var desired = new List<RulePackRow>();
+        foreach (var pack in RulePackCatalog.BuiltIn)
+        {
+            desired.Add(new RulePackRow(pack.Name, pack.Description, pack.Domains.Length, isBuiltIn: true, pack.RouteRules.Count));
+        }
+
+        foreach (var pack in localPacks)
+        {
+            // 同名包以内置为准：内置包随版本更新，导入的旧副本不该盖掉它
+            if (RulePackCatalog.Find(pack.Name) is not null)
+            {
+                continue;
+            }
+
+            desired.Add(new RulePackRow(pack.Name, pack.Description, pack.Domains.Length, isBuiltIn: false, pack.RouteRules.Count));
+        }
+
+        // 行对象复用：整表重建会让正在点的那一行按钮闪一下
+        if (RulePacks.Count != desired.Count || !RulePacks.Select(row => row.Name).SequenceEqual(desired.Select(row => row.Name)))
+        {
+            RulePacks.Clear();
+            foreach (var row in desired)
+            {
+                RulePacks.Add(row);
+            }
+        }
+
+        foreach (var row in RulePacks)
+        {
+            var pack = FindPack(row.Name);
+            row.IsApplied = pack is not null && pack.IsAppliedTo(runtime.Options);
+        }
+    }
+
+    /// <summary>
+    /// 删除本地仓库里的规则包。已启用时先撤销再删——库里没了包，撤销入口也就没了，
+    /// 留下「域名还在 hosts 里但找不到来源」的正是 FB-449 那个坑，不能在新入口里重现。
+    /// </summary>
+    public Task DeleteRulePackAsync(string name)
+    {
+        EnsureLocalPacks();
+        var pack = localPacks.FirstOrDefault(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (pack is null)
+        {
+            RulePackResultOk = false;
+            RulePackResult = $"「{name}」不是本地导入的规则包，不能删除";
+            return Task.CompletedTask;
+        }
+
+        var removedDomains = 0;
+        var removedRules = 0;
+        if (pack.IsAppliedTo(runtime.Options))
+        {
+            (removedDomains, removedRules) = pack.RemoveFrom(runtime.Options);
+        }
+
+        if ((removedDomains > 0 || removedRules > 0) && !ConfigLoader.Save(runtime.Options))
+        {
+            RulePackResultOk = false;
+            RulePackResult = "删除前撤销写入配置失败：配置文件不可写，包未删除";
+            runtime.Log.Warn($"删除规则包 {name}：撤销写入配置失败");
+            return Task.CompletedTask;
+        }
+
+        if (!RulePackStore.Remove(runtime.Paths.Root, name, out var error))
+        {
+            RulePackResultOk = false;
+            RulePackResult = $"删除失败：{error}";
+            return Task.CompletedTask;
+        }
+
+        localPacks.RemoveAll(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+        RefreshRulePackRows();
+        if (removedDomains > 0 || removedRules > 0)
+        {
+            HostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
+        }
+
+        RulePackResultOk = true;
+        RulePackResult = removedDomains > 0 || removedRules > 0
+            ? $"已删除「{name}」：先撤销了 {removedDomains} 个域名、{removedRules} 条规则"
+            : $"已删除「{name}」（它当时未启用，配置未改动）";
+        StatusText = RulePackResult;
+        runtime.Log.Info($"删除本地规则包 {name}：撤销 -{removedDomains} 域名 / -{removedRules} 规则");
+        return Task.CompletedTask;
+    }
+
+    // ==================== 在线规则源 ====================
+
+    /// <summary>规则源地址，落盘到配置的 RuleFeedUrl；留空表示不启用在线同步。</summary>
+    public string RuleFeedInput
+    {
+        get => ruleFeedInput;
+        set => SetField(ref ruleFeedInput, value);
+    }
+
+    /// <summary>
+    /// 从规则源同步：只把包存进本地仓库并刷新列表，**不自动启用**。
+    /// 网络内容直接改 hosts/路由清单风险太高，启用必须由用户逐包点。
+    /// </summary>
+    public async Task SyncRuleFeedAsync()
+    {
+        if (ruleFeedSyncing)
+        {
+            return;
+        }
+
+        var url = (RuleFeedInput ?? string.Empty).Trim();
+        runtime.Options.RuleFeedUrl = url.Length == 0 ? null : url;
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            RulePackResultOk = false;
+            RulePackResult = "规则源地址保存失败：配置文件不可写";
+            return;
+        }
+
+        Raise(nameof(RuleFeedHint));
+
+        if (url.Length == 0)
+        {
+            RulePackResultOk = true;
+            RulePackResult = "已清空规则源地址，在线同步关闭";
+            return;
+        }
+
+        ruleFeedSyncing = true;
+        RulePackResultOk = true;
+        RulePackResult = "正在从规则源同步…";
+        try
+        {
+            var (packs, error) = await RulePackStore.FetchAsync(url, TimeSpan.FromSeconds(15));
+            if (packs.Count == 0)
+            {
+                RulePackResultOk = false;
+                RulePackResult = $"规则源同步失败：{error}";
+                runtime.Log.Warn($"规则源同步失败（{url}）：{error}");
+                return;
+            }
+
+            EnsureLocalPacks();
+            var saved = 0;
+            var failed = 0;
+            foreach (var pack in packs)
+            {
+                if (RulePackStore.Save(runtime.Paths.Root, pack, out _))
+                {
+                    localPacks.RemoveAll(item => string.Equals(item.Name, pack.Name, StringComparison.OrdinalIgnoreCase));
+                    localPacks.Add(pack);
+                    saved++;
+                }
+                else
+                {
+                    failed++;
+                }
+            }
+
+            RefreshRulePackRows();
+            RulePackResultOk = failed == 0;
+            RulePackResult = failed == 0
+                ? $"规则源已同步 {saved} 份包（未自动启用，点「启用」才生效）"
+                : $"规则源同步 {saved} 份，{failed} 份写入失败";
+            runtime.Log.Info($"规则源同步：{saved} 份成功 / {failed} 份失败（{url}）");
+        }
+        finally
+        {
+            ruleFeedSyncing = false;
+        }
+    }
+
+    public string RuleFeedHint => string.IsNullOrWhiteSpace(runtime.Options.RuleFeedUrl)
+        ? "留空表示不使用在线规则源；填入 https 链接后点「同步」只会下载，不会自动启用"
+        : $"当前规则源：{runtime.Options.RuleFeedUrl}";
+
     private void RefreshRuntimeState()
     {
         // 这个方法跑在 UI 线程的定时器上：它停了说明界面卡了，
@@ -2069,6 +2973,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         AppSession.UiTick();
 
         IsRunning = runtime.Server.IsRunning;
+
+        // 系统代理状态以注册表真值为准：用户可能在系统设置里手动关掉，界面必须跟着变。
+        RefreshSystemProxyState();
 
         // 文案映射抽到 Core RuntimeStatusText，口径与原内联实现一致。
         ConnectText = RuntimeStatusText.ConnectText(
@@ -2163,11 +3070,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             pieces.Add($"CONNECT {options.ConnectProxyPort}");
         }
 
+        if (runtime.Socks5Server.IsListening)
+        {
+            pieces.Add($"SOCKS5 {options.Socks5Port}");
+        }
+
         var mode = string.Join("  ·  ", pieces);
         if (LinkModeText != mode)
         {
             LinkModeText = mode;
         }
+
+        UpdateAccelState(hostsApplied);
 
         var dnsPort = runtime.LocalDns.Port;
         var dns = !options.EnableLocalDns
@@ -2209,6 +3123,43 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         foreach (var row in rows)
         {
             LinkRows.Add(row);
+        }
+    }
+
+    /// <summary>
+    /// 把「加速是否生效」归成一句话。判定只看可观察事实：
+    /// 服务有没有跑、443 是否被占降级、探测域名有没有一个可用——不去猜用户感知。
+    /// </summary>
+    private void UpdateAccelState(bool hostsApplied)
+    {
+        var total = Domains.Count;
+        var ok = Domains.Count(item => item.IsOk);
+
+        string text;
+        if (!IsRunning)
+        {
+            text = "未生效（未运行）";
+        }
+        else if (runtime.ListenMode == ProxyListenMode.PortDegraded)
+        {
+            text = "部分生效（443 被占）";
+        }
+        else if (!hostsApplied && !runtime.ConnectServer.IsListening)
+        {
+            text = "未生效（未接管）";
+        }
+        else if (ok == 0 && total > 0)
+        {
+            text = "接管中，暂无可达域名";
+        }
+        else
+        {
+            text = $"生效中 {ok}/{total}";
+        }
+
+        if (AccelStateText != text)
+        {
+            AccelStateText = text;
         }
     }
 
@@ -2769,6 +3720,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
         }
 
+        // 退出前先还原系统代理：这是整机级别的设置，比 hosts 更不能留在接管状态。
+        if (systemProxy is not null)
+        {
+            try
+            {
+                if (systemProxy.IsEnabled || systemProxy.HasBackup)
+                {
+                    systemProxy.Disable();
+                    runtime.Log.Info("退出时已还原系统代理");
+                }
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"退出时还原系统代理失败：{ex.Message}");
+            }
+        }
+
         await runtime.DisposeAsync();
     }
 
@@ -2996,6 +3964,62 @@ public sealed class DomainStatus : INotifyPropertyChanged
     }
 
     private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+/// <summary>首次引导的一步：标题 + 一句话说明 + 三条要点。</summary>
+public sealed record GuideStep(string Title, string Body, string[] Bullets);
+
+/// <summary>设置页里的一行规则包，IsApplied 决定按钮显示「启用」还是「已启用」。</summary>
+public sealed class RulePackRow : INotifyPropertyChanged
+{
+    private bool isApplied;
+
+    public RulePackRow(string name, string description, int domainCount, bool isBuiltIn = true, int ruleCount = 0)
+    {
+        Name = name;
+        Description = description;
+        DomainCount = domainCount;
+        IsBuiltIn = isBuiltIn;
+        RuleCount = ruleCount;
+    }
+
+    public string Name { get; }
+
+    public string Description { get; }
+
+    public int DomainCount { get; }
+
+    /// <summary>内置包还是导入的包。导入的包会一直留在列表里，重启后也能撤销。</summary>
+    public bool IsBuiltIn { get; }
+
+    public int RuleCount { get; }
+
+    public string SourceText => IsBuiltIn ? "内置" : "导入";
+
+    public string Summary => RuleCount > 0
+        ? $"{DomainCount} 个域名 · {RuleCount} 条规则"
+        : $"{DomainCount} 个域名";
+
+    public bool IsApplied
+    {
+        get => isApplied;
+        set
+        {
+            if (isApplied == value)
+            {
+                return;
+            }
+
+            isApplied = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsApplied)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ActionText)));
+        }
+    }
+
+    /// <summary>已启用时按钮变成「撤销」，点它把这份包带来的条目撤回去。</summary>
+    public string ActionText => isApplied ? "撤销" : "启用";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }
 
 
