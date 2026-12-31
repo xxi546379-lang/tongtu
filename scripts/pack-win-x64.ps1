@@ -48,16 +48,26 @@ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 $size = (Get-Item -LiteralPath $zip).Length
 
-# 校验和清单：README 里写了「每轮归档附 SHA256SUMS」，所以脚本必须真的产出它
+# 校验和清单：README 里写了「每轮归档附 SHA256SUMS」，所以脚本必须真的产出它。
+# 用「解析已有行 → 覆盖同名 → 整体重写」：早先的 Get-Content + Set-Content 追写在
+# PowerShell 5.1 与 7 混跑、或文件末尾没有换行时会把多行粘成一行并丢掉已有条目（0.0.0.30 踩到过）。
+function Update-Sha256Sums {
+    param([string]$Path, [string]$Leaf, [string]$Hash)
+    $map = [ordered]@{}
+    if (Test-Path -LiteralPath $Path) {
+        foreach ($line in Get-Content -LiteralPath $Path) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+                $map[$matches[2]] = $matches[1].ToLowerInvariant()
+            }
+        }
+    }
+    $map[$Leaf] = $Hash.ToLowerInvariant()
+    $out = @($map.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Value)  $($_.Name)" })
+    Set-Content -LiteralPath $Path -Value $out -Encoding ASCII
+}
+
 $sums = Join-Path $dist "tongtu-$Version-SHA256SUMS.txt"
-$line = "$($hash.ToLower())  $(Split-Path -Leaf $zip)"
-if (Test-Path -LiteralPath $sums) {
-    $kept = Get-Content -LiteralPath $sums | Where-Object { $_ -notmatch [regex]::Escape((Split-Path -Leaf $zip)) }
-    ($kept + $line) | Set-Content -LiteralPath $sums -Encoding utf8
-}
-else {
-    $line | Set-Content -LiteralPath $sums -Encoding utf8
-}
+Update-Sha256Sums -Path $sums -Leaf (Split-Path -Leaf $zip) -Hash $hash
 
 Write-Output "ZIP: $zip"
 Write-Output "SIZE: $size"

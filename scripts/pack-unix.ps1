@@ -67,18 +67,26 @@ chmod +x ./Tongtu.Cli 2>/dev/null || true
 
 $results | Format-Table -AutoSize
 
-# 与 Windows 包共用一份 SHA256SUMS：两个脚本都往同一个文件里追加/覆盖同名行
+# 与 Windows 包共用一份 SHA256SUMS：解析已有行 → 覆盖同名 → 整体重写。
+# 早先的追写方式在 PowerShell 5.1 与 7 混跑时会粘行并丢掉 Windows 那一条（0.0.0.30 踩到过）。
+function Update-Sha256Sums {
+    param([string]$Path, [string]$Leaf, [string]$Hash)
+    $map = [ordered]@{}
+    if (Test-Path -LiteralPath $Path) {
+        foreach ($line in Get-Content -LiteralPath $Path) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+                $map[$matches[2]] = $matches[1].ToLowerInvariant()
+            }
+        }
+    }
+    $map[$Leaf] = $Hash.ToLowerInvariant()
+    $out = @($map.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Value)  $($_.Name)" })
+    Set-Content -LiteralPath $Path -Value $out -Encoding ASCII
+}
+
 $sums = Join-Path $dist "tongtu-$Version-SHA256SUMS.txt"
 foreach ($r in $results) {
-    $leaf = Split-Path -Leaf $r.Zip
-    $line = "$($r.Sha256.ToLower())  $leaf"
-    if (Test-Path -LiteralPath $sums) {
-        $kept = Get-Content -LiteralPath $sums | Where-Object { $_ -notmatch [regex]::Escape($leaf) }
-        ($kept + $line) | Set-Content -LiteralPath $sums -Encoding utf8
-    }
-    else {
-        $line | Set-Content -LiteralPath $sums -Encoding utf8
-    }
+    Update-Sha256Sums -Path $sums -Leaf (Split-Path -Leaf $r.Zip) -Hash $r.Sha256
 }
 
 Write-Output "SUMS: $sums"

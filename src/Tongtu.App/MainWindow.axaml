@@ -536,6 +536,10 @@
               </ComboBox.ItemTemplate>
             </ComboBox>
             <TextBlock Grid.Column="2" Text="{Binding DiagnoseSummary}" Classes="muted" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="3" Margin="16,0,16,0" Spacing="2" VerticalAlignment="Center"
+                        IsVisible="{Binding HasDiagnoseScopeHint}">
+              <TextBlock Text="{Binding DiagnoseScopeHint}" Classes="micro" TextWrapping="Wrap" />
+            </StackPanel>
             <Button Grid.Column="4" Content="重新诊断" Classes="primary" Click="OnDiagnoseClick" />
           </Grid>
 

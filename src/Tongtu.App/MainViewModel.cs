@@ -171,6 +171,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     private string healthSentence = "尚未测速";
     private string availableDomainsText = "-";
     private string domainsSummary = "等待首次测速";
+    private string diagnoseScopeHint = string.Empty;
     private string certText = "检测中";
     private string certHint = string.Empty;
     private bool certOk;
@@ -411,6 +412,25 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     public string AvailableDomainsText { get => availableDomainsText; private set => SetField(ref availableDomainsText, value); }
 
     public string DomainsSummary { get => domainsSummary; private set => SetField(ref domainsSummary, value); }
+
+    /// <summary>
+    /// 诊断页口径说明：只在出现「通但有隐患」时显示。
+    /// 首页「可用域名 ok/总 · 全部可达」只看 TCP 能否连上，诊断看五步，
+    /// 两个数同时出现（10/10 可达 + 7 个隐患）是正常的，不解释就被当成 bug。
+    /// </summary>
+    public string DiagnoseScopeHint
+    {
+        get => diagnoseScopeHint;
+        private set
+        {
+            if (SetField(ref diagnoseScopeHint, value))
+            {
+                Raise(nameof(HasDiagnoseScopeHint));
+            }
+        }
+    }
+
+    public bool HasDiagnoseScopeHint => !string.IsNullOrEmpty(diagnoseScopeHint);
 
     /// <summary>
     /// 状态页「加速是否生效」一句话结论。原来要看三个地方（链路文案、可用域名数、
@@ -1950,6 +1970,11 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             // 只看探测域名 TCP 能否连上），诊断写的是五步口径（DNS/TCP/TLS/证书/内容）。
             // 旧文案「失败 0 · 需注意 7」和「10/10 可达」并排，会被读成自相矛盾。
             DiagnoseSummary = $"诊断完成 · {Diagnoses.Count} 个域名 · 失败 {failed} · 通但有隐患 {warned} · 耗时 {watch.Elapsed.TotalSeconds:F1}s";
+            // 有隐患才需要解释口径；全绿时多一行说明只会碍眼。
+            DiagnoseScopeHint = warned == 0
+                ? string.Empty
+                : "「通但有隐患」＝能连上，但 DNS/TCP/TLS/证书/内容五步里有异常（多数是证书被放宽）。" +
+                  "首页「可用域名 10/10 · 全部可达」只看能否连上，两个数同时成立是正常的。";
             StatusText = DiagnoseSummary;
             // DiagnoseSummary 本身已以「诊断完成」开头，这里再加前缀会变成「诊断完成：诊断完成 · …」。
             runtime.Log.Info(DiagnoseSummary);
