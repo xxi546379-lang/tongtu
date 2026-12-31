@@ -47,6 +47,18 @@ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 $size = (Get-Item -LiteralPath $zip).Length
+
+# 校验和清单：README 里写了「每轮归档附 SHA256SUMS」，所以脚本必须真的产出它
+$sums = Join-Path $dist "tongtu-$Version-SHA256SUMS.txt"
+$line = "$($hash.ToLower())  $(Split-Path -Leaf $zip)"
+if (Test-Path -LiteralPath $sums) {
+    $kept = Get-Content -LiteralPath $sums | Where-Object { $_ -notmatch [regex]::Escape((Split-Path -Leaf $zip)) }
+    ($kept + $line) | Set-Content -LiteralPath $sums -Encoding utf8
+}
+else {
+    $line | Set-Content -LiteralPath $sums -Encoding utf8
+}
+
 Write-Output "ZIP: $zip"
 Write-Output "SIZE: $size"
 Write-Output "SHA256: $hash"

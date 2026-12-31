@@ -66,3 +66,19 @@ chmod +x ./Tongtu.Cli 2>/dev/null || true
 }
 
 $results | Format-Table -AutoSize
+
+# 与 Windows 包共用一份 SHA256SUMS：两个脚本都往同一个文件里追加/覆盖同名行
+$sums = Join-Path $dist "tongtu-$Version-SHA256SUMS.txt"
+foreach ($r in $results) {
+    $leaf = Split-Path -Leaf $r.Zip
+    $line = "$($r.Sha256.ToLower())  $leaf"
+    if (Test-Path -LiteralPath $sums) {
+        $kept = Get-Content -LiteralPath $sums | Where-Object { $_ -notmatch [regex]::Escape($leaf) }
+        ($kept + $line) | Set-Content -LiteralPath $sums -Encoding utf8
+    }
+    else {
+        $line | Set-Content -LiteralPath $sums -Encoding utf8
+    }
+}
+
+Write-Output "SUMS: $sums"
