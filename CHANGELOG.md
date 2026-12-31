@@ -1,3 +1,14 @@
+## 0.0.0.20
+- 修 git / curl 等命令行工具连不上 GitHub：这类工具走 Windows schannel 且严格校验吊销，
+  自签 MITM 证书一律被拒（CRYPT_E_NO_REVOCATION_CHECK）。现在 github.com / api.github.com /
+  *.githubusercontent.com 优先走裸隧道（上游真证书），被 SNI 阻断时才回退 MITM。
+  `git clone/push`、`curl` 不再需要 `sslVerify`/`--ssl-no-revoke` 之类的开关。
+
+## 0.0.0.19
+- 加速方式新增三档一键预设：标准（hosts + CONNECT + SOCKS5）、仅代理（不写 hosts，退出不残留系统改动）、
+  仅 hosts（关掉代理入口，少两个监听端口）。
+- 预设按钮下方就地显示切换结果；非管理员点「仅 hosts」时明确提示「hosts 未写入，需要以管理员身份运行」，
+  不再假装成功。
 # 变更记录
 
 版本号只来自 `Directory.Build.props`；每条按「用户能感知的变化」写，内部重构单独标注。
