@@ -46,6 +46,9 @@ public partial class MainWindow : Window
 
         Opened += OnOpened;
 
+        // 配置档列表是磁盘上的目录内容，界面起来时读一次
+        viewModel.RefreshProfiles();
+
         // 设置页两列布局必须跟着窗口宽度走。
         // 教训：不能拿 ScrollViewer 自己的宽度做基准——它的水平滚动被关掉以后，
         // 内容超宽会把它的期望宽度一起撑大，越设越宽形成正反馈，右侧照样跑到窗口外。
@@ -627,7 +630,13 @@ public partial class MainWindow : Window
 
     private void OnSaveFeedbackEmailClick(object? sender, RoutedEventArgs e) => Run(viewModel.SaveFeedbackEmailAsync, "保存反馈邮箱");
 
-    private void OnInstallCaClick(object? sender, RoutedEventArgs e) => Run(viewModel.InstallCaAsync, "安装 CA");
+    // 安装根证书会改本机信任存储：先确认再执行，别让一次误点变成「所有 https 都由本地 CA 重签」
+    private void OnInstallCaClick(object? sender, RoutedEventArgs e) => viewModel.AskConfirm(
+        "安装根证书？",
+        "会把通途根证书装进「当前用户 → 受信任的根证书颁发机构」，之后被接管域名的 https 由本机现场签发。"
+        + "不装也能用（git clone、下载不受影响），只有「浏览器访问 GitHub 网页」这类需要解密的场景才要装。",
+        viewModel.InstallCaAsync,
+        "安装");
 
     private void OnExportPacClick(object? sender, RoutedEventArgs e) => Run(viewModel.ExportPacAsync, "导出 PAC");
 
@@ -635,7 +644,13 @@ public partial class MainWindow : Window
 
     private void OnResetHostsDomainsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ResetHostsDomainsAsync, "清空接管域名");
 
-    private void OnApplyHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ApplyHostsAsync, "写入 hosts");
+    // 写 hosts 是改系统文件里的域名映射，先确认：这一动作会被安全软件拦、也会影响全机域名解析
+    private void OnApplyHostsClick(object? sender, RoutedEventArgs e) => viewModel.AskConfirm(
+        "写入 hosts？",
+        "会把当前接管域名写进系统 hosts（指向本机 127.0.0.1），由通途接管这些域名的连接。"
+        + "需要管理员权限；停止代理或退出程序时会自动还原，不会把网络改坏后留在那里。",
+        viewModel.ApplyHostsAsync,
+        "写入");
 
     /// <summary>
     /// 域名诊断页那颗「写入 / 还原 hosts」按钮：按当前状态决定做哪件事。
@@ -645,11 +660,19 @@ public partial class MainWindow : Window
     {
         if (viewModel.IsHostsApplied)
         {
-            Run(viewModel.RestoreHostsAsync, "还原 hosts");
+            viewModel.AskConfirm(
+                "还原 hosts？",
+                "会删掉通途写入的 hosts 条目，被接管域名立刻回到直连（当前网络下多半会连不上）。",
+                viewModel.RestoreHostsAsync,
+                "还原");
             return;
         }
 
-        Run(viewModel.ApplyHostsAsync, "写入 hosts");
+        viewModel.AskConfirm(
+            "写入 hosts？",
+            "会把当前接管域名写进系统 hosts（指向本机 127.0.0.1），由通途接管这些域名的连接。停止代理或退出程序时自动还原。",
+            viewModel.ApplyHostsAsync,
+            "写入");
     }
 
     /// <summary>
@@ -674,11 +697,41 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnRestoreHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.RestoreHostsAsync, "还原 hosts");
+    private void OnRestoreHostsClick(object? sender, RoutedEventArgs e) => viewModel.AskConfirm(
+        "还原 hosts？",
+        "会删掉通途写入的 hosts 条目，被接管域名立刻回到直连（当前网络下多半会连不上）。加速随之失效。",
+        viewModel.RestoreHostsAsync,
+        "还原");
 
     private void OnOpenCertClick(object? sender, RoutedEventArgs e) => viewModel.OpenCertFolder();
 
     private void OnDiagnoseClick(object? sender, RoutedEventArgs e) => Run(viewModel.DiagnoseAsync, "诊断");
+
+    // ---------- 敏感操作确认层 ----------
+
+    private void OnConfirmAcceptClick(object? sender, RoutedEventArgs e) => Run(viewModel.ConfirmAcceptAsync, "确认执行");
+
+    private void OnConfirmCancelClick(object? sender, RoutedEventArgs e) => viewModel.ConfirmCancel();
+
+    // ---------- 配置档 ----------
+
+    private void OnSaveProfileClick(object? sender, RoutedEventArgs e) => Run(viewModel.SaveProfileAsync, "保存配置档");
+
+    private void OnUseProfileClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string name })
+        {
+            Run(() => viewModel.UseProfileAsync(name), "切换配置档");
+        }
+    }
+
+    private void OnDeleteProfileClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string name })
+        {
+            Run(() => viewModel.DeleteProfileAsync(name), "删除配置档");
+        }
+    }
 
     // ---------- 首次引导 ----------
 

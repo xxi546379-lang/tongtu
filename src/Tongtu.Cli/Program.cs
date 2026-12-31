@@ -62,6 +62,7 @@ var valueFlags = new HashSet<string>(StringComparer.Ordinal)
 {
     "--config", "--resolve", "--http-port", "--https-port", "--ssh-port", "--git-port",
     "--connect-port", "--inspect-interval", "--sniff-timeout", "--https-backend-port", "--ssh443-port",
+    "--profile-save", "--profile-use", "--profile-delete",
 };
 if (args.Length > 0 && valueFlags.Contains(args[^1]))
 {
@@ -79,6 +80,7 @@ var knownFlags = new HashSet<string>(StringComparer.Ordinal)
     "--ssh-port", "--ssh443-port", "--https-backend-port", "--sniff-timeout", "--git-port",
     "--inspect-interval", "--connect-port", "--enable-ssh443", "--enable-connect",
     "--disable-ssh", "--enable-git", "--verbose",
+    "--profile-list", "--profile-save", "--profile-use", "--profile-delete",
 };
 for (var i = 0; i < args.Length; i++)
 {
@@ -521,6 +523,108 @@ if (args.Contains("--install-ca"))
         Console.Error.WriteLine($"安装 CA 失败：{ex.Message}");
         return 1;
     }
+}
+
+if (args.Contains("--profile-list"))
+{
+    var names = ProfileStore.List(runtime.Paths.Root);
+    if (names.Count == 0)
+    {
+        Console.WriteLine("还没有配置档。用 --profile-save <名字> 把当前配置存成一份。");
+        return 0;
+    }
+
+    foreach (var name in names)
+    {
+        Console.WriteLine(name);
+    }
+
+    return 0;
+}
+
+if (args.Contains("--profile-save"))
+{
+    var name = GetValue(args, "--profile-save");
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        Console.WriteLine("用法：--profile-save <名字>（名字只能用字母、数字、汉字、- 和 _）");
+        return 2;
+    }
+
+    try
+    {
+        var json = File.ReadAllText(runtime.Paths.ConfigPath);
+        if (!ProfileStore.Save(runtime.Paths.Root, name, json, out var error))
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+
+        Console.WriteLine($"已保存配置档：{name}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"保存配置档失败：{ex.Message}");
+        return 1;
+    }
+}
+
+if (args.Contains("--profile-use"))
+{
+    var name = GetValue(args, "--profile-use");
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        Console.WriteLine("用法：--profile-use <名字>");
+        return 2;
+    }
+
+    if (!ProfileStore.TryRead(runtime.Paths.Root, name, out var json, out var error) || json is null)
+    {
+        Console.Error.WriteLine(error);
+        return 1;
+    }
+
+    try
+    {
+        // 切换前留底，选错档还能用 --profile-use _before-switch 整份退回去
+        if (File.Exists(runtime.Paths.ConfigPath))
+        {
+            ProfileStore.Save(
+                runtime.Paths.Root,
+                ProfileStore.BackupName,
+                File.ReadAllText(runtime.Paths.ConfigPath),
+                out _);
+        }
+
+        File.WriteAllText(runtime.Paths.ConfigPath, json);
+        Console.WriteLine($"已切换到配置档：{name}（重启程序生效；切换前的配置留在 profiles\\{ProfileStore.BackupName}.json）");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"切换配置档失败：{ex.Message}");
+        return 1;
+    }
+}
+
+if (args.Contains("--profile-delete"))
+{
+    var name = GetValue(args, "--profile-delete");
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        Console.WriteLine("用法：--profile-delete <名字>");
+        return 2;
+    }
+
+    if (!ProfileStore.Delete(runtime.Paths.Root, name, out var error))
+    {
+        Console.Error.WriteLine(error);
+        return 1;
+    }
+
+    Console.WriteLine($"已删除配置档：{name}");
+    return 0;
 }
 
 PrintHelp();

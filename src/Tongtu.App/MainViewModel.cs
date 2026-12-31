@@ -20,7 +20,7 @@ using Tongtu.Core.Update;
 
 namespace Tongtu.App;
 
-public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
+public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 {
     private readonly AppRuntime runtime;
     private readonly HostsGuard hostsGuard;
@@ -3278,7 +3278,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (packs.Count == 0)
             {
                 RulePackResultOk = false;
-                RulePackResult = $"规则源同步失败：{error}";
+                RulePackResult = $"规则源同步失败：{error}。{OfflineFallbackText()}";
                 runtime.Log.Warn($"规则源同步失败（{url}）：{error}");
                 return;
             }
@@ -3305,6 +3305,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             RulePackResult = failed == 0
                 ? $"规则源已同步 {saved} 份包（未自动启用，点「启用」才生效）"
                 : $"规则源同步 {saved} 份，{failed} 份写入失败";
+            RecordFeedSync(url, saved);
             runtime.Log.Info($"规则源同步：{saved} 份成功 / {failed} 份失败（{url}）");
         }
         catch (Exception ex)
@@ -3312,7 +3313,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             // FetchAsync 正常会自己把错误包在元组里返回；这里兜底未预料的异常，
             // 否则界面会一直停在「正在从规则源同步…」，看着像卡死。
             RulePackResultOk = false;
-            RulePackResult = $"规则源同步失败：{ex.Message}";
+            RulePackResult = $"规则源同步失败：{ex.Message}。{OfflineFallbackText()}";
             runtime.Log.Warn($"规则源同步异常（{url}）：{ex.Message}");
         }
         finally
@@ -3321,9 +3322,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    public string RuleFeedHint => string.IsNullOrWhiteSpace(runtime.Options.RuleFeedUrl)
-        ? "留空表示不使用在线规则源；填入 https 链接后点「同步」只会下载，不会自动启用"
-        : $"当前规则源：{runtime.Options.RuleFeedUrl}";
+    public string RuleFeedHint
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(runtime.Options.RuleFeedUrl))
+            {
+                return "留空表示不使用在线规则源；填入 https 链接后点「同步」只会下载，不会自动启用";
+            }
+
+            var state = ReadFeedSyncState();
+            var suffix = state is null
+                ? "尚未成功同步过，当前用的是本地已存的规则包"
+                : $"上次成功同步 {state.At:yyyy-MM-dd HH:mm}（{state.Packs} 份），失败时沿用本地已存包";
+            return $"当前规则源：{runtime.Options.RuleFeedUrl} · {suffix}";
+        }
+    }
 
     private void RefreshRuntimeState()
     {
@@ -3560,12 +3574,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         certCheckedAt = DateTime.Now;
+        var daysLeft = int.MaxValue;
+        var notAfter = DateTime.MinValue;
         try
         {
             var status = runtime.Certs.GetCaStatus();
             certCheckValue = status.Trusted;
             var thumb = status.Thumbprint;
             CertDetail = $"指纹 {(thumb.Length >= 8 ? thumb[..8] + "…" : thumb)} · 到期 {status.NotAfter:yyyy-MM-dd}";
+            notAfter = status.NotAfter;
+            daysLeft = (status.NotAfter.Date - DateTime.Now.Date).Days;
         }
         catch (Exception)
         {
@@ -3575,7 +3593,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         CertOk = certCheckValue;
         CertText = RuntimeStatusText.CertText(certCheckValue);
-        CertHint = RuntimeStatusText.CertHint(certCheckValue);
+        var hint = RuntimeStatusText.CertHint(certCheckValue);
+
+        // 临期引导：根证书 10 年，但用户机器可能装的是几年前的旧 CA，
+        // 到期前静默失效表现为「突然所有 https 页面报证书错误」，这里提前 90 天说清楚。
+        if (daysLeft is < 90)
+        {
+            hint = daysLeft <= 0
+                ? $"{hint} 根证书已过期（到期 {notAfter:yyyy-MM-dd}），点「安装证书」重新签发并安装。"
+                : $"{hint} 根证书还有 {daysLeft} 天到期，建议点「安装证书」换新证（旧证自动清理）。";
+        }
+
+        CertHint = hint;
     }
 
     private bool SafeIsHostsApplied()

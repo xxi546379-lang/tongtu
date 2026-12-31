@@ -679,7 +679,7 @@
         <!-- ================= 设置 ================= -->
         <ScrollViewer x:Name="SettingsScroll" IsVisible="{Binding IsSettingsPage}" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,20,*" RowDefinitions="Auto,20,Auto,20,Auto,20,Auto,20,Auto,20,Auto">
+          <Grid x:Name="SettingsGrid" ColumnDefinitions="*,20,*" RowDefinitions="Auto,20,Auto,20,Auto,20,Auto,20,Auto,20,Auto,20,Auto">
 
             <Border Grid.Row="0" Grid.Column="0" Classes="card">
               <StackPanel Spacing="14">
@@ -939,18 +939,24 @@
                 <TextBox Text="{Binding HostsDomainsText, Mode=TwoWay}" AcceptsReturn="True"
                          Height="132" FontSize="12.5" TextWrapping="NoWrap"
                          Watermark="gist.github.com&#10;objects.githubusercontent.com&#10;codeload.github.com" />
-                <Grid ColumnDefinitions="*,Auto">
-                  <StackPanel Grid.Column="0" Spacing="2">
-                    <TextBlock Text="同时接管 GitHub 主站" Classes="body-strong" />
-                    <TextBlock Text="打开后 github.com / api.github.com 也写进 hosts；TLS 改由本地证书重签，登录、OAuth 授权类流程可能被打断。默认关。"
-                               Classes="micro" TextWrapping="Wrap" />
+                <!-- 高级选项收进折叠区：域名清单与主站开关是低频高风险的设置，
+                     展开在首屏会把「保存接管域名」这类常用动作挤走 -->
+                <Expander Header="高级：域名清单与主站接管" IsExpanded="False">
+                  <StackPanel Spacing="12" Margin="0,10,0,0">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2">
+                        <TextBlock Text="同时接管 GitHub 主站" Classes="body-strong" />
+                        <TextBlock Text="打开后 github.com / api.github.com 也写进 hosts；TLS 改由本地证书重签，登录、OAuth 授权类流程可能被打断。默认关。"
+                                   Classes="micro" TextWrapping="Wrap" />
+                      </StackPanel>
+                      <ToggleSwitch Grid.Column="1" IsChecked="{Binding HostMainSite, Mode=TwoWay}"
+                                    OnContent="" OffContent="" VerticalAlignment="Center" />
+                    </Grid>
+                    <TextBlock Text="{Binding HostsDomainsResult}" IsVisible="{Binding HasHostsDomainsResult}"
+                               Classes="micro" Classes.ok="{Binding HostsDomainsResultOk}"
+                               Classes.warn="{Binding !HostsDomainsResultOk}" TextWrapping="Wrap" />
                   </StackPanel>
-                  <ToggleSwitch Grid.Column="1" IsChecked="{Binding HostMainSite, Mode=TwoWay}"
-                                OnContent="" OffContent="" VerticalAlignment="Center" />
-                </Grid>
-                <TextBlock Text="{Binding HostsDomainsResult}" IsVisible="{Binding HasHostsDomainsResult}"
-                           Classes="micro" Classes.ok="{Binding HostsDomainsResultOk}"
-                           Classes.warn="{Binding !HostsDomainsResultOk}" TextWrapping="Wrap" />
+                </Expander>
               </StackPanel>
             </Border>
 
@@ -1004,30 +1010,94 @@
                            Classes="micro" Classes.ok="{Binding RulePackResultOk}"
                            Classes.warn="{Binding !RulePackResultOk}" TextWrapping="Wrap" />
 
-                <!-- 在线规则源：只下载不自动启用，必须用户逐包点「启用」 -->
-                <Border Height="1" Background="{DynamicResource BorderBrush}" />
-                <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto">
-                  <TextBlock Grid.Row="0" Grid.Column="0" Text="在线规则源" Classes="label"
-                             VerticalAlignment="Center" />
-                  <!-- 占位文案写「粘贴…」，不写 https://…/tongtu-rulepacks.json：
-                       原来那个示例看着就像已经填好的地址，非技术用户会以为已经配好了，
-                       点「保存并同步」没反应就以为坏了 -->
-                  <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding RuleFeedInput, Mode=TwoWay}"
-                           Width="360" Watermark="粘贴规则源地址（留空=不在线同步）" Margin="0,0,8,0" />
-                  <Button Grid.Row="0" Grid.Column="2" Content="保存并同步" Classes="plain"
-                          Click="OnSyncRuleFeedClick" />
-                  <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding RuleFeedHint}"
-                             Classes="micro" TextWrapping="Wrap" Margin="0,6,0,0" />
+                <!-- 在线规则源：只下载不自动启用，必须用户逐包点「启用」。
+                     低频配置收进折叠区，规则包列表与「启用」按钮留在外面 -->
+                <Expander Header="高级：在线规则源与规则格式" IsExpanded="False">
+                  <StackPanel Spacing="12" Margin="0,10,0,0">
+                    <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto">
+                      <TextBlock Grid.Row="0" Grid.Column="0" Text="在线规则源" Classes="label"
+                                 VerticalAlignment="Center" />
+                      <!-- 占位文案写「粘贴…」，不写 https://…/tongtu-rulepacks.json：
+                           原来那个示例看着就像已经填好的地址，非技术用户会以为已经配好了，
+                           点「保存并同步」没反应就以为坏了 -->
+                      <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding RuleFeedInput, Mode=TwoWay}"
+                               Width="360" Watermark="粘贴规则源地址（留空=不在线同步）" Margin="0,0,8,0" />
+                      <Button Grid.Row="0" Grid.Column="2" Content="保存并同步" Classes="plain"
+                              Click="OnSyncRuleFeedClick" />
+                      <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding RuleFeedHint}"
+                                 Classes="micro" TextWrapping="Wrap" Margin="0,6,0,0" />
+                    </Grid>
+
+                    <TextBlock Text="格式与 config.json 的 RouteRules 同口径：{ &quot;Name&quot;: &quot;...&quot;, &quot;Domains&quot;: [&quot;example.com&quot;], &quot;RouteRules&quot;: { &quot;*.example.com&quot;: { &quot;TlsSni&quot;: true } } }"
+                               Classes="micro" TextWrapping="Wrap" />
+                    <TextBlock Text="规则源支持单个包、包数组，或 { &quot;Packs&quot;: [ … ] } 包装；导入和同步进来的包会存进数据目录 rulepacks\，重启后仍在列表里、仍可撤销。同步失败时沿用本地已存的包，不会把清单清空。"
+                               Classes="micro" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Expander>
+              </StackPanel>
+            </Border>
+
+            <!-- 配置档：办公 / 家里 / 精简 各存一份，切换即整体换配置 -->
+            <Border Grid.Row="12" Grid.Column="0" Grid.ColumnSpan="3" Classes="card">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="配置档" Classes="h2" />
+                  <TextBlock Text="把当前配置整体存成一份「办公 / 家里 / 精简」。切换会覆盖 config.json 并在重启后生效；切换前的配置自动留底在 profiles\_before-switch.json。"
+                             Classes="micro" TextWrapping="Wrap" />
+                </StackPanel>
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBox Grid.Column="0" Text="{Binding ProfileName, Mode=TwoWay}" MaxLength="24"
+                           Watermark="配置档名字（如 办公，只能用字母数字汉字 - _）" Margin="0,0,8,0" />
+                  <Button Grid.Column="1" Content="保存当前配置为配置档" Classes="ghost" Click="OnSaveProfileClick" />
                 </Grid>
 
-                <TextBlock Text="格式与 config.json 的 RouteRules 同口径：{ &quot;Name&quot;: &quot;...&quot;, &quot;Domains&quot;: [&quot;example.com&quot;], &quot;RouteRules&quot;: { &quot;*.example.com&quot;: { &quot;TlsSni&quot;: true } } }"
-                           Classes="micro" TextWrapping="Wrap" />
-                <TextBlock Text="规则源支持单个包、包数组，或 { &quot;Packs&quot;: [ … ] } 包装；导入和同步进来的包会存进数据目录 rulepacks\，重启后仍在列表里、仍可撤销。"
-                           Classes="micro" TextWrapping="Wrap" />
+                <ItemsControl ItemsSource="{Binding Profiles}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
+                        <Grid ColumnDefinitions="*,Auto">
+                          <TextBlock Grid.Column="0" Text="{Binding}" FontSize="13" VerticalAlignment="Center" />
+                          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Button Content="切换" Classes="ghost" Tag="{Binding}" Click="OnUseProfileClick"
+                                    ToolTip.Tip="把这份配置写回 config.json，重启程序后生效" />
+                            <Button Content="删除" Classes="plain" Tag="{Binding}" Click="OnDeleteProfileClick"
+                                    ToolTip.Tip="只删这份快照，不影响当前配置" />
+                          </StackPanel>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <TextBlock Text="还没有保存过配置档：上面填个名字点保存，就会把当前 config.json 整份存下来。"
+                           Classes="micro" TextWrapping="Wrap" IsVisible="{Binding !HasProfiles}" />
+
+                <TextBlock Text="{Binding ProfileResult}" IsVisible="{Binding HasProfileResult}"
+                           Classes="micro" Classes.ok="{Binding ProfileResultOk}"
+                           Classes.warn="{Binding !ProfileResultOk}" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
           </Grid>
         </ScrollViewer>
+
+        <!-- ================= 敏感操作确认 ================= -->
+        <Grid IsVisible="{Binding IsConfirmOpen}">
+          <Border Background="{DynamicResource Scrim}" />
+          <Border Width="500" Classes="card" Padding="24"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                  BoxShadow="0 24 60 -20 #66000000">
+            <StackPanel Spacing="14">
+              <TextBlock Text="{Binding ConfirmTitle}" Classes="h2" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding ConfirmMessage}" FontSize="12.5" TextWrapping="Wrap"
+                         Foreground="{DynamicResource Ink2}" />
+              <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right">
+                <Button Content="取消" Classes="plain" Click="OnConfirmCancelClick" AutomationProperties.Name="取消确认" />
+                <Button Content="{Binding ConfirmAcceptText}" Classes="ghost" Click="OnConfirmAcceptClick"
+                        AutomationProperties.Name="确认执行" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </Grid>
 
         <!-- ================= 首次启动引导 ================= -->
         <Grid IsVisible="{Binding IsGuideOpen}">

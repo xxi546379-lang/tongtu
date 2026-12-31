@@ -1,13 +1,15 @@
 # 通途 Tongtu
 
-> 当前构建版本：`0.0.0.28 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
+> 当前构建版本：`0.0.0.29 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
 
 GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、本地证书签发与多端口转发，改善 GitHub 及其相关域名的连接稳定性；附带域名测速巡检、连接与故障日志、崩溃留痕能力。
 
 ## 文档
 
 - [Linux 快速使用说明](docs/linux-quickstart.md)（CLI 编译、自检、`--serve`）
-- [优化与待补功能清单](docs/optimization-roadmap.md)
+- [macOS 快速使用说明](docs/macos-quickstart.md)（CLI、hosts、`security add-trusted-cert`）
+- [常见问题 FAQ](docs/faq.md)（打不开、证书不受信任、端口占用、命令行报证书错）
+- [待补清单](docs/optimization-roadmap.md)（只列没做的）
 
 ## 功能
 
@@ -23,6 +25,9 @@ GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、
 - 本地 DNS 接管（可选，默认关闭）：`EnableLocalDns` 打开后监听 `127.0.0.1:53`，命中加速清单的域名回本机解析结果，其余原样转发上游（默认 `223.5.5.5:53`）。用于覆盖 hosts 方案管不到的三类流量：应用自带 DoH/DoT、IPv6 优先、安全软件回写 hosts。需自行把系统 DNS 指向 `127.0.0.1` 才生效；端口冲突时改 `LocalDnsPort`，不会改动系统代理与注册表网络设置。
 - 日志：运行、连接失败、故障、原生崩溃 minidump 分类落盘。
 - 通用包：单包内置多 RID 载荷，本机真实运行时长达标后自动清理其他架构载荷。
+- 敏感操作二次确认：写 hosts、还原 hosts、装根证书、覆盖配置档前先弹确认层，说清「会改什么、怎么退回去」，不再靠系统 UAC 兜底。
+- 配置档：把当前 `config.json` 整体存成「办公 / 家里 / 精简」等命名快照，一键切换（切换前自动留底 `profiles\_before-switch.json`，重启生效）。界面在设置页「配置档」，命令行 `--profile-list/--profile-save/--profile-use/--profile-delete`。
+- 规则源离线兜底：同步失败时明说「沿用本地已存的 N 份包」，并记录上次成功同步时间（`rulepack-feed.json`），不清空清单。
 
 ## 安装（Windows）
 
