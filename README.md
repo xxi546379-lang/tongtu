@@ -10,8 +10,8 @@ GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、
 - [macOS 快速使用说明](docs/macos-quickstart.md)（CLI、hosts、`security add-trusted-cert`）
 - [常见问题 FAQ](docs/faq.md)（打不开、证书不受信任、端口占用、命令行报证书错）
 
-> 待补清单（`docs/optimization-roadmap.md`）只留在本地开发目录，不入库：它是给自己看的待办，
-> 放在仓库里容易被当成对外承诺，也常因为过期状态误导读者。
+> 待补清单只留在本地开发目录，不入库：它是给自己看的待办，放在仓库里容易被当成对外承诺，
+> 也常因为过期状态误导读者。
 
 ## 功能
 
