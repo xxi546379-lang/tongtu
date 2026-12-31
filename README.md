@@ -1,6 +1,6 @@
 # 通途 Tongtu
 
-> 当前构建版本：`0.0.0.4 测试版`（Test build），产物见 [Release v0.0.0.4](https://github.com/xxi546379-lang/tongtu/releases/tag/v0.0.0.4)（预发布，含 SHA256 校验和与机器可读清单）；上一版为 [v0.0.0.3](https://github.com/xxi546379-lang/tongtu/releases/tag/v0.0.0.3)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
+> 当前构建版本：`0.0.0.18 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
 
 GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、本地证书签发与多端口转发，改善 GitHub 及其相关域名的连接稳定性；附带域名测速巡检、连接与故障日志、崩溃留痕能力。
 
@@ -18,6 +18,45 @@ GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、
 - 本地 DNS 接管（可选，默认关闭）：`EnableLocalDns` 打开后监听 `127.0.0.1:53`，命中加速清单的域名回本机解析结果，其余原样转发上游（默认 `223.5.5.5:53`）。用于覆盖 hosts 方案管不到的三类流量：应用自带 DoH/DoT、IPv6 优先、安全软件回写 hosts。需自行把系统 DNS 指向 `127.0.0.1` 才生效；端口冲突时改 `LocalDnsPort`，不会改动系统代理与注册表网络设置。
 - 日志：运行、连接失败、故障、原生崩溃 minidump 分类落盘。
 - 通用包：单包内置多 RID 载荷，本机真实运行时长达标后自动清理其他架构载荷。
+
+## 安装（Windows）
+
+发布包是「便携 + 可选安装」双形态，同一份 zip 两种用法：
+
+**便携**：解压后直接双击 `Tongtu.exe`，不写任何安装信息，删目录即卸载。
+
+**安装到当前用户**（不需要管理员权限）：
+
+```powershell
+# 在解压目录里执行
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+
+# 装到自定义目录、不建桌面图标、装完不启动
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -InstallDir D:\Apps\Tongtu -NoDesktop -NoStart
+```
+
+安装脚本做的事只有三件，全部在**当前用户**范围内：
+- 把三个单文件程序复制到 `%LOCALAPPDATA%\Programs\Tongtu`（可 `-InstallDir` 改）；
+- 建开始菜单与桌面快捷方式（`-NoDesktop` 可省）；
+- 写一条当前用户的「应用和功能」卸载项（`HKCU\...\Uninstall\Tongtu`）。
+
+它**不碰系统目录、不改系统代理、不改 hosts** —— 加速方式仍由程序里的开关决定。重复执行即覆盖升级。
+
+**卸载**：设置 → 应用 → 已安装的应用 → 「通途 Tongtu」；或执行安装目录里的 `uninstall-windows.ps1`。
+卸载默认**保留**数据目录 `%LOCALAPPDATA%\Tongtu`（配置、规则包、日志），重装可接着用；要一起删就加 `-PurgeData`。
+
+## 与其他方案对比
+
+| | 通途 Tongtu | 改 hosts 手填 IP | dev-sidecar 类工具 |
+|---|---|---|---|
+| 解析 | DoH 优先 + plain DNS/固定 IP 回退，失败 IP 进负缓存排除 | 靠外部 IP 源，失效要等人工更新 | 内置 IP 源，多为定时拉取 |
+| 接管方式 | hosts（可选）+ 本地 DNS（可选）+ CONNECT/SOCKS5 代理，可混用 | 只有 hosts | hosts + 系统代理 |
+| 解密面 | 可只走隧道、不装根证书的部分也能用；开启 MITM 才签证书 | 无解密 | 通常完整 MITM |
+| 可回滚 | 退出还原 hosts / 系统代理，原状态有记录；卸载默认保留数据 | 需手工改回 | 视实现 |
+| 客户端适配 | 浏览器、git、curl 直连；另给 SOCKS5 入口给只认 SOCKS5 的终端工具 | 只对支持 hosts 的程序有效 | 依赖系统代理的才有用 |
+| 诊断 | 分类日志、崩溃 minidump、一键诊断包 | 无 | 有日志但一般不打包 |
+| 系统改动 | 只碰 hosts 与当前用户代理设置，不写注册表网络配置 | 只碰 hosts | 常见写系统代理/证书 |
+| 体积 | 单文件自包含（约 160 MB zip 三件套） | 零 | 依赖运行时 |
 
 ## 运行环境
 
