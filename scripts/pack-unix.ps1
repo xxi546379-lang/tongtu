@@ -1,4 +1,4 @@
-# 打包 Linux / macOS CLI 交付包：自包含单文件 CLI + 默认配置 + 法务文件，输出 dist\tongtu-<版本>-<rid>.zip
+﻿# 打包 Linux / macOS CLI 交付包：自包含单文件 CLI + 默认配置 + 法务文件，输出 dist\tongtu-<版本>-<rid>.zip
 # 只打 CLI：界面（Avalonia）目前只落了 Windows 宿主，跨平台界面还没有。
 [CmdletBinding()]
 param(

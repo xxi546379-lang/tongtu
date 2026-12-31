@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     通途 Tongtu 的 Windows 用户级卸载脚本（对应 install-windows.ps1，不需要管理员权限）。
 
@@ -90,7 +90,29 @@ if (Test-Path -LiteralPath $InstallDir) {
         Remove-Item -LiteralPath $InstallDir -Recurse -Force
         Write-Step "删除安装目录 $InstallDir"
     } catch {
-        Write-Step "删除安装目录失败（可能有文件被占用）：$($_.Exception.Message)"
+        # 常见原因是文件只读（例如从压缩包直接解出来的文件）或有句柄没释放。
+        # 先清只读属性再删一遍，还剩下就逐条报出来，不留「看起来删了其实没删」。
+        Write-Step "首次删除失败，清掉只读属性后重试：$($_.Exception.Message)"
+        Get-ChildItem -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.IsReadOnly } |
+            ForEach-Object { $_.IsReadOnly = $false }
+        Start-Sleep -Milliseconds 300
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    if (Test-Path -LiteralPath $InstallDir) {
+        $left = @(Get-ChildItem -LiteralPath $InstallDir -Recurse -Force -File -ErrorAction SilentlyContinue)
+        if ($left.Count -eq 0) {
+            Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $InstallDir)) { Write-Step "删除安装目录 $InstallDir" }
+        } else {
+            # 例如 0.0.0.29 归档的 _legacy\ 里被占用、或用户自己放进目录的东西：
+            # 不吞掉，列出来让用户知道还剩什么、在哪里。
+            Write-Step "安装目录未能完全删除，剩余 $($left.Count) 个文件："
+            $left | Select-Object -First 10 | ForEach-Object { Write-Step "  残留 $($_.FullName)" }
+            if ($left.Count -gt 10) { Write-Step "  ...另有 $($left.Count - 10) 个" }
+            Write-Step "请手动删除 $InstallDir（或重启后再执行本脚本）"
+        }
     }
 }
 

@@ -1946,7 +1946,10 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
 
             var failed = Diagnoses.Count(item => item.IsFail);
             var warned = Diagnoses.Count(item => item.IsWarn);
-            DiagnoseSummary = $"诊断完成 · {Diagnoses.Count} 个域名 · 失败 {failed} · 需注意 {warned} · 耗时 {watch.Elapsed.TotalSeconds:F1}s";
+            // 用「通但有隐患」而不是「需注意」：首页写的是「可用域名 10/10 · 全部可达」（测速口径，
+            // 只看探测域名 TCP 能否连上），诊断写的是五步口径（DNS/TCP/TLS/证书/内容）。
+            // 旧文案「失败 0 · 需注意 7」和「10/10 可达」并排，会被读成自相矛盾。
+            DiagnoseSummary = $"诊断完成 · {Diagnoses.Count} 个域名 · 失败 {failed} · 通但有隐患 {warned} · 耗时 {watch.Elapsed.TotalSeconds:F1}s";
             StatusText = DiagnoseSummary;
             // DiagnoseSummary 本身已以「诊断完成」开头，这里再加前缀会变成「诊断完成：诊断完成 · …」。
             runtime.Log.Info(DiagnoseSummary);
@@ -1999,7 +2002,12 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
 
         if (warned.Count > 0)
         {
-            lines.Add($"{warned.Count} 个域名需注意（{string.Join("、", warned.Take(3).Select(item => item.Domain))}）：选中该行看具体哪一步异常。");
+            // 明确两种口径的关系：首页「可用域名 ok/总 · 全部可达」只看 TCP 能否连上，
+            // 诊断五步会因为证书被放宽、内容校验不一致而记隐患——同一时刻「10/10 可达」配「7 个隐患」
+            // 是正常的，不是矛盾。不写这句就会被当成 bug。
+            lines.Add($"{warned.Count} 个域名通但有隐患（{string.Join("、", warned.Take(3).Select(item => item.Domain))}）：" +
+                      "它们能连上，和上方「可用域名」的可达数不冲突——那边只看 TCP 能否连上，这里看五步。" +
+                      "选中该行可看具体哪一步异常。");
         }
 
         lines.Add("点列表任一行可查看该域名的五步明细与对应建议。");

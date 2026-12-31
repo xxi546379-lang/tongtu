@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     通途 Tongtu 的 Windows 用户级安装脚本（不需要管理员权限）。
 
@@ -93,6 +93,43 @@ if (Test-Path $runtimes) {
 $uninstallScript = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
 if (Test-Path $uninstallScript) {
     Copy-Item -LiteralPath $uninstallScript -Destination $InstallDir -Force
+}
+
+# ---- 3.1 清理旧版残留 ------------------------------------------------------
+# 本版是单文件发布：目录里应当只有三个 exe + appsettings.json + 卸载脚本。
+# 0.0.0.6–0.0.0.12 时代留下的 wpf / aspnetcore dll、pdb、runtimes\ 会一直躺着，
+# 覆盖安装只加文件不删，装几次目录就乱一次；0.0.0.29 把这些移进了 _legacy\，
+# 那次是「移动不是删除」，这里补上真正的清理。
+$keep = @(
+    'Tongtu.exe', 'Tongtu.Cli.exe', 'Tongtu.Resident.exe',
+    'appsettings.json', 'uninstall-windows.ps1', 'install-windows.ps1'
+)
+$legacyDir = Join-Path $InstallDir '_legacy'
+if (Test-Path -LiteralPath $legacyDir) {
+    Remove-Item -LiteralPath $legacyDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Step '清理 _legacy\（0.0.0.29 归档的历史残留）'
+}
+$oldRuntimes = Join-Path $InstallDir 'runtimes'
+if (Test-Path -LiteralPath $oldRuntimes) {
+    Remove-Item -LiteralPath $oldRuntimes -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Step '清理 runtimes\（非单文件发布时代的依赖目录）'
+}
+# 只删「明显是运行时产物」的文件，不动别的：*.dll / *.pdb / *.xml /
+# *.deps.json / *.runtimeconfig.json，且必须在本次拷贝清单之外。
+$staleFiles = @(Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue | Where-Object {
+        $keep -notcontains $_.Name -and (
+            @('.dll', '.pdb', '.xml') -contains $_.Extension.ToLowerInvariant() -or
+            $_.Name -like '*.deps.json' -or
+            $_.Name -like '*.runtimeconfig.json')
+    })
+if ($staleFiles.Count -gt 0) {
+    foreach ($file in $staleFiles) {
+        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        Write-Step "清理残留 $($file.Name)"
+    }
+    Write-Step "共清理 $($staleFiles.Count) 个旧版残留文件"
+} else {
+    Write-Step '没有旧版残留需要清理'
 }
 
 $exe = Join-Path $InstallDir 'Tongtu.exe'

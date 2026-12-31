@@ -1,4 +1,4 @@
-# 打包 Windows x64 交付包：三形态单文件 exe + 默认配置 + 装卸脚本 + 法务文件，输出 dist\tongtu-<版本>-win-x64.zip
+﻿# 打包 Windows x64 交付包：三形态单文件 exe + 默认配置 + 装卸脚本 + 法务文件，输出 dist\tongtu-<版本>-win-x64.zip
 [CmdletBinding()]
 param(
     [string]$Version

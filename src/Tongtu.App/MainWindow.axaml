@@ -248,7 +248,8 @@
             <Grid ColumnDefinitions="*,1,*,1,*,1,*">
 
               <StackPanel Grid.Column="0" Margin="20,0" Spacing="5" VerticalAlignment="Center">
-                <TextBlock Text="可用域名" Classes="label" />
+                <TextBlock Text="可用域名" Classes="label"
+                           ToolTip.Tip="这里只看探测域名 TCP 能不能连上（测速口径）。证书被放宽、内容校验不一致这类隐患不在这个数里，去诊断页看「通但有隐患」。" />
                 <TextBlock Text="{Binding AvailableDomainsText}" Classes="value" />
                 <TextBlock Text="{Binding DomainsSummary}" Classes="micro" />
               </StackPanel>
