@@ -1,3 +1,7 @@
+## 0.0.0.21
+- 裸隧道优先改为默认：codeload / githubassets / githubstatus / github.io 等域名不再因为自签证书被 git、curl 拒绝。
+- 普通权限启动不再往日志刷「Access to the path 'hosts.tongtu.bak' is denied」红色报错，改成一条明确的中文提示。
+
 ## 0.0.0.20
 - 修 git / curl 等命令行工具连不上 GitHub：这类工具走 Windows schannel 且严格校验吊销，
   自签 MITM 证书一律被拒（CRYPT_E_NO_REVOCATION_CHECK）。现在 github.com / api.github.com /

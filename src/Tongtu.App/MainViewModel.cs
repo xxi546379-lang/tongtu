@@ -1328,15 +1328,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             // 降级模式下 443 上是别人的程序，写 hosts 只会把流量送错地方，跳过。
             if (runtime.ListenMode == ProxyListenMode.Hosts && !SafeIsHostsApplied())
             {
-                AppSession.Stage("写入 hosts");
-                hostsSettling = true;
-                try
+                // 先探权限：普通权限下写 hosts 必然失败，之前每次都往日志里刷一条红色 ERROR
+                // （"Access to the path 'hosts.tongtu.bak' is denied"），看着像程序出错。
+                // 没权限就明确说一声并按代理模式继续，用户想接管时再点「写入 hosts」（会提示以管理员运行）。
+                if (!runtime.Hosts.CanWrite())
                 {
-                    await ApplyHostsAsync();
+                    runtime.Log.Warn("未以管理员身份运行，跳过 hosts 自动接管：CONNECT / SOCKS5 代理模式照常可用；" +
+                                     "要让 hosts 生效，请以管理员身份重新打开通途，或点「写入 hosts」");
                 }
-                finally
+                else
                 {
-                    hostsSettling = false;
+                    AppSession.Stage("写入 hosts");
+                    hostsSettling = true;
+                    try
+                    {
+                        await ApplyHostsAsync();
+                    }
+                    finally
+                    {
+                        hostsSettling = false;
+                    }
                 }
             }
 
@@ -2939,7 +2950,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         switch (preset)
         {
             case "hosts-proxy":
-                if (!IsHostsApplied)
+                if (!IsHostsApplied && runtime.Hosts.CanWrite())
                 {
                     await ApplyHostsAsync();
                 }
@@ -2975,7 +2986,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Socks5Enabled = false;
                 ConnectEnabled = false;
                 LocalDnsEnabled = false;
-                if (!IsHostsApplied)
+                if (!IsHostsApplied && runtime.Hosts.CanWrite())
                 {
                     await ApplyHostsAsync();
                 }

@@ -235,11 +235,40 @@ public sealed class HostsFileService
             : !hasIpv6Entry;
     }
 
+    /// <summary>
+    /// 当前进程有没有写 hosts 的权限（相当于「是不是以管理员身份在跑」）。
+    /// 启动时的自动接管用它先探一下：没权限就别去撞一堵墙、把日志刷成红色 ERROR，
+    /// 直接给一条「未以管理员身份运行，hosts 接管跳过，代理模式不受影响」的提示即可。
+    /// 只读打开不算数，必须真的拿到写句柄；探完立即释放，不改动文件内容。
+    /// </summary>
+    public bool CanWrite()
+    {
+        try
+        {
+            using var probe = new FileStream(hostsPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
     private void BackupOnce()
     {
         if (File.Exists(hostsPath) && !File.Exists(BackupPath))
         {
-            File.Copy(hostsPath, BackupPath);
+            // 备份是「尽力而为」：没有写权限时这里会先抛，而真正的写入随后也会失败并给出
+            // 「没有写入 hosts 的权限」的友好提示；此时抛原始 UnauthorizedAccessException
+            // 只会让日志出现一句看不懂的 'hosts.tongtu.bak' is denied。所以这里只吞掉权限/占用类异常。
+            try
+            {
+                File.Copy(hostsPath, BackupPath);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                // 备份没做成不影响本次写入（写入失败时会给出明确原因）
+            }
         }
     }
 

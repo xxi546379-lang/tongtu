@@ -21,14 +21,14 @@ public sealed record RouteRule
     public bool RelaxNameCheck { get; init; }
 
     /// <summary>
-    /// 允许「先试裸隧道，失败了再回退 MITM」，即便本规则要求不发 SNI。
-    /// 给 git/curl 这类走 Windows schannel、且严格校验吊销的客户端留一条活路：
-    /// 裸隧道转发的是上游真证书，客户端不会碰到自家 CA 签发的叶证书，
-    /// 也就不会因为「吊销信息不可用」直接拒绝连接（CRYPT_E_NO_REVOCATION_CHECK）。
-    /// 被按域名 RST 时依旧自动回退 MITM，代价是首轮多两次快速失败。
+    /// 允许「先试裸隧道，失败了再回退 MITM」。默认开启（<c>true</c>）：
+    /// 裸隧道转发上游真证书，走 Windows schannel 且严格校验吊销的客户端（git/curl/Invoke-WebRequest）
+    /// 不会碰到自家 CA 签发的叶证书，也就不会因为「吊销信息不可用」直接拒绝连接
+    /// （CRYPT_E_NO_REVOCATION_CHECK）。被按域名 RST 时依旧自动回退 MITM，
+    /// 代价只是首轮多两次快速失败；确实不需要时显式写 <c>false</c> 即回到「直接 MITM」。
     /// </summary>
     [JsonPropertyName("BareTunnelFirst")]
-    public bool BareTunnelFirst { get; init; }
+    public bool BareTunnelFirst { get; init; } = true;
 
 
     /// <summary>固定指向的 IP；为空时走 DNS 解析并测速选线。</summary>
