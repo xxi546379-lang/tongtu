@@ -211,11 +211,12 @@ public sealed class BranchV10_AppLogicTests
     }
 
     [Fact]
-    public void HealthSentence_AllReachableButSlow_ShowsLatencyHigh()
+    public void HealthSentence_AllReachableButSlow_ShowsNodesSlow()
     {
-        // 分数 81.25 → F0 81，低于 85 走延迟偏高分支。
+        // 分数 81.25 → F0 81，低于 85 走「个别节点偏慢」分支。
+        // 文案不再写「延迟偏高」：分数常被最慢的那一个样本拉下来，说成整体延迟高会误导。
         var score = HealthStatusText.ComputeScore(2, 2, 2, new[] { 400, 400 });
-        Assert.Equal("全部可达，但延迟偏高（最快 400 · 最慢 400 ms）",
+        Assert.Equal("全部可达，但个别节点偏慢（最快 400 · 最慢 400 ms）",
             HealthStatusText.HealthSentence(2, true, 2, 2, score, 400, 400));
     }
 

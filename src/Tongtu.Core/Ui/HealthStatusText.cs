@@ -107,7 +107,10 @@ public static class HealthStatusText
 
         if (score < 85)
         {
-            return $"全部可达，但延迟偏高（最快 {minLatency} · 最慢 {maxLatency} ms）";
+            // 说的是「整体偏慢」而不是「延迟高」：分数被最慢的那个样本拉下来时，
+            // 上一版文案写「延迟偏高（最慢 1133 ms）」会让人以为整条链路要 1 秒，
+            // 而实际中位只有一百多毫秒，只是个别节点慢。
+            return $"全部可达，但个别节点偏慢（最快 {minLatency} · 最慢 {maxLatency} ms）";
         }
 
         return $"GitHub 已连通，{total} 个域名全部可达";
