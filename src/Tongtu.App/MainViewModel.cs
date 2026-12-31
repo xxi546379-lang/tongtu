@@ -99,6 +99,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string updateFeedInput = string.Empty;
     private string feedbackEmailInput = string.Empty;
     private bool useUpdateMirrors = true;
+    private bool hostMainSite;
 
     // 日志记录选项（设置页可改，改完立即写回配置文件并生效，不需要重启）
     private int logKeepDays = 7;
@@ -322,6 +323,74 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 runtime.Log.Warn($"保存镜像开关失败：{ex.Message}");
             }
         }
+    }
+
+    /// <summary>
+    /// 是否连带着接管 GitHub 主站（github.com / api.github.com）。
+    /// 默认关：主站被接管后 TLS 由本地证书重签，登录、OAuth 授权、CLI 换 token 都会被打断；
+    /// 打开后接管集自动补回这两个域名，保存即落盘，重启后生效（域名表在启动时建好）。
+    /// </summary>
+    public bool HostMainSite
+    {
+        get => hostMainSite;
+        set
+        {
+            if (hostMainSite == value)
+            {
+                return;
+            }
+
+            SetField(ref hostMainSite, value);
+            try
+            {
+                runtime.Options.HostMainSite = value;
+                if (value)
+                {
+                    AppendMainSiteDomains(runtime.Options);
+                }
+                else
+                {
+                    RemoveMainSiteDomains(runtime.Options);
+                }
+                if (!ConfigLoader.Save(runtime.Options))
+                {
+                    runtime.Log.Warn("主站接管开关未能写入配置文件，本次仅在内存生效");
+                }
+
+                HostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
+                HostsDomainsResult = value
+                    ? "已允许接管 GitHub 主站：重启后 hosts 会一并接管 github.com / api.github.com（登录、授权类流程可能被本地证书打断）"
+                    : "已不再接管 GitHub 主站：重启后 hosts 只接管资产域名，登录与 OAuth 授权走真证书";
+                HostsDomainsResultOk = true;
+                runtime.Log.Info(value ? "已开启主站接管（github.com / api.github.com）" : "已关闭主站接管（仅接管资产域名）");
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"保存主站接管开关失败：{ex.Message}");
+            }
+        }
+    }
+
+    private static void AppendMainSiteDomains(TongtuOptions options)
+    {
+        var domains = new List<string>(options.HostsDomains ?? Array.Empty<string>());
+        foreach (var host in new[] { "github.com", "api.github.com" })
+        {
+            if (!domains.Any(item => item.Equals(host, StringComparison.OrdinalIgnoreCase)))
+            {
+                domains.Add(host);
+            }
+        }
+
+        options.HostsDomains = domains.ToArray();
+    }
+
+    private static void RemoveMainSiteDomains(TongtuOptions options)
+    {
+        options.HostsDomains = (options.HostsDomains ?? Array.Empty<string>())
+            .Where(host => !host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+                && !host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
     }
 
     public string AverageLatencyValue { get => averageLatencyValue; private set => SetField(ref averageLatencyValue, value); }
@@ -1190,6 +1259,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         feedbackEmailInput = FeedbackLinks.ResolveEmail(runtime.Options.FeedbackEmail, runtime.Options.FeedbackUrl)
             ?? string.Empty;
         useUpdateMirrors = runtime.Options.UpdateUseMirrors;
+        hostMainSite = runtime.Options.HostMainSite;
         ruleFeedInput = runtime.Options.RuleFeedUrl ?? string.Empty;
 
         // 装完开一次就自动挂上开机自启，重启后不必再手动点

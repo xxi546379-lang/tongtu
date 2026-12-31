@@ -358,7 +358,36 @@ public static class ConfigLoader
         // 条目级归一化：去掉首尾空白与主机名尾点、丢弃空白条目、按忽略大小写去重。
         // 否则 hosts 会写入尾点/空格域名，同一域名重复条目，规则匹配与快照键口径分裂。
         options.ProbeDomains = SanitizeHostNames(options.ProbeDomains);
-        options.HostsDomains = SanitizeHostNames(options.HostsDomains);
+        var sanitizedHosts = SanitizeHostNames(options.HostsDomains);
+
+        // 主站策略归一化：默认剔除 github.com / api.github.com。
+        // 旧配置/旧版本保存的完整接管集里带着这两条，而它们一旦被接管，
+        // 所有「跟 GitHub 换凭据」的流程都会被打断（连接器授权卡在未连接、gh 换 token EOF、
+        // schannel 严格验吊销的客户端直接报错）。用户在设置里显式打开 HostMainSite 时才保留。
+        if (!options.HostMainSite)
+        {
+            sanitizedHosts = sanitizedHosts
+                .Where(host => !host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+                    && !host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (sanitizedHosts.Length == 0)
+            {
+                sanitizedHosts = CreateDefault().HostsDomains ?? Array.Empty<string>();
+            }
+        }
+        else
+        {
+            // 显式要求接管主站：缺哪条补哪条，保证开关与接管集一致（编辑框里删掉也会被补回）。
+            foreach (var mainHost in new[] { "github.com", "api.github.com" })
+            {
+                if (!sanitizedHosts.Any(host => host.Equals(mainHost, StringComparison.OrdinalIgnoreCase)))
+                {
+                    sanitizedHosts = sanitizedHosts.Append(mainHost).ToArray();
+                }
+            }
+        }
+
+        options.HostsDomains = sanitizedHosts;
         options.DohServers = SanitizeDohServers(options.DohServers);
         if (options.DohServers.Length == 0)
         {
@@ -467,9 +496,13 @@ public static class ConfigLoader
         //   github.dev                          直连 302 正常跳转，走代理上游 502
         HostsDomains =
         [
-            // 核心
-            "github.com",
-            "api.github.com",
+            // 核心：刻意不含 github.com / api.github.com（2026-12-31 实测）——
+            // 这两个域名一旦被接管，浏览器/客户端的 TLS 就由本地中间 CA 重签，
+            // 于是所有要「跟 GitHub 换凭据」的流程都会被打断：GitHub 官方 CLI 的
+            // token 交换直接 EOF/RST、豆包 GitHub 连接器回调换 token 拿不回来（永远 not_ready）、
+            // 走 schannel 严格验吊销的客户端一律 CRYPT_E_NO_REVOCATION_CHECK。
+            // 加速收益本来也不在主站 HTML，而在下面的资产/下载域名，故默认只接管资产域名。
+            // 确实要给主站提速的用户，可在设置的「接管域名」里自行加回这两行（会重新接管 TLS）。
             "gist.github.com",
             "codeload.github.com",
             "raw.githubusercontent.com",

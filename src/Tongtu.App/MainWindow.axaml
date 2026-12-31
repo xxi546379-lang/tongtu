@@ -928,6 +928,8 @@
                     <TextBlock Text="接管域名" Classes="h2" />
                     <TextBlock Text="每行一个域名，子域自动包含；留空则用内置探测清单。保存后重启程序生效。"
                                Classes="micro" TextWrapping="Wrap" />
+                    <TextBlock Text="默认不接管 github.com / api.github.com：这两站被接管后 TLS 由本地证书重签，会打断登录、OAuth 授权与各类客户端的凭据交换（插件连接器卡在未连接、gh 换 token 失败都是这个原因）。确需主站提速可自己加回。"
+                               Classes="micro" TextWrapping="Wrap" />
                   </StackPanel>
                   <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Button Content="清空" Classes="plain" Click="OnResetHostsDomainsClick" />
@@ -936,7 +938,16 @@
                 </Grid>
                 <TextBox Text="{Binding HostsDomainsText, Mode=TwoWay}" AcceptsReturn="True"
                          Height="132" FontSize="12.5" TextWrapping="NoWrap"
-                         Watermark="github.com&#10;objects.githubusercontent.com&#10;codeload.github.com" />
+                         Watermark="gist.github.com&#10;objects.githubusercontent.com&#10;codeload.github.com" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="同时接管 GitHub 主站" Classes="body-strong" />
+                    <TextBlock Text="打开后 github.com / api.github.com 也写进 hosts；TLS 改由本地证书重签，登录、OAuth 授权类流程可能被打断。默认关。"
+                               Classes="micro" TextWrapping="Wrap" />
+                  </StackPanel>
+                  <ToggleSwitch Grid.Column="1" IsChecked="{Binding HostMainSite, Mode=TwoWay}"
+                                OnContent="" OffContent="" VerticalAlignment="Center" />
+                </Grid>
                 <TextBlock Text="{Binding HostsDomainsResult}" IsVisible="{Binding HasHostsDomainsResult}"
                            Classes="micro" Classes.ok="{Binding HostsDomainsResultOk}"
                            Classes.warn="{Binding !HostsDomainsResultOk}" TextWrapping="Wrap" />

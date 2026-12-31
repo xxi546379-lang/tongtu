@@ -163,6 +163,14 @@ public sealed class TongtuOptions
     /// </summary>
     public string[]? HostsDomains { get; set; }
 
+    /// <summary>
+    /// 是否连带着接管 GitHub 主站（<c>github.com</c> 与 <c>api.github.com</c>）。
+    /// 默认 <c>false</c>：主站被接管后 TLS 由本地中间 CA 重签，会打断登录、OAuth 授权、
+    /// GitHub CLI 换 token、以及一切严格校验吊销的客户端；而这些域名的加速收益远低于
+    /// 资产域名。确需主站提速时打开本开关，接管集会自动补回这两个域名。
+    /// </summary>
+    public bool HostMainSite { get; set; }
+
     /// <summary>按域名/通配声明的链路规则；配置文件键名保持 <c>RouteRules</c> 以兼容既有配置。</summary>
     [JsonPropertyName("RouteRules")]
     public Dictionary<string, RouteRule> RouteRules { get; set; } = new();
