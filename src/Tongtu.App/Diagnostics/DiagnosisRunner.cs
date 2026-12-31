@@ -173,23 +173,63 @@ public sealed class DiagnosisRunner
         this.runtime = runtime;
     }
 
+    /// <summary>
+    /// 诊断入口。域名之间按 <paramref name="concurrency"/> 有界并发（默认 3），
+    /// 探测走 <see cref="ProbeFlavor.Fast"/>（首个可用候选即收手 + 单域名 15 秒硬预算）。
+    /// <para>
+    /// 原来 10 个域名是严格串行、每个域名把 6 个候选全测完：实测一整页 66 秒，
+    /// 用户点一次「重新诊断」要干等一分多钟，而后台巡检还在同时抢带宽。
+    /// </para>
+    /// <para>
+    /// 列表通过 <paramref name="onList"/> 一次性按声明顺序铺出来（此时全是「等待检测」），
+    /// 每跑完一个域名再通过 <paramref name="onDone"/> 报一次，界面可以边跑边看，
+    /// 也不用等 10 个域名全完才出结论。
+    /// </para>
+    /// </summary>
     public async Task RunAsync(
         IEnumerable<string> domains,
-        IProgress<DomainDiagnosis> progress,
-        CancellationToken cancellationToken = default)
+        IProgress<IReadOnlyList<DomainDiagnosis>> onList,
+        IProgress<DomainDiagnosis> onDone,
+        CancellationToken cancellationToken = default,
+        int concurrency = 3)
     {
         var hostsApplied = SafeHostsApplied();
         // hosts 未写入不一定就是 CONNECT 模式：也可能是用户刚还原了 hosts，加速其实没接管。
         // 诊断结论必须说清这两种情况的区别，否则「链路正常」会让人误以为加速已生效。
         var connectMode = runtime.Options.EnableConnectProxy;
 
-        foreach (var domain in domains)
+        var items = domains.Select(domain => new DomainDiagnosis(domain)).ToArray();
+        onList.Report(items);
+
+        using var gate = new SemaphoreSlim(Math.Max(1, concurrency), Math.Max(1, concurrency));
+        var work = items.Select(async item =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var item = new DomainDiagnosis(domain);
-            progress.Report(item);
-            await DiagnoseOneAsync(item, hostsApplied, connectMode, cancellationToken);
-        }
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await DiagnoseOneAsync(item, hostsApplied, connectMode, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 取消不按失败记：否则用户点了「取消/关窗」会看到一片红。
+                item.Conclusion = "诊断已取消";
+                item.ConclusionState = StepState.Skip;
+            }
+            catch (Exception ex)
+            {
+                runtime.Log.Warn($"诊断 {item.Domain} 失败：{ex.GetType().Name} {ex.Message}");
+                item.Conclusion = $"诊断失败：{ex.Message}";
+                item.ConclusionState = StepState.Fail;
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+            onDone.Report(item);
+        }).ToArray();
+
+        await Task.WhenAll(work).ConfigureAwait(false);
     }
 
     private async Task DiagnoseOneAsync(
@@ -242,11 +282,12 @@ public sealed class DiagnosisRunner
         dns.State = StepState.Ok;
         dns.Detail = $"{addresses.Count} 个 IP：{described}";
 
-        // 2/3/4. TCP、TLS、证书：一次探测拿全
+        // 2/3/4. TCP、TLS、证书：一次探测拿全。诊断用 Fast 口径：
+        // 拿到第一个全通的候选就够回答「这个域名通不通」，没必要陪最慢的那个等满 20 秒。
         IReadOnlyList<ProbeResult> probes;
         try
         {
-            probes = await runtime.Probe.ProbeAsync(host, cancellationToken);
+            probes = await runtime.Probe.ProbeAsync(host, cancellationToken, ProbeFlavor.Fast);
         }
         catch (Exception ex)
         {

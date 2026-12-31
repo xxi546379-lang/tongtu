@@ -1,6 +1,6 @@
 # 通途 Tongtu
 
-> 当前构建版本：`0.0.0.26 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
+> 当前构建版本：`0.0.0.28 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
 
 GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、本地证书签发与多端口转发，改善 GitHub 及其相关域名的连接稳定性；附带域名测速巡检、连接与故障日志、崩溃留痕能力。
 

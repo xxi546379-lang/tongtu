@@ -1857,7 +1857,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     /// <summary>
-    /// 诊断：对全部探测域名依次跑五步检查，结果进 Diagnoses，第一份作为当前展示。
+    /// 诊断：对全部探测域名并发跑五步检查（有界并发 3 + 快速探测口径），
+    /// 结果按声明顺序进 Diagnoses，第一份作为当前展示。
     /// </summary>
     public async Task DiagnoseAsync()
     {
@@ -1869,38 +1870,71 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         isDiagnosing = true;
         DiagnoseSummary = "正在诊断…";
         DiagnoseText = "诊断进行中，完成后可复制全文";
+        // 后台巡检和诊断抢同一条链路：巡检一轮是 4 个域名 × 3 个候选并行，
+        // 用户在它跑的时候点诊断，候选就会被挤到超时（日志里「复测：N 个超时域名单独重测后可用」即由此来）。
+        // 诊断期间先让巡检歇着，跑完按原样拉起。
+        var inspectionWasRunning = runtime.Inspection.IsRunning;
+        // Progress 的回调是排队到界面线程的：本轮结束时仍可能有迟到的回调排队在里面，
+        // 让它把「批量诊断 x/10」写回已完成的状态，用户就会看到结论被瞬间改掉。用这个旗子掐掉。
+        var finished = false;
         try
         {
+            if (inspectionWasRunning)
+            {
+                await runtime.Inspection.StopAsync();
+            }
+
             Diagnoses.Clear();
             SelectedDiagnosis = null;
 
             var runner = new DiagnosisRunner(runtime);
-            var index = 0;
-            var total = Domains.Count;
-            var progress = new Progress<DomainDiagnosis>(item =>
+            var done = 0;
+            var total = 0;
+
+            // 域名列表一次性铺出来（此时全是「等待检测」），后面的结论逐域名回填：
+            // 并发跑以后完成顺序不再等于声明顺序，先铺列表才不会出现行在跳。
+            var onList = new Progress<IReadOnlyList<DomainDiagnosis>>(list =>
             {
-                Diagnoses.Add(item);
-                index++;
+                if (finished)
+                {
+                    return;
+                }
+
+                total = list.Count;
+                foreach (var item in list)
+                {
+                    Diagnoses.Add(item);
+                }
+
+                SelectedDiagnosis ??= Diagnoses.FirstOrDefault();
+                DiagnoseSummary = $"正在诊断 0/{total}";
+            });
+
+            var onDone = new Progress<DomainDiagnosis>(item =>
+            {
+                if (finished)
+                {
+                    return;
+                }
+
+                done++;
                 // 这句说的是「批量跑到第几个」，与界面上展示的域名往往不是同一个：
                 // 原来两边共用一句「正在诊断 N/10 · 域名」，用户会以为五步卡讲的就是那个域名。
-                DiagnoseSummary = $"批量诊断 {index}/{total} · {item.Domain}";
-                SelectedDiagnosis ??= item;
+                DiagnoseSummary = $"批量诊断 {done}/{total} · {item.Domain}";
 
                 // 选中域名一跑完就把结论放出来，不必等 10 个域名全跑完；
-                // 原来整个过程中结论区都停在「诊断进行中」，用户对着空框干等。
                 // 只有五步都出了结果才渲染，否则文本里全是「等待检测」，复制出来是半成品。
-                if (SelectedDiagnosis is not null
-                    && Diagnoses.Contains(SelectedDiagnosis)
-                    && SelectedDiagnosis.Steps.All(step => step.State != StepState.Pending))
+                if (item != SelectedDiagnosis || item.Steps.Any(step => step.State == StepState.Pending))
                 {
-                    DiagnoseText = DiagnosisRunner.ToText(new[] { SelectedDiagnosis });
-                    // 建议区同理：选中域名一到手就给建议，别让右侧一直挂着「等待诊断结果」。
-                    DiagnoseAdvice = BuildAdvice(SelectedDiagnosis);
+                    return;
                 }
+
+                DiagnoseText = DiagnosisRunner.ToText(new[] { item });
+                DiagnoseAdvice = BuildAdvice(item);
             });
 
             var watch = Stopwatch.StartNew();
-            await runner.RunAsync(Domains.Select(domain => domain.Domain).ToArray(), progress);
+            await runner.RunAsync(Domains.Select(domain => domain.Domain).ToArray(), onList, onDone);
             watch.Stop();
 
             SelectedDiagnosis ??= Diagnoses.FirstOrDefault();
@@ -1926,7 +1960,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         finally
         {
+            finished = true;
             isDiagnosing = false;
+            if (inspectionWasRunning)
+            {
+                try
+                {
+                    runtime.Inspection.Start();
+                }
+                catch (Exception ex)
+                {
+                    // 巡检拉不起来不该让诊断整体失败，但要留痕。
+                    runtime.Log.Warn($"诊断结束后恢复自动巡检失败：{ex.GetType().Name} {ex.Message}");
+                }
+            }
         }
     }
 

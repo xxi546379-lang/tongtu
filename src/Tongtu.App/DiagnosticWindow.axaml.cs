@@ -54,11 +54,25 @@ public partial class DiagnosticWindow : Window
         SummaryText.Text = "正在检测…";
         CardsScroller.Offset = new Avalonia.Vector(0, 0);
 
-        var progress = new Progress<DomainDiagnosis>(Items.Add);
+        // 域名卡片一次性铺出来（全为「等待检测」），结论逐域名回填：
+        // runner 现在是并发跑的，完成顺序不等于声明顺序，先铺列表卡片才不会跳。
+        var onList = new Progress<IReadOnlyList<DomainDiagnosis>>(list =>
+        {
+            foreach (var item in list)
+            {
+                Items.Add(item);
+            }
+        });
+
+        var onDone = new Progress<DomainDiagnosis>(item =>
+        {
+            var finished = Items.Count(entry => entry.ConclusionState != StepState.Pending);
+            SummaryText.Text = $"正在检测 {finished}/{Items.Count} · {item.Domain}";
+        });
 
         try
         {
-            await runner.RunAsync(domains, progress, token);
+            await runner.RunAsync(domains, onList, onDone, token);
         }
         catch (OperationCanceledException)
         {

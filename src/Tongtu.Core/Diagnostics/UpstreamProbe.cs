@@ -27,11 +27,33 @@ public sealed record ProbeResult(
     bool NameMismatch = false);
 
 /// <summary>
+/// 探测口径。
+/// <para>
+/// <see cref="Full"/>：每个候选都测完，供选路 / 自检拿完整数据（巡检、预热、CLI 用这个）。
+/// </para>
+/// <para>
+/// <see cref="Fast"/>：拿到第一个「TCP+TLS+HTTP 首包」全通的候选就收手，并给整个域名一个硬预算（诊断用）。
+/// 诊断是用户点一次等结果的操作，10 个域名串行 × 6 个候选 × 20 秒的慢尾会把一整页拖到一分多钟。
+/// </para>
+/// </summary>
+public enum ProbeFlavor
+{
+    Full,
+    Fast,
+}
+
+/// <summary>
 /// 探测抽象，便于巡检使用替身做无网络测试。
 /// </summary>
 public interface IUpstreamProbe
 {
     Task<IReadOnlyList<ProbeResult>> ProbeAsync(string host, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 带探测口径的版本。默认实现回落到全量探测，测试替身不必跟着改。
+    /// </summary>
+    Task<IReadOnlyList<ProbeResult>> ProbeAsync(string host, CancellationToken cancellationToken, ProbeFlavor flavor)
+        => ProbeAsync(host, cancellationToken);
 }
 
 /// <summary>
@@ -63,6 +85,13 @@ public sealed class UpstreamProbe : IUpstreamProbe
 
     private static readonly byte[] HttpPrefix = "HTTP/"u8.ToArray();
 
+    /// <summary>
+    /// 整个域名在 <see cref="ProbeFlavor.Fast"/> 下的硬预算。诊断是用户点一次等结果的操作，
+    /// 单个域名最多花这么久，超了就如实报「N 秒内没找到可用节点」，不把整页拖住。
+    /// 15 秒的取法：实测正常候选首包在 0.4–3 秒，慢节点在 6–16 秒抖动，15 秒能覆盖绝大多数「慢但活」的节点。
+    /// </summary>
+    private static readonly TimeSpan FastProbeBudget = TimeSpan.FromSeconds(15);
+
     private readonly DomainRuleTable rules;
     private readonly DomainResolver resolver;
     private readonly IpReliability reliability;
@@ -74,7 +103,13 @@ public sealed class UpstreamProbe : IUpstreamProbe
         this.reliability = reliability ?? new IpReliability();
     }
 
-    public async Task<IReadOnlyList<ProbeResult>> ProbeAsync(string host, CancellationToken cancellationToken)
+    public Task<IReadOnlyList<ProbeResult>> ProbeAsync(string host, CancellationToken cancellationToken)
+        => ProbeAsync(host, cancellationToken, ProbeFlavor.Full);
+
+    public async Task<IReadOnlyList<ProbeResult>> ProbeAsync(
+        string host,
+        CancellationToken cancellationToken,
+        ProbeFlavor flavor)
     {
         var config = rules.TryGet(host, out var matched) && matched is not null
             ? matched
@@ -87,21 +122,40 @@ public sealed class UpstreamProbe : IUpstreamProbe
             return Array.Empty<ProbeResult>();
         }
 
+        var fast = flavor == ProbeFlavor.Fast;
+        var domainClock = Stopwatch.StartNew();
+
         // 并行探测：串行 6 个候选最坏要 6 × 20 秒，加一级 HTTP 预验后必须并行才不会拖慢巡检。
         // 但并行度要压住：并发过高会让慢链路自己把自己挤超时（见 CandidateConcurrency 注释）。
-        using var gate = new SemaphoreSlim(CandidateConcurrency, CandidateConcurrency);
-        var probed = await Task.WhenAll(targets.Select(async target =>
-        {
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+        var probed = await RunCandidatesAsync(
+            host,
+            targets,
+            CandidateConcurrency,
+            stopAtFirstSuccess: fast,
+            cancellationToken,
+            (target, supersedeToken) =>
             {
-                return await ProbeOneAsync(host, config, target, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                gate.Release();
-            }
-        })).ConfigureAwait(false);
+                var budget = TotalProbeTimeout;
+                if (fast)
+                {
+                    var remaining = FastProbeBudget - domainClock.Elapsed;
+                    if (remaining <= TimeSpan.FromMilliseconds(300))
+                    {
+                        // 整个域名的预算已经用完：如实报，不再让候选白等一个 20 秒。
+                        return Task.FromResult(new ProbeResult(
+                            host,
+                            target.Address.ToString(),
+                            null,
+                            false,
+                            null,
+                            $"快速模式预算用尽：{FastProbeBudget.TotalSeconds:F0} 秒内未找到可用节点"));
+                    }
+
+                    budget = remaining < TotalProbeTimeout ? remaining : TotalProbeTimeout;
+                }
+
+                return ProbeOneAsync(host, config, target, cancellationToken, supersedeToken, budget);
+            }).ConfigureAwait(false);
 
         // 按「延迟 + 稳定性惩罚」升序返回，调用方直接取第一个即可
         return probed
@@ -109,17 +163,80 @@ public sealed class UpstreamProbe : IUpstreamProbe
             .ToArray();
     }
 
+    /// <summary>
+    /// 候选编排：受限并发 + （可选）首个可用即收手。抽成静态方法是为了能在没有真实网络的情况下单测
+    /// ——早停/并发/取消语义都在这里，子代理逻辑（<c>probeOne</c>）由调用方给。
+    /// </summary>
+    internal static async Task<IReadOnlyList<ProbeResult>> RunCandidatesAsync(
+        string host,
+        IReadOnlyList<ResolvedAddress> targets,
+        int concurrency,
+        bool stopAtFirstSuccess,
+        CancellationToken cancellationToken,
+        Func<ResolvedAddress, CancellationToken, Task<ProbeResult>> probeOne)
+    {
+        using var stop = new CancellationTokenSource();
+        var succeeded = 0;
+        using var gate = new SemaphoreSlim(concurrency, concurrency);
+
+        var tasks = targets.Select(async target =>
+        {
+            var address = target.Address.ToString();
+            try
+            {
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return new ProbeResult(host, address, null, false, null, "探测已取消，未执行");
+            }
+
+            try
+            {
+                if (stopAtFirstSuccess && Volatile.Read(ref succeeded) == 1)
+                {
+                    // 已经有人拿到可用节点，这一批不再浪费流量和时间。
+                    return Superseded(host, address);
+                }
+
+                var result = await probeOne(target, stop.Token).ConfigureAwait(false);
+                if (stopAtFirstSuccess && result.TlsOk && Interlocked.Exchange(ref succeeded, 1) == 0)
+                {
+                    stop.Cancel();
+                }
+
+                return result;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                // 子探测没自己兜住取消（测试替身就是这样），这里统一按「被早停顶掉」记，不是失败。
+                return Superseded(host, address);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        return await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private static ProbeResult Superseded(string host, string address)
+        => new(host, address, null, false, null, "早停：已有可用节点，本轮未继续测");
+
     private async Task<ProbeResult> ProbeOneAsync(
         string host,
         RouteRule config,
         ResolvedAddress candidate,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        CancellationToken supersedeToken,
+        TimeSpan budget)
     {
         var stopwatch = Stopwatch.StartNew();
-        // 提到 try 外：catch 里要判断「是本次探测自己的预算用尽，还是调用方取消」，
+        // 提到 try 外：catch 里要判断「是本次探测自己的预算用尽、还是调用方取消、还是被早停顶掉」，
         // 靠 timeoutSource.IsCancellationRequested 区分；留在 try 内则变量不可见。
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutSource.CancelAfter(TotalProbeTimeout);
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, supersedeToken);
+        timeoutSource.CancelAfter(budget);
         try
         {
             using var socket = new Socket(candidate.Address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
@@ -172,13 +289,19 @@ public sealed class UpstreamProbe : IUpstreamProbe
             // 巡检被整体取消，不是这个 IP 的问题，不要拉黑它
             return new ProbeResult(host, candidate.Address.ToString(), null, false, null, "巡检已取消：" + ex.Message);
         }
+        catch (OperationCanceledException) when (supersedeToken.IsCancellationRequested)
+        {
+            // 被「已找到可用节点」顶掉：这个 IP 既没坏也没超时，绝不能记失败
+            // （记了会把好地址踢进失败 TTL，下一轮选路反而绕开它）。
+            return Superseded(host, candidate.Address.ToString());
+        }
         catch (OperationCanceledException ex)
         {
             // 本次探测自己的时间预算用尽（或握手/读阶段的子超时）。
             // 原来这类异常落到下面的通用分支，日志里只剩英文 "The operation was canceled."，
             // 既看不出是「超时」还是「被取消」，也看不出超时多久，巡检 WARN 会变成无法归因的噪声。
             var reason = timeoutSource.IsCancellationRequested
-                ? $"探测超时：{TotalProbeTimeout.TotalSeconds:F0} 秒内未完成 TLS/HTTP 验证（该节点可能只是慢，本轮跳过）"
+                ? $"探测超时：{budget.TotalSeconds:0.#} 秒内未完成 TLS/HTTP 验证（该节点可能只是慢，本轮跳过）"
                 : $"探测被中断：{ex.Message}";
             await resolver.RemoveValidatedAsync(host, candidate.Address).ConfigureAwait(false);
             reliability.Record(candidate.Address, success: false);
