@@ -2753,14 +2753,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         localPacks = RulePackStore.Load(runtime.Paths.Root).ToList();
     }
 
-    private Task ApplyRulePackAsync(RulePack pack)
+    private async Task ApplyRulePackAsync(RulePack pack)
     {
         // 已启用时点同一个按钮 = 撤销：把这份包带来的域名与规则撤回去，
         // 不用让用户去手改 config.json（那是上一版最大的槽点）。
         if (pack.IsAppliedTo(runtime.Options))
         {
-            return RemoveRulePackAsync(pack);
+            await RemoveRulePackAsync(pack);
+            return;
         }
+
+        // hosts 是否接管要在改配置前问：改完以后清单里多了还没写进 hosts 的域名，
+        // VerifyDomains 立刻判「不完整」，此时再问就永远是 false 了。
+        var hostsWasApplied = SafeIsHostsApplied();
 
         var (addedDomains, addedRules) = pack.ApplyTo(runtime.Options);
         RefreshRulePackRows();
@@ -2769,7 +2774,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             RulePackResultOk = true;
             RulePackResult = $"「{pack.Name}」已经是启用状态，无需重复添加";
-            return Task.CompletedTask;
+            return;
         }
 
         if (!ConfigLoader.Save(runtime.Options))
@@ -2777,20 +2782,33 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             RulePackResultOk = false;
             RulePackResult = "规则写入配置失败：配置文件不可写，请检查数据目录权限";
             runtime.Log.Warn($"规则包 {pack.Name} 写入配置失败");
-            return Task.CompletedTask;
+            return;
         }
 
         HostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
+
+        // 刚加的域名如果不马上写进 hosts，得等下一轮巡检（最长 2 分钟）才补；
+        // 这段空窗里状态条还会显示「hosts 未接管」，看着像刚点完就坏了。
+        var hostsSynced = false;
+        if (hostsWasApplied && runtime.Hosts.CanWrite())
+        {
+            await ApplyHostsAsync();
+            hostsSynced = SafeIsHostsApplied();
+        }
+
         RulePackResultOk = true;
-        RulePackResult = $"已启用「{pack.Name}」：新增 {addedDomains} 个域名、{addedRules} 条规则；重启程序后生效";
+        RulePackResult = hostsSynced
+            ? $"已启用「{pack.Name}」：新增 {addedDomains} 个域名、{addedRules} 条规则，hosts 已同步补齐（PAC 需重新导出）"
+            : $"已启用「{pack.Name}」：新增 {addedDomains} 个域名、{addedRules} 条规则；重启或下一轮巡检后，hosts 与 PAC 才覆盖新域名";
         StatusText = RulePackResult;
-        runtime.Log.Info($"启用规则包 {pack.Name}：+{addedDomains} 域名 / +{addedRules} 规则");
-        return Task.CompletedTask;
+        runtime.Log.Info($"启用规则包 {pack.Name}：+{addedDomains} 域名 / +{addedRules} 规则，hosts 同步={(hostsSynced ? "是" : "否")}");
     }
 
     /// <summary>撤销一份已启用的规则包：撤掉它带来的域名与规则并落盘。</summary>
-    private Task RemoveRulePackAsync(RulePack pack)
+    private async Task RemoveRulePackAsync(RulePack pack)
     {
+        var hostsWasApplied = SafeIsHostsApplied();
+
         var (removedDomains, removedRules) = pack.RemoveFrom(runtime.Options);
         RefreshRulePackRows();
 
@@ -2798,7 +2816,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             RulePackResultOk = true;
             RulePackResult = $"「{pack.Name}」没有可撤销的条目（相关域名/规则已被手动改过）";
-            return Task.CompletedTask;
+            return;
         }
 
         if (!ConfigLoader.Save(runtime.Options))
@@ -2806,15 +2824,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             RulePackResultOk = false;
             RulePackResult = "撤销写入配置失败：配置文件不可写，请检查数据目录权限";
             runtime.Log.Warn($"规则包 {pack.Name} 撤销时写入配置失败");
-            return Task.CompletedTask;
+            return;
         }
 
         HostsDomainsText = string.Join(Environment.NewLine, runtime.Options.HostsDomains ?? Array.Empty<string>());
+
+        // 撤销后必须立刻重写 hosts：巡检只补缺失条目、不删多余条目，
+        // 留着的话撤销掉的域名会一直指向 127.0.0.1，等于没撤。
+        var hostsSynced = false;
+        if (hostsWasApplied && runtime.Hosts.CanWrite())
+        {
+            await ApplyHostsAsync();
+            hostsSynced = SafeIsHostsApplied();
+        }
+
         RulePackResultOk = true;
-        RulePackResult = $"已撤销「{pack.Name}」：移除 {removedDomains} 个域名、{removedRules} 条规则；重启程序后生效";
+        RulePackResult = hostsSynced
+            ? $"已撤销「{pack.Name}」：移除 {removedDomains} 个域名、{removedRules} 条规则，hosts 已同步更新（PAC 需重新导出）"
+            : $"已撤销「{pack.Name}」：移除 {removedDomains} 个域名、{removedRules} 条规则；重启后 hosts 与 PAC 才彻底更新";
         StatusText = RulePackResult;
-        runtime.Log.Info($"撤销规则包 {pack.Name}：-{removedDomains} 域名 / -{removedRules} 规则");
-        return Task.CompletedTask;
+        runtime.Log.Info($"撤销规则包 {pack.Name}：-{removedDomains} 域名 / -{removedRules} 规则，hosts 同步={(hostsSynced ? "是" : "否")}");
     }
 
     /// <summary>导入外部规则包文件（用户自己写的或别人分享的 JSON）。</summary>
@@ -3152,6 +3181,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 ? $"规则源已同步 {saved} 份包（未自动启用，点「启用」才生效）"
                 : $"规则源同步 {saved} 份，{failed} 份写入失败";
             runtime.Log.Info($"规则源同步：{saved} 份成功 / {failed} 份失败（{url}）");
+        }
+        catch (Exception ex)
+        {
+            // FetchAsync 正常会自己把错误包在元组里返回；这里兜底未预料的异常，
+            // 否则界面会一直停在「正在从规则源同步…」，看着像卡死。
+            RulePackResultOk = false;
+            RulePackResult = $"规则源同步失败：{ex.Message}";
+            runtime.Log.Warn($"规则源同步异常（{url}）：{ex.Message}");
         }
         finally
         {

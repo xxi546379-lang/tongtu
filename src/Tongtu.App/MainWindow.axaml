@@ -949,7 +949,7 @@
                 <Grid ColumnDefinitions="*,Auto">
                   <StackPanel Grid.Column="0" Spacing="2">
                     <TextBlock Text="规则包" Classes="h2" />
-                    <TextBlock Text="一份规则包 = 一组接管域名 + 一组链路规则。启用后并入当前配置，已启用的再点一次可撤销；都需重启程序生效。"
+                    <TextBlock Text="一份规则包 = 一组接管域名 + 一组链路规则。启用后并入当前配置，已启用的再点一次可撤销；hosts 会当场同步，导出的 PAC 需重新导出一次。"
                                Classes="micro" TextWrapping="Wrap" />
                   </StackPanel>
                   <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -997,8 +997,11 @@
                 <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto">
                   <TextBlock Grid.Row="0" Grid.Column="0" Text="在线规则源" Classes="label"
                              VerticalAlignment="Center" />
+                  <!-- 占位文案写「粘贴…」，不写 https://…/tongtu-rulepacks.json：
+                       原来那个示例看着就像已经填好的地址，非技术用户会以为已经配好了，
+                       点「保存并同步」没反应就以为坏了 -->
                   <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding RuleFeedInput, Mode=TwoWay}"
-                           Width="360" Watermark="https://…/tongtu-rulepacks.json" Margin="0,0,8,0" />
+                           Width="360" Watermark="粘贴规则源地址（留空=不在线同步）" Margin="0,0,8,0" />
                   <Button Grid.Row="0" Grid.Column="2" Content="保存并同步" Classes="plain"
                           Click="OnSyncRuleFeedClick" />
                   <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding RuleFeedHint}"
