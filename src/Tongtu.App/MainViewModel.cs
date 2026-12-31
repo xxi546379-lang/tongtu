@@ -90,6 +90,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool isRunning;
     private bool hasHostsWarning;
     private bool isHostsApplied;
+    private string presetNote = string.Empty;
+    private bool presetWarn;
     private bool showLog;
     private bool sessionOwned;
     private CancellationTokenSource? warmupCts;
@@ -621,6 +623,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 runtime.LocalDns.Stop();
             }
+
+            RaisePresetStates();
         }
     }
 
@@ -874,6 +878,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 ? $"已开启正向代理 CONNECT :{runtime.Options.ConnectProxyPort}"
                 : "已关闭正向代理 CONNECT");
             RefreshRuntimeState();
+            RaisePresetStates();
         }
     }
 
@@ -998,6 +1003,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 runtime.Log.Warn("SOCKS5 开关写入配置失败：重启后可能回到上次状态");
             }
+
+            RaisePresetStates();
 
             if (!IsRunning)
             {
@@ -1136,6 +1143,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (SetField(ref isHostsApplied, value))
             {
                 Raise(nameof(HostsStateText));
+                RaisePresetStates();
             }
         }
     }
@@ -2878,6 +2886,115 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         StatusText = RulePackResult;
         runtime.Log.Info($"删除本地规则包 {name}：撤销 -{removedDomains} 域名 / -{removedRules} 规则");
         return Task.CompletedTask;
+    }
+
+    // ==================== 加速预设 ====================
+
+    /// <summary>
+    /// 预设按钮的选中态直接由当前开关状态推算，不另存「上次点了哪个」——
+    /// 用户手动改开关时按钮高亮会跟着走，不会出现「标着标准、其实只开了 hosts」的错位。
+    /// </summary>
+    public bool IsStandardPreset => IsHostsApplied && ConnectEnabled && Socks5Enabled && !LocalDnsEnabled;
+
+    public bool IsProxyOnlyPreset => !IsHostsApplied && ConnectEnabled && Socks5Enabled && !LocalDnsEnabled;
+
+    public bool IsHostsOnlyPreset => IsHostsApplied && !ConnectEnabled && !Socks5Enabled;
+
+    private void RaisePresetStates()
+    {
+        Raise(nameof(IsStandardPreset));
+        Raise(nameof(IsProxyOnlyPreset));
+        Raise(nameof(IsHostsOnlyPreset));
+    }
+
+    /// <summary>预设按钮下面那行结果文案。设置页里就地说明，不用回到加速面板看状态栏。</summary>
+    public string PresetNote
+    {
+        get => presetNote;
+        private set => SetField(ref presetNote, value);
+    }
+
+    /// <summary>上面那行是不是「没完全成功」——hosts 写不进去时用警示色。</summary>
+    public bool PresetWarn
+    {
+        get => presetWarn;
+        private set => SetField(ref presetWarn, value);
+    }
+
+    /// <summary>
+    /// 一键切换加速方式。三个预设都是「改配置 + 立刻生效」，不要求重启：
+    /// hosts 的接管与还原走既有的 Apply/Restore 路径，代理相关开关走各自的 setter
+    /// （setter 内部负责写配置、增删监听，避免这里再写一套状态机）。
+    /// <para>
+    /// 为什么要有它：三个开关是自由组合的，用户第一次打开设置页时不知道先开哪个；
+    /// 而「关哪个」比「开哪个」更容易出错——例如只关 CONNECT 却留着 SOCKS5，
+    /// SOCKS5 依赖 CONNECT，结果是一个能连上却不通的端口。
+    /// </para>
+    /// </summary>
+    public async Task ApplyPresetAsync(string preset)
+    {
+        string message;
+        var warn = false;
+
+        switch (preset)
+        {
+            case "hosts-proxy":
+                if (!IsHostsApplied)
+                {
+                    await ApplyHostsAsync();
+                }
+
+                LocalDnsEnabled = false;
+                ConnectEnabled = true;
+                Socks5Enabled = true;
+                // hosts 写不进去（未提权）时不能报「已切到标准」：用户会以为加速生效了，实际只有代理那半截
+                warn = !SafeIsHostsApplied();
+                message = warn
+                    ? "代理入口已开启，但 hosts 未写入（需要以管理员身份运行）：当前只有代理通道，浏览器要手动指向本机端口"
+                    : "已切到「标准」：hosts 接管 + CONNECT/SOCKS5，浏览器与 git 都能直接用";
+                break;
+
+            case "proxy-only":
+                // 先关掉会改变系统状态的东西，再开代理入口：中途失败也不会留下「hosts 已还原因代理没起来」的空窗
+                LocalDnsEnabled = false;
+                Socks5Enabled = true;
+                ConnectEnabled = true;
+                if (IsHostsApplied)
+                {
+                    await RestoreHostsAsync();
+                }
+
+                warn = SafeIsHostsApplied();
+                message = warn
+                    ? "代理入口已开，但 hosts 没还原成功，建议手动点「还原 hosts」"
+                    : "已切到「仅代理」：hosts 未接管，只留本机代理入口，退出不残留系统改动";
+                break;
+
+            case "hosts-only":
+                // SOCKS5 依赖 CONNECT，必须先关 SOCKS5，否则关 CONNECT 时 SOCKS5 变成死端口
+                Socks5Enabled = false;
+                ConnectEnabled = false;
+                LocalDnsEnabled = false;
+                if (!IsHostsApplied)
+                {
+                    await ApplyHostsAsync();
+                }
+
+                warn = !SafeIsHostsApplied();
+                message = warn
+                    ? "代理入口已关，但 hosts 未写入（需要以管理员身份运行）：当前没有任何加速生效，建议改用「仅代理」"
+                    : "已切到「仅 hosts」：关掉代理入口，少两个监听端口（流量统计随之归零）";
+                break;
+
+            default:
+                return;
+        }
+
+        PresetWarn = warn;
+        PresetNote = message;
+        StatusText = message;
+        runtime.Log.Info($"加速预设切换为「{preset}」{(warn ? "（hosts 未达预期）" : string.Empty)}");
+        RaisePresetStates();
     }
 
     // ==================== 在线规则源 ====================

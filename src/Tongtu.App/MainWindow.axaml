@@ -674,6 +674,24 @@
             <Border Grid.Row="0" Grid.Column="0" Classes="card">
               <StackPanel Spacing="14">
                 <TextBlock Text="加速方式" Classes="h2" />
+                <!-- 一键预设：三个开关自由组合容易配错，先给三条走通路 -->
+                <StackPanel Spacing="8">
+                  <Border CornerRadius="8" Background="{DynamicResource Panel2}" Padding="2"
+                          HorizontalAlignment="Left">
+                    <StackPanel Orientation="Horizontal">
+                      <Button Content="标准" Classes="seg" Classes.active="{Binding IsStandardPreset}"
+                              Tag="hosts-proxy" Click="OnPresetClick" AutomationProperties.Name="预设标准" />
+                      <Button Content="仅代理" Classes="seg" Classes.active="{Binding IsProxyOnlyPreset}"
+                              Tag="proxy-only" Click="OnPresetClick" AutomationProperties.Name="预设仅代理" />
+                      <Button Content="仅 hosts" Classes="seg" Classes.active="{Binding IsHostsOnlyPreset}"
+                              Tag="hosts-only" Click="OnPresetClick" AutomationProperties.Name="预设仅hosts" />
+                    </StackPanel>
+                  </Border>
+                  <TextBlock Classes="micro" TextWrapping="Wrap"
+                             Text="标准＝hosts 接管＋CONNECT/SOCKS5；仅代理＝不写 hosts，只留本机代理入口；仅 hosts＝关掉代理入口，少两个监听端口" />
+                  <TextBlock Classes="micro" Classes.warn="{Binding PresetWarn}" TextWrapping="Wrap"
+                             Text="{Binding PresetNote}" />
+                </StackPanel>
                 <StackPanel Spacing="10">
                   <Grid ColumnDefinitions="*,Auto">
                     <StackPanel Grid.Column="0" Spacing="2">

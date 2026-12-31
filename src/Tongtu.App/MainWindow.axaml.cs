@@ -765,4 +765,25 @@ public partial class MainWindow : Window
             viewModel.ReportUiError("删除规则包", ex);
         }
     }
+
+    /// <summary>
+    /// 加速方式的一键预设。点一下改的是「配置 + 运行状态」，不是只换个按钮高亮，
+    /// 所以任何一步抛异常都要在界面上说出来，否则用户会以为切过去了。
+    /// </summary>
+    private async void OnPresetClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (sender is not Button { Tag: string preset } || string.IsNullOrWhiteSpace(preset))
+            {
+                return;
+            }
+
+            await viewModel.ApplyPresetAsync(preset);
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("切换加速预设", ex);
+        }
+    }
 }
