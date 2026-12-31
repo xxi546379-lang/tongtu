@@ -44,4 +44,19 @@ public sealed class BareTunnelSkipTests
         Assert.False(new RouteRule().SendSni);
         Assert.True(ConnectProxyServer.ShouldSkipBareTunnel(443, new RouteRule()));
     }
+
+    [Fact]
+    public void BareTunnelFirst_KeepsBareTunnelEvenWithoutSni()
+    {
+        // 走 schannel 的 git/curl 严格校验吊销，MITM 叶证书被拒（CRYPT_E_NO_REVOCATION_CHECK），
+        // 只有裸隧道（上游真证书）能让它们通；所以这类规则要先试裸隧道、失败再回退 MITM。
+        Assert.False(ConnectProxyServer.ShouldSkipBareTunnel(443, new RouteRule { SendSni = false, BareTunnelFirst = true }));
+    }
+
+    [Fact]
+    public void BareTunnelFirst_DoesNotAffectOtherPorts()
+    {
+        Assert.False(ConnectProxyServer.ShouldSkipBareTunnel(80, new RouteRule { SendSni = false, BareTunnelFirst = true }));
+        Assert.False(ConnectProxyServer.ShouldSkipBareTunnel(22, new RouteRule { SendSni = false, BareTunnelFirst = true }));
+    }
 }

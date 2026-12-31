@@ -1969,7 +1969,10 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// </summary>
     internal static bool ShouldSkipBareTunnel(int port, RouteRule config)
     {
-        return port == 443 && !config.SendSni;
+        // BareTunnelFirst：明知裸隧道多半被 RST，也要先试一次——
+        // 走 schannel 的 git/curl 严格校验吊销，MITM 叶证书一律被拒（0x80092012），
+        // 只有裸隧道（上游真证书）能让它们通。失败后照常回退 MITM，不改变其它客户端的行为。
+        return port == 443 && !config.SendSni && !config.BareTunnelFirst;
     }
 
     /// <summary>
