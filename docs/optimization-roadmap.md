@@ -9,13 +9,15 @@
 - [ ] **0.0.0.7–0.0.0.27 补 tag**：这些版本只有提交没有标签、没有产物，Release 列表因此断成两段。
 - [ ] **Windows 自动打包发版**：`.github/workflows` 现在只有 CLI 跨平台构建，没有「打 zip + 发 Release」的工作流。
   当前靠本地 `scripts/pack-win-x64.ps1` 手工出包。
-- [ ] **Linux / macOS 预编译包进 Release**：`scripts/build-release.ps1` 里有 RID 列表，但没跑过、也没上传；
-  Release 目前只有 `win-x64`。
+- [ ] **Linux / macOS 包没做运行验证**：0.0.0.29 已用 `scripts/pack-unix.ps1` 出 4 个 RID 并上传，
+  但只验了 linux 包的 ELF 头、Windows 包内 exe 的 `--version`；linux 真机/容器跑 `--selftest`、
+  macOS 包完全没跑过，属于「有包未验证」。
 - [ ] **Release 说明模板化**：现在每次手写正文，容易漏掉「校验和 / 变更要点 / 已知限制」。
 
 ## 二、安装位与打包卫生
 
-- [ ] 运行位里 0.0.0.6–0.0.0.12 时代的 wpf / aspnetcore 残留 dll 与 3 个 pdb 未清理（打包脚本只收 exe，这些是历史安装留下的）。
+- [ ] `_legacy\` 没有清理入口：0.0.0.29 把历史残留（wpf / aspnetcore dll、3 个 pdb 等 12 个文件）
+  移进运行位的 `_legacy\` 而没删，也没有任何界面/文档告诉用户什么时候可以删掉它。
 - [ ] 旧版卸载后目录不清理残留：`uninstall-windows.ps1` 只删自己写过的文件，遗留 dll 会一直躺着。
 
 ## 三、口径一致性（用户能直接看到的矛盾）
