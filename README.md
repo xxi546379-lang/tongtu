@@ -4,6 +4,11 @@
 
 GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、本地证书签发与多端口转发，改善 GitHub 及其相关域名的连接稳定性；附带域名测速巡检、连接与故障日志、崩溃留痕能力。
 
+## 文档
+
+- [Linux 快速使用说明](docs/linux-quickstart.md)（CLI 编译、自检、`--serve`）
+- [优化与待补功能清单](docs/optimization-roadmap.md)
+
 ## 功能
 
 - SNI 策略：可关闭 SNI、按主机名发送或使用自定义表达式。
@@ -44,6 +49,21 @@ powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -InstallDir D:\Ap
 
 **卸载**：设置 → 应用 → 已安装的应用 → 「通途 Tongtu」；或执行安装目录里的 `uninstall-windows.ps1`。
 卸载默认**保留**数据目录 `%LOCALAPPDATA%\Tongtu`（配置、规则包、日志），重装可接着用；要一起删就加 `-PurgeData`。
+
+## Linux / macOS（命令行）
+
+界面版仅 Windows；Linux、macOS 请使用 CLI。详见 [docs/linux-quickstart.md](docs/linux-quickstart.md)。
+
+```bash
+git clone https://github.com/xxi546379-lang/tongtu.git
+cd tongtu
+dotnet build src/Tongtu.Cli -c Release
+# 可执行一般在 src/Tongtu.Cli/bin/Release/net8.0/
+./tongtu-cli --selftest
+./tongtu-cli --serve
+```
+
+也可从 [Releases](https://github.com/xxi546379-lang/tongtu/releases) 下载对应平台的 `tongtu-cli-*-linux-*.tar.gz` / `osx-*.tar.gz` 预编译包。
 
 ## 与其他方案对比
 
