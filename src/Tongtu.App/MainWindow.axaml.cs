@@ -637,6 +637,28 @@ public partial class MainWindow : Window
 
     private void OnApplyHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ApplyHostsAsync, "写入 hosts");
 
+    /// <summary>
+    /// 以管理员身份重启：先挂延迟 helper，再走正常退出（还原 hosts、释放端口），
+    /// 否则新实例一起来就发现 443/80 还被自己占着，只能进降级模式。
+    /// </summary>
+    private async void OnRestartElevatedClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (!viewModel.StartElevatedRestart())
+            {
+                return;
+            }
+
+            await Task.Delay(200);
+            await ExitAsync();
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportUiError("以管理员身份重启", ex);
+        }
+    }
+
     private void OnRestoreHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.RestoreHostsAsync, "还原 hosts");
 
     private void OnOpenCertClick(object? sender, RoutedEventArgs e) => viewModel.OpenCertFolder();

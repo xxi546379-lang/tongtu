@@ -2012,6 +2012,75 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 是否该显示「以管理员身份重启」入口：Windows 且当前不是管理员。
+    /// 普通权限下 hosts 接管、443 监听这些都要提权，与其让用户自己去找「右键以管理员运行」，
+    /// 不如给一个按钮，点完弹 UAC，点了「是」就带着全部功能回来。
+    /// </summary>
+    public bool ShowElevateEntry => OperatingSystem.IsWindows() && !IsRunningElevated();
+
+    /// <summary>
+    /// 拉起一个提权的新实例，并让调用方随后正常退出当前实例。
+    /// 必须「先退出再启动」：新实例启动就要抢 443/80/22 和状态文件，
+    /// 老实例还活着的话它只会进降级模式。所以这里只挂一个延迟启动的 helper，
+    /// 由调用方立刻走正常退出流程（还原 hosts、释放端口），helper 2 秒后再弹 UAC。
+    /// </summary>
+    public bool StartElevatedRestart()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            StatusText = "找不到自身程序路径，无法以管理员身份重启，请从开始菜单右键「以管理员身份运行」";
+            return false;
+        }
+
+        try
+        {
+            var command =
+                "Start-Sleep -Seconds 2; Start-Process -FilePath '" + exe.Replace("'", "''") + "' -Verb RunAs";
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"" + command + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            Process.Start(psi);
+            runtime.Log.Info("已请求以管理员身份重启（等待当前实例退出后再拉起）");
+            StatusText = "正在以管理员身份重启：UAC 窗口弹出后请点「是」";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            runtime.Log.Error($"请求以管理员身份重启失败：{ex}");
+            StatusText = "以管理员身份重启失败，请从开始菜单右键「以管理员身份运行」";
+            return false;
+        }
+    }
+
+    private static bool IsRunningElevated()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var principal = new System.Security.Principal.WindowsPrincipal(identity);
+            return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch (Exception)
+        {
+            // 取不到身份时按「已提权」处理，免得给一个点了也没用的按钮
+            return true;
+        }
+    }
+
     public async Task ApplyHostsAsync()
     {
         if (!sessionOwned)

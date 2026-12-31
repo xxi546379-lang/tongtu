@@ -345,6 +345,14 @@
                     <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
                   </Grid>
                 </Button>
+                <Button Classes="action" Click="OnRestartElevatedClick" IsVisible="{Binding ShowElevateEntry}"
+                        AutomationProperties.Name="以管理员身份重启"
+                        ToolTip.Tip="hosts 接管、443 监听需要管理员权限：点这里弹 UAC，确认后带着全部功能重启">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="以管理员身份重启" FontSize="13" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="›" Foreground="{DynamicResource Ink3}" VerticalAlignment="Center" />
+                  </Grid>
+                </Button>
                 <Button Classes="action" Click="OnInstallCaClick" AutomationProperties.Name="安装证书">
                   <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Grid.Column="0" Text="安装证书" FontSize="13" VerticalAlignment="Center" />

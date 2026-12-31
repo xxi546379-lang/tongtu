@@ -1,3 +1,6 @@
+## 0.0.0.22
+- 加速面板「快捷操作」新增「以管理员身份重启」：非管理员启动时一键弹 UAC，确认后带着 hosts 接管、443 监听回来，不用再自己找右键。
+
 ## 0.0.0.21
 - 裸隧道优先改为默认：codeload / githubassets / githubstatus / github.io 等域名不再因为自签证书被 git、curl 拒绝。
 - 普通权限启动不再往日志刷「Access to the path 'hosts.tongtu.bak' is denied」红色报错，改成一条明确的中文提示。
