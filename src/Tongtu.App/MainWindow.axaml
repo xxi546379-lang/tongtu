@@ -588,8 +588,9 @@
               <StackPanel Spacing="10">
                 <TextBlock Text="建议" Classes="h2" />
                 <TextBlock Text="{Binding DiagnoseAdvice}" Classes="muted" TextWrapping="Wrap" />
-                <Button Content="一键写入 hosts" Classes="ghost" HorizontalAlignment="Left"
-                        Click="OnApplyHostsClick" />
+                <!-- FB-460：hosts 已接管时这颗按钮改成「还原 hosts」，不再劝用户重复写入 -->
+                <Button Content="{Binding HostsActionText}" Classes="ghost" HorizontalAlignment="Left"
+                        Click="OnDiagnoseHostsActionClick" />
                 <Border Height="1" Background="{DynamicResource BorderBrush}" />
                 <!-- FB-357：结论原来是一行孤立小字，给它一个左侧标签，和上面的建议形成对齐 -->
                 <Grid ColumnDefinitions="Auto,*">

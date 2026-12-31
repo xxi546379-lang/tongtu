@@ -638,6 +638,21 @@ public partial class MainWindow : Window
     private void OnApplyHostsClick(object? sender, RoutedEventArgs e) => Run(viewModel.ApplyHostsAsync, "写入 hosts");
 
     /// <summary>
+    /// 域名诊断页那颗「写入 / 还原 hosts」按钮：按当前状态决定做哪件事。
+    /// 已接管还写一遍没有意义，用户也分不清「点了到底有没有生效」。
+    /// </summary>
+    private void OnDiagnoseHostsActionClick(object? sender, RoutedEventArgs e)
+    {
+        if (viewModel.IsHostsApplied)
+        {
+            Run(viewModel.RestoreHostsAsync, "还原 hosts");
+            return;
+        }
+
+        Run(viewModel.ApplyHostsAsync, "写入 hosts");
+    }
+
+    /// <summary>
     /// 以管理员身份重启：先挂延迟 helper，再走正常退出（还原 hosts、释放端口），
     /// 否则新实例一起来就发现 443/80 还被自己占着，只能进降级模式。
     /// </summary>

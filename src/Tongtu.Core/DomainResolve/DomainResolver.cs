@@ -254,7 +254,9 @@ public sealed class DomainResolver : IDisposable
                     .OrderBy(item => item.LatencyMs)
                     .Take(6)
                     .ToArray();
-                log.Info(
+                // 明细级：这是内部选路细节，每 2 分钟巡检都会刷一次；
+                // 留在 INFO 会把日志页真正的关键事件（失败、自动修复）埋掉。
+                log.Detail(
                     $"{host}:{port} 可用候选仅 {usableBefore} 个，并入内置边缘地址池 {extra.Length} 个，新增可用 {extraMeasurements.Count(item => item.LatencyMs.HasValue)} 个");
             }
         }

@@ -1143,6 +1143,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (SetField(ref isHostsApplied, value))
             {
                 Raise(nameof(HostsStateText));
+                Raise(nameof(HostsActionText));
                 RaisePresetStates();
             }
         }
@@ -1150,6 +1151,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     /// <summary>设置页里显示的状态文字，避免只有一个孤零零的圆点。</summary>
     public string HostsStateText => IsHostsApplied ? "已启用" : "未启用";
+
+    /// <summary>
+    /// 域名诊断页「建议」卡里那颗按钮。
+    /// hosts 已接管时不该再劝「一键写入 hosts」——写进去的东西本来就在，
+    /// 用户点了只会看到一句「hosts 已写入」，然后怀疑是不是没生效；此时该做的是还原。
+    /// </summary>
+    public string HostsActionText => IsHostsApplied ? "还原 hosts" : "一键写入 hosts";
 
     public bool ShowLog
     {
