@@ -423,6 +423,45 @@ public static class ConfigLoader
         }
 
         options.Socks5Port = ClampPort(options.Socks5Port, 38456);
+
+        // 境外出口端口：与已有入口撞车时只换自己，绝不动用户设的其它端口。
+        options.ExitProxyPort = ClampPort(options.ExitProxyPort, 38459);
+        var exitTaken = new HashSet<int>
+        {
+            options.HttpPort,
+            options.HttpsPort,
+            options.ConnectProxyPort,
+            options.Socks5Port,
+            options.SshPort,
+            options.GitPort,
+            options.LocalDnsPort,
+        };
+        if (exitTaken.Contains(options.ExitProxyPort))
+        {
+            var candidates = new List<int>();
+            foreach (var candidate in new[] { 38459, 48459, 38461, 38463 })
+            {
+                if (!exitTaken.Contains(candidate))
+                {
+                    candidates.Add(candidate);
+                }
+            }
+
+            var picked = PortGuard.PickFree(candidates, options.ExitProxyPort);
+            if (picked > 0)
+            {
+                options.ExitProxyPort = picked;
+            }
+        }
+
+        options.ExitProxyUrl = (options.ExitProxyUrl ?? string.Empty).Trim();
+        options.ExitDomains = ExitDomainSet.Normalize(options.ExitDomains).ToArray();
+        // 清单被清空时补回默认值：出口开着却没有清单，等于这个功能静默失效。
+        if (options.ExitDomains.Length == 0)
+        {
+            options.ExitDomains = ExitDomainSet.DefaultDomains;
+        }
+
         options.LocalDnsPort = ClampPort(options.LocalDnsPort, 53);
         if (string.IsNullOrWhiteSpace(options.LocalDnsUpstream) ||
             !options.LocalDnsUpstream.Contains(':'))

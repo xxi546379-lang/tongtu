@@ -81,6 +81,16 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     private bool socks5ApplyPending;
     private bool socks5ApplyHasPending;
 
+    // 境外出口：同一套范式的第三份实现，额外多一个「清单编辑 + 自检」状态
+    private bool exitEnabled;
+    private bool exitApplyBusy;
+    private bool exitApplyPending;
+    private bool exitApplyHasPending;
+    private string exitProxyUrl = string.Empty;
+    private string exitDomainsText = string.Empty;
+    private string exitStatusText = "尚未检测";
+    private bool exitCheckBusy;
+
     // 证书安装重入闸门：与 Core 侧单飞闸门配合，避免并发两次 certutil。
     private bool installCaBusy;
     private bool autoInspection;
@@ -1202,6 +1212,226 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     }
 
     /// <summary>
+    /// 境外出口开关。开一个独立端口（默认 38459），只把清单里的域名经上游出口转发，
+    /// 其余一律拒绝。与加速链路零耦合：不依赖 hosts / CONNECT / SOCKS5，也不影响它们的运行。
+    /// </summary>
+    public bool ExitEnabled
+    {
+        get => exitEnabled;
+        set
+        {
+            if (!SetField(ref exitEnabled, value))
+            {
+                return;
+            }
+
+            runtime.Options.EnableExitProxy = value;
+            SaveExitConfig();
+            QueueExitApply(value);
+            StatusText = value ? "境外出口已开启" : "境外出口已关闭";
+            Raise(nameof(ExitText));
+            RefreshRuntimeState();
+        }
+    }
+
+    /// <summary>上游出口地址，形如 socks5://user:pass@host:1080 或 http://host:8080。</summary>
+    public string ExitProxyUrl
+    {
+        get => exitProxyUrl;
+        set
+        {
+            var trimmed = (value ?? string.Empty).Trim();
+            if (!SetField(ref exitProxyUrl, trimmed))
+            {
+                return;
+            }
+
+            runtime.Options.ExitProxyUrl = trimmed;
+            SaveExitConfig();
+            // 改了地址要按新地址重建监听：旧连接池里的上游参数已经不对了。
+            if (exitEnabled)
+            {
+                QueueExitApply(true);
+            }
+
+            Raise(nameof(ExitText));
+        }
+    }
+
+    /// <summary>境外域名清单，每行一个域名；改动即写回配置。</summary>
+    public string ExitDomainsText
+    {
+        get => exitDomainsText;
+        set
+        {
+            if (!SetField(ref exitDomainsText, value ?? string.Empty))
+            {
+                return;
+            }
+
+            runtime.Options.ExitDomains = ParseExitDomains(exitDomainsText);
+            SaveExitConfig();
+            if (exitEnabled)
+            {
+                QueueExitApply(true);
+            }
+
+            Raise(nameof(ExitText));
+        }
+    }
+
+    public string ExitText
+    {
+        get
+        {
+            if (!exitEnabled)
+            {
+                return "境外出口已关闭";
+            }
+
+            if (!Tongtu.Core.Proxy.ExitUpstream.TryParse(exitProxyUrl, out var upstream, out var error))
+            {
+                return $"出口地址无效：{error}";
+            }
+
+            return runtime.ExitServer.IsListening
+                ? $"出口已开启 127.0.0.1:{runtime.Options.ExitProxyPort} → {upstream!.Describe()}"
+                : $"出口未监听（端口 {runtime.Options.ExitProxyPort} 被占用或地址无效）";
+        }
+    }
+
+    /// <summary>最近一次自检结论，含直连与出口 IP 对照。</summary>
+    public string ExitStatusText
+    {
+        get => exitStatusText;
+        private set => SetField(ref exitStatusText, value);
+    }
+
+    public bool ExitCheckBusy
+    {
+        get => exitCheckBusy;
+        private set => SetField(ref exitCheckBusy, value);
+    }
+
+    /// <summary>自检异常收口：界面事件处理器不能把异常抛到线程池。</summary>
+    public void ReportExitCheckFailure(string message) => ExitStatusText = message;
+
+    /// <summary>解析清单输入：换行、逗号、空格都算分隔符，顺手去掉协议与通配前缀。</summary>
+    private static string[] ParseExitDomains(string text)
+    {
+        var parts = (text ?? string.Empty).Split(
+            ['\r', '\n', ',', ';', ' ', '\t'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return Tongtu.Core.Configuration.ExitDomainSet.Normalize(parts).ToArray();
+    }
+
+    private void SaveExitConfig()
+    {
+        if (!ConfigLoader.Save(runtime.Options))
+        {
+            runtime.Log.Warn("境外出口配置写入失败：重启后可能回到上次状态");
+        }
+    }
+
+    private void QueueExitApply(bool enabled)
+    {
+        if (exitApplyBusy)
+        {
+            exitApplyPending = enabled;
+            exitApplyHasPending = true;
+            return;
+        }
+
+        _ = ApplyExitStateAsync(enabled);
+    }
+
+    private async Task ApplyExitStateAsync(bool enabled)
+    {
+        exitApplyBusy = true;
+        var target = enabled;
+        try
+        {
+            while (true)
+            {
+                if (target)
+                {
+                    // 先停再起：改地址/改清单后必须按新参数重建监听，否则还是旧上游。
+                    await runtime.ExitServer.StopAsync();
+                    await runtime.ExitServer.StartAsync();
+                    if (!runtime.ExitServer.IsListening)
+                    {
+                        StatusText = $"境外出口未启动：检查地址与端口 {runtime.Options.ExitProxyPort}";
+                        runtime.Log.Warn("境外出口未启动：地址无效或端口被占用");
+                    }
+                }
+                else
+                {
+                    await runtime.ExitServer.StopAsync();
+                }
+
+                if (!exitApplyHasPending)
+                {
+                    break;
+                }
+
+                target = exitApplyPending;
+                exitApplyHasPending = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"境外出口切换失败：{ex.Message}";
+            runtime.Log.Error($"境外出口切换失败：{ex}");
+        }
+        finally
+        {
+            exitApplyBusy = false;
+            exitApplyHasPending = false;
+            Raise(nameof(ExitText));
+            RefreshRuntimeState();
+        }
+    }
+
+    /// <summary>
+    /// 出口自检：只读探测，不改配置、不启停服务，随时可点。
+    /// </summary>
+    public async Task CheckExitAsync()
+    {
+        if (exitCheckBusy)
+        {
+            return;
+        }
+
+        if (!Tongtu.Core.Proxy.ExitUpstream.TryParse(exitProxyUrl, out var upstream, out var error))
+        {
+            ExitStatusText = $"地址无效：{error}";
+            return;
+        }
+
+        ExitCheckBusy = true;
+        ExitStatusText = "检测中…";
+        try
+        {
+            var report = await Tongtu.Core.Proxy.ExitProbe.CheckAsync(
+                upstream!,
+                runtime.Options.ExitDomains,
+                runtime.Options.ConnectTimeoutMs);
+            ExitStatusText =
+                $"{report.Verdict}（直连 {report.DirectIp ?? "未取到"} / 经出口 {report.ExitIp ?? "失败"}）";
+            runtime.Log.Info($"出口自检：{ExitStatusText}");
+        }
+        catch (Exception ex)
+        {
+            ExitStatusText = $"检测失败：{ex.Message}";
+            runtime.Log.Warn($"出口自检失败：{ex.Message}");
+        }
+        finally
+        {
+            ExitCheckBusy = false;
+        }
+    }
+
+    /// <summary>
     /// 流量页底部的模式说明。
     /// 早期版本这里写的是「hosts 模式流量不经过本程序，所以显示 0」——这是错的：
     /// hosts 把 GitHub 域名指到 127.0.0.1，本程序在 80/443 上转发，流量当然经过程序。
@@ -1275,6 +1505,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         localDnsEnabled = runtime.Options.EnableLocalDns;
         connectEnabled = runtime.Options.EnableConnectProxy;
         socks5Enabled = runtime.Options.EnableSocks5;
+        exitEnabled = runtime.Options.EnableExitProxy;
+        exitProxyUrl = runtime.Options.ExitProxyUrl ?? string.Empty;
+        exitDomainsText = string.Join(Environment.NewLine, runtime.Options.ExitDomains ?? Array.Empty<string>());
         updateFeedInput = runtime.Options.UpdateFeedUrl ?? string.Empty;
         feedbackEmailInput = FeedbackLinks.ResolveEmail(runtime.Options.FeedbackEmail, runtime.Options.FeedbackUrl)
             ?? string.Empty;

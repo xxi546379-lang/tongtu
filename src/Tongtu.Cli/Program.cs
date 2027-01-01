@@ -6,6 +6,7 @@ using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Update;
 using Tongtu.Core.Bundle;
 using Tongtu.Core.DomainResolve;
+using Tongtu.Core.Proxy;
 
 Console.OutputEncoding = Encoding.UTF8;
 // 控制台代码页不是 UTF-8 时（典型 cmd 窗口），先提示一句，免得中文乱码被当成程序故障。
@@ -65,6 +66,7 @@ var valueFlags = new HashSet<string>(StringComparer.Ordinal)
     "--config", "--resolve", "--http-port", "--https-port", "--ssh-port", "--git-port",
     "--connect-port", "--inspect-interval", "--sniff-timeout", "--https-backend-port", "--ssh443-port",
     "--profile-save", "--profile-use", "--profile-delete",
+    "--exit-proxy",
 };
 if (args.Length > 0 && valueFlags.Contains(args[^1]))
 {
@@ -81,6 +83,7 @@ var knownFlags = new HashSet<string>(StringComparer.Ordinal)
     "--check-update", "--download-update", "--pac", "--config", "--http-port", "--https-port",
     "--ssh-port", "--ssh443-port", "--https-backend-port", "--sniff-timeout", "--git-port",
     "--inspect-interval", "--connect-port", "--enable-ssh443", "--enable-connect",
+    "--enable-exit", "--exit-check", "--exit-proxy",
     "--disable-ssh", "--enable-git", "--verbose",
     "--profile-list", "--profile-save", "--profile-use", "--profile-delete",
 };
@@ -432,6 +435,36 @@ if (args.Contains("--disable-ssh"))
     options.EnableSshProxy = false;
 }
 
+// 境外出口：--exit-proxy 直接给地址并隐含启用；--enable-exit 则用配置文件里已存的地址。
+if (GetValue(args, "--exit-proxy") is { } exitProxyRaw)
+{
+    if (string.IsNullOrWhiteSpace(exitProxyRaw))
+    {
+        Console.WriteLine("参数 --exit-proxy 取值不能为空（示例 socks5://user:pass@host:1080）。");
+        return 2;
+    }
+
+    if (!ExitUpstream.TryParse(exitProxyRaw, out _, out var exitError))
+    {
+        Console.WriteLine($"参数 --exit-proxy 取值非法：{exitError}");
+        return 2;
+    }
+
+    options.ExitProxyUrl = exitProxyRaw.Trim();
+    options.EnableExitProxy = true;
+}
+
+if (args.Contains("--enable-exit"))
+{
+    options.EnableExitProxy = true;
+    if (!ExitUpstream.TryParse(options.ExitProxyUrl, out _, out var configuredError))
+    {
+        Console.WriteLine($"已要求启用境外出口，但配置里的出口地址不可用：{configuredError}");
+        Console.WriteLine("用 --exit-proxy <socks5://user:pass@host:port> 指定一个，或在配置文件中填 ExitProxyUrl。");
+        return 2;
+    }
+}
+
 if (args.Contains("--enable-git"))
 {
     options.EnableGitProxy = true;
@@ -487,6 +520,11 @@ if (args.Contains("--selftest"))
 if (args.Contains("--inspect"))
 {
     return await RunInspectionAsync(runtime);
+}
+
+if (args.Contains("--exit-check"))
+{
+    return await RunExitCheckAsync(runtime, options);
 }
 
 if (args.Contains("--serve"))
@@ -716,6 +754,41 @@ static async Task<int> RunInspectionAsync(AppRuntime runtime)
     return report.Success > 0 ? 0 : 1;
 }
 
+/// <summary>
+/// 出口自检：回答三个问题——出口连得上吗、出去之后的 IP 变了吗、清单里的站点能否打开。
+/// 只读探测，不启动服务、不改任何配置，可随时执行。
+/// </summary>
+static async Task<int> RunExitCheckAsync(AppRuntime runtime, TongtuOptions options)
+{
+    if (!options.EnableExitProxy)
+    {
+        Console.WriteLine("境外出口未启用。加 --enable-exit 或在配置里填 ExitProxyUrl 后再试。");
+        return 2;
+    }
+
+    if (!ExitUpstream.TryParse(options.ExitProxyUrl, out var upstream, out var error))
+    {
+        Console.WriteLine($"出口地址不可用：{error}");
+        return 2;
+    }
+
+    Console.WriteLine($"出口地址：{upstream!.Describe()}");
+    Console.WriteLine($"出口监听：127.0.0.1:{options.ExitProxyPort}，清单 {options.ExitDomains.Length} 个域名");
+    Console.WriteLine();
+
+    var report = await ExitProbe.CheckAsync(upstream, options.ExitDomains, options.ConnectTimeoutMs);
+    Console.WriteLine($"直连出口 IP：{report.DirectIp ?? "获取失败"}");
+    Console.WriteLine($"经出口 IP  ：{report.ExitIp ?? $"失败（{report.ExitError}）"}");
+    Console.WriteLine(report.SampleOk
+        ? $"清单抽检    ：{report.SampleHost} 可访问（{report.SampleDetail}）"
+        : $"清单抽检    ：{report.SampleHost} 访问失败（{report.SampleDetail}）");
+    Console.WriteLine($"耗时        ：{report.Elapsed.TotalSeconds:F1}s");
+    Console.WriteLine();
+    Console.WriteLine($"结论：{report.Verdict}");
+
+    return report.ExitReachable && report.IpChanged && report.SampleOk ? 0 : 1;
+}
+
 static async Task<int> RunServerAsync(AppRuntime runtime)
 {
     try
@@ -823,6 +896,9 @@ static void PrintHelp()
           --inspect-interval <sec>  巡检间隔秒数（最小 30）
           --enable-connect          启用 HTTP CONNECT 正向代理（默认 38457，同时放行清单外域名）
           --connect-port <port>     指定 CONNECT 正向代理端口并启用
+          --exit-proxy <url>        指定境外出口上游（socks5://user:pass@host:port 或 http://host:port）并启用
+          --enable-exit             用配置里已有的出口地址启用境外出口（默认监听 38459）
+          --exit-check              自检出口：连得上吗、出口 IP 变了吗、清单站点能开吗（不启动服务）
           --verbose                 控制台额外回声 DEBUG 明细（每请求一行，量很大，排障时用）
         """);
 }

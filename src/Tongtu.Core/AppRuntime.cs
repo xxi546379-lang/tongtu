@@ -64,6 +64,12 @@ public sealed class AppRuntime : IAsyncDisposable
     /// <summary>SOCKS5 入口：把请求转交给 ConnectServer，供只认 SOCKS5 的客户端使用。</summary>
     public Socks5Server Socks5Server { get; }
 
+    /// <summary>
+    /// 境外出口代理（独立端口，默认 38459）：只把境外清单里的目标经上游出口转发。
+    /// 与加速链路互不干扰，可独立启停。
+    /// </summary>
+    public ExitProxyServer ExitServer { get; }
+
     /// <summary>可选的本地 DNS 接管（配置 EnableLocalDns 才真正监听）。</summary>
     public LocalDnsServer LocalDns { get; }
 
@@ -153,6 +159,9 @@ public sealed class AppRuntime : IAsyncDisposable
         TcpServer = new TcpForwardServer(options, Rules, Resolver, Log);
         ConnectServer = new ConnectProxyServer(options, Rules, Resolver, Certs, Log, Reliability);
         Socks5Server = new Socks5Server(options, Log);
+        // 境外出口独立成一条链路：只做「查清单 → 经上游建 TCP → 双向转发」，
+        // 不碰证书、不参与选路评分，因此它的任何故障都只影响自己那个端口。
+        ExitServer = new ExitProxyServer(options, Log);
         // 反向代理（真实页面请求）连上的地址同样回馈给隧道选路：
         // 隧道选路要先跑一轮 6 秒起步的预验，而前端此刻已经证明这个 IP 能用。
         connector.OnUsable = (host, address, score) => ConnectServer.OfferValidated(host, address, score);
@@ -309,6 +318,8 @@ public sealed class AppRuntime : IAsyncDisposable
             await ConnectServer.StartAsync(cancellationToken);
             // SOCKS5 依赖 CONNECT 已经就绪，放在它之后启动
             await Socks5Server.StartAsync(cancellationToken);
+            // 境外出口是独立链路，与上面几项无依赖；未配置出口时它会自行跳过。
+            await ExitServer.StartAsync(cancellationToken);
         }
         catch
         {
@@ -486,6 +497,7 @@ public sealed class AppRuntime : IAsyncDisposable
         Network.Stop();
         LocalDns.Stop();
         await StopStepAsync("巡检", () => Inspection.StopAsync());
+        await StopStepAsync("境外出口", () => ExitServer.StopAsync());
         await StopStepAsync("SOCKS5 入口", () => Socks5Server.StopAsync());
         await StopStepAsync("CONNECT 代理", () => ConnectServer.StopAsync());
         await StopStepAsync("SSH/Git 转发", () => TcpServer.StopAsync());
@@ -665,6 +677,31 @@ public sealed class AppRuntime : IAsyncDisposable
                 Options.Socks5Port = socks;
             }
         }
+
+        // 境外出口撞到任何一个已有入口时只挪它自己：它是可选功能，
+        // 换端口只影响用户填的那一个数，绝不能为了它去动加速链路。
+        if (Options.EnableExitProxy
+            && (Options.ExitProxyPort == Options.ConnectProxyPort
+                || Options.ExitProxyPort == Options.Socks5Port
+                || Options.ExitProxyPort == Options.HttpPort
+                || Options.ExitProxyPort == Options.HttpsPort))
+        {
+            var exitCandidates = new List<int>();
+            foreach (var candidate in new[] { 38459, 48459, 38461, 38463 })
+            {
+                if (candidate != Options.ConnectProxyPort && candidate != Options.Socks5Port)
+                {
+                    exitCandidates.Add(candidate);
+                }
+            }
+
+            var exit = PortGuard.PickFree(exitCandidates, Options.HttpsPort);
+            if (exit > 0)
+            {
+                Log.Warn($"境外出口端口 {Options.ExitProxyPort} 与其它服务冲突，改用 {exit}");
+                Options.ExitProxyPort = exit;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -690,6 +727,7 @@ public sealed class AppRuntime : IAsyncDisposable
             }
             // 逐项释放并各自吞异常：任何一项失败都不能让后面的监听漏停。
             await StopStepAsync("巡检", () => Inspection.DisposeAsync().AsTask());
+            await StopStepAsync("境外出口", () => ExitServer.DisposeAsync().AsTask());
             await StopStepAsync("SOCKS5 入口", () => Socks5Server.DisposeAsync().AsTask());
             await StopStepAsync("CONNECT 代理", () => ConnectServer.DisposeAsync().AsTask());
             await StopStepAsync("SSH/Git 转发", () => TcpServer.DisposeAsync().AsTask());

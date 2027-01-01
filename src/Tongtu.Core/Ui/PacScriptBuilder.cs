@@ -1,5 +1,6 @@
 using System.Text;
 using Tongtu.Core.Configuration;
+using Tongtu.Core.Proxy;
 
 namespace Tongtu.Core.Ui;
 
@@ -93,11 +94,35 @@ public static class PacScriptBuilder
         var timestamp = (generatedAt ?? DateTimeOffset.Now).ToString("yyyy-MM-dd HH:mm:ss zzz");
         var proxy = ProxyDirective(options);
 
+        // 境外出口走独立端口：出口挂掉只会让这批域名退回 DIRECT，不影响本地加速那批。
+        var exitDomains = new List<string>();
+        if (options.EnableExitProxy)
+        {
+            var accelerated = new HashSet<string>(domains, StringComparer.OrdinalIgnoreCase);
+            foreach (var item in ExitDomainSet.Normalize(options.ExitDomains))
+            {
+                // 加速清单优先：同一域名两边都命中时，本地加速比绕境外更快。
+                if (!accelerated.Contains(item))
+                {
+                    exitDomains.Add(item);
+                }
+            }
+        }
+
         var builder = new StringBuilder();
         builder.AppendLine("// 通途 Tongtu 自动代理脚本（PAC）");
         builder.AppendLine($"// 生成时间：{timestamp}");
         builder.AppendLine($"// 代理入口：127.0.0.1:{options.ConnectProxyPort}（HTTP CONNECT）");
         builder.AppendLine($"// 接管域名：{domains.Count} 个，其余流量直连");
+        if (exitDomains.Count > 0)
+        {
+            var upstream = ExitUpstream.TryParse(options.ExitProxyUrl, out var parsed, out _)
+                ? parsed!.Describe()
+                : "（出口地址无效）";
+            builder.AppendLine($"// 境外出口：127.0.0.1:{options.ExitProxyPort} → {upstream}");
+            builder.AppendLine($"// 境外域名：{exitDomains.Count} 个，命中即经出口，出口不可用时退回直连");
+        }
+
         builder.AppendLine("// 注意：本文件由程序生成，手工修改后重新导出会被覆盖。");
         builder.AppendLine();
         builder.AppendLine($"var TONGTU_PROXY = \"{proxy}\";");
@@ -109,6 +134,20 @@ public static class PacScriptBuilder
         }
 
         builder.AppendLine("];");
+        if (exitDomains.Count > 0)
+        {
+            builder.AppendLine();
+            builder.AppendLine($"var TONGTU_EXIT = \"PROXY 127.0.0.1:{options.ExitProxyPort}; DIRECT\";");
+            builder.AppendLine("var TONGTU_EXIT_DOMAINS = [");
+            for (var i = 0; i < exitDomains.Count; i++)
+            {
+                var comma = i == exitDomains.Count - 1 ? string.Empty : ",";
+                builder.AppendLine($"    \"{exitDomains[i]}\"{comma}");
+            }
+
+            builder.AppendLine("];");
+        }
+
         builder.AppendLine();
         builder.AppendLine("function _tongtu_suffix(h, d) {");
         builder.AppendLine("    if (h === d) { return true; }");
@@ -116,14 +155,24 @@ public static class PacScriptBuilder
         builder.AppendLine("    return n >= 0 && h.substring(n) === \".\" + d;");
         builder.AppendLine("}");
         builder.AppendLine();
+        builder.AppendLine("function _tongtu_hit(h, list) {");
+        builder.AppendLine("    for (var i = 0; i < list.length; i++) {");
+        builder.AppendLine("        if (_tongtu_suffix(h, list[i])) { return true; }");
+        builder.AppendLine("    }");
+        builder.AppendLine("    return false;");
+        builder.AppendLine("}");
+        builder.AppendLine();
         builder.AppendLine("function FindProxyForURL(url, host) {");
         builder.AppendLine("    var h = (host || \"\").toLowerCase();");
         builder.AppendLine("    // 本机代理只实现 CONNECT（HTTPS）。http:// 指过来只会拿到 405，");
         builder.AppendLine("    // 而浏览器不会因为 405 自动退回直连，所以这里必须先挡掉非 https。");
         builder.AppendLine("    if (url.substring(0, 6) !== \"https:\") { return \"DIRECT\"; }");
-        builder.AppendLine("    for (var i = 0; i < TONGTU_DOMAINS.length; i++) {");
-        builder.AppendLine("        if (_tongtu_suffix(h, TONGTU_DOMAINS[i])) { return TONGTU_PROXY; }");
-        builder.AppendLine("    }");
+        builder.AppendLine("    if (_tongtu_hit(h, TONGTU_DOMAINS)) { return TONGTU_PROXY; }");
+        if (exitDomains.Count > 0)
+        {
+            builder.AppendLine("    if (_tongtu_hit(h, TONGTU_EXIT_DOMAINS)) { return TONGTU_EXIT; }");
+        }
+
         builder.AppendLine("    return \"DIRECT\";");
         builder.AppendLine("}");
         return builder.ToString();

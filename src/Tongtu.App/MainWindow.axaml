@@ -803,6 +803,31 @@
                                   OnContent="" OffContent="" VerticalAlignment="Center" />
                   </Grid>
 
+                  <!-- 境外出口：独立端口，只放行清单里的域名；与加速链路零耦合 -->
+                  <Border Height="1" Background="{DynamicResource BorderBrush}" />
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2">
+                      <TextBlock Text="境外出口（境内外自动分流）" FontSize="13" />
+                      <TextBlock Text="只把下面清单里的域名经上游出口转发，其余一律拒绝；国内软件完全不受影响"
+                                 Classes="micro" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding ExitText}" Classes="micro mono" TextWrapping="Wrap" Margin="0,2,0,0" />
+                    </StackPanel>
+                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding ExitEnabled, Mode=TwoWay}"
+                                  OnContent="" OffContent="" VerticalAlignment="Center" />
+                  </Grid>
+                  <!-- LostFocus 提交：地址与清单每改一个字符都会重建监听，逐键触发会把上游反复拆连 -->
+                  <TextBox Text="{Binding ExitProxyUrl, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Classes="mono" FontSize="12"
+                           Watermark="上游出口：socks5://user:pass@host:1080 或 http://host:8080" />
+                  <TextBox Text="{Binding ExitDomainsText, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" AcceptsReturn="True" Height="104"
+                           TextWrapping="Wrap" Classes="mono" FontSize="12"
+                           Watermark="每行一个域名，例如 chatgpt.com / google.com" />
+                  <Grid ColumnDefinitions="Auto,*">
+                    <Button Grid.Column="0" Content="检测出口" Click="OnExitCheckClick"
+                            AutomationProperties.Name="检测境外出口" />
+                    <TextBlock Grid.Column="1" Text="{Binding ExitStatusText}" Classes="micro"
+                               TextWrapping="Wrap" VerticalAlignment="Center" Margin="10,0,0,0" />
+                  </Grid>
+
                   <!-- 一键系统代理：只在用户点的时候写 HKCU 三项，退出自动还原 -->
                   <Grid ColumnDefinitions="*,Auto">
                     <StackPanel Grid.Column="0" Spacing="2">

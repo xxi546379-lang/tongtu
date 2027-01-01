@@ -397,6 +397,20 @@ public partial class MainWindow : Window
 
     // ---------- 反馈 ----------
 
+    /// <summary>境外出口自检：只读探测，按钮点一次跑一轮，结果写在按钮右侧的状态文本里。</summary>
+    private async void OnExitCheckClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await viewModel.CheckExitAsync();
+        }
+        catch (Exception ex)
+        {
+            // 事件处理器里抛出去就是进程级未处理异常：这里必须自己收口。
+            viewModel.ReportExitCheckFailure($"出口检测失败：{ex.Message}");
+        }
+    }
+
     private void OnOpenFeedbackClick(object? sender, RoutedEventArgs e) => viewModel.OpenFeedback();
 
     private void OnCloseFeedbackClick(object? sender, RoutedEventArgs e) => viewModel.CloseFeedback();

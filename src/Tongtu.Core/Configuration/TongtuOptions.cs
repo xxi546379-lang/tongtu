@@ -84,6 +84,35 @@ public sealed class TongtuOptions
     /// <summary>SOCKS5 监听端口，默认 38456（与 CONNECT 的 38457 错开）。</summary>
     public int Socks5Port { get; set; } = 38456;
 
+    /// <summary>
+    /// 是否启用境外出口代理。开启后在本机再开一个独立端口，
+    /// 只把「境外清单」里的目标经 <see cref="ExitProxyUrl"/> 转发，其余一律拒绝。
+    /// 与加速链路互不干扰：这条挂了不影响 hosts 接管、MITM 与五个原有端口。
+    /// </summary>
+    public bool EnableExitProxy { get; set; }
+
+    /// <summary>境外出口的监听端口，默认 38459（38456/38457 已被 SOCKS5 与 CONNECT 占用）。</summary>
+    public int ExitProxyPort { get; set; } = 38459;
+
+    /// <summary>
+    /// 上游出口地址，形如 <c>socks5://user:pass@host:1080</c> 或 <c>http://host:8080</c>。
+    /// 留空即不启用。程序不内置、不代收、不分发任何节点，填什么用什么。
+    /// </summary>
+    public string ExitProxyUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 境外域名清单：命中才走出口。默认见 <see cref="ExitDomainSet.DefaultDomains"/>。
+    /// 刻意不含 github.com——GitHub 已由加速通道接管，两边抢同一域名只会互相拖死。
+    /// </summary>
+    /// <summary>默认清单，刻意不含 github.com（GitHub 已由加速通道接管）。</summary>
+    public string[] ExitDomains { get; set; } = [.. ExitDomainSet.DefaultDomains];
+
+    /// <summary>
+    /// 是否允许清单外的目标也走出口。默认关闭：
+    /// 出口链路多一跳、带宽更贵，误放行会把国内流量也绕出去。
+    /// </summary>
+    public bool ExitAllowAll { get; set; }
+
     /// <summary>是否启用 SSH 原始 TCP 转发。</summary>
     public bool EnableSshProxy { get; set; } = true;
 
