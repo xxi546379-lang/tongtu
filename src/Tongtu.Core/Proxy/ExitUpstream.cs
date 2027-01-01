@@ -40,6 +40,31 @@ public sealed class ExitUpstream
         Password = password;
     }
 
+    /// <summary>
+    /// 目标主机名是否可以直接拼进协议报文。
+    /// 用户名密码里的 <c>\r\n</c> 会在 HTTP CONNECT 请求里被当成新的头（请求头注入），
+    /// 而域名本来就不可能含这些字符，所以直接按字符集白名单卡死。
+    /// </summary>
+    public static bool IsValidTargetHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host) || host.Length > 253)
+        {
+            return false;
+        }
+
+        foreach (var c in host)
+        {
+            var allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '.' || c == '-' || c == '_' || c == ':';
+            if (!allowed)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>对外显示的脱敏地址（不带密码），用于日志和界面。</summary>
     public string Describe() =>
         string.IsNullOrEmpty(User)
@@ -96,6 +121,12 @@ public sealed class ExitUpstream
     /// </summary>
     public async Task<Socket> ConnectAsync(string targetHost, int targetPort, TimeSpan timeout, CancellationToken cancellationToken)
     {
+        // 目标串会被拼进 CONNECT 请求行与 SOCKS5 报文，带 \r\n 就是请求头注入，必须先卡住。
+        if (!IsValidTargetHost(targetHost))
+        {
+            throw new IOException($"目标域名含非法字符，已拒绝：{targetHost}");
+        }
+
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout);
         var token = timeoutSource.Token;
@@ -289,9 +320,14 @@ public sealed class ExitUpstream
             {
                 var statusLine = text.Split("\r\n", 2)[0];
                 var parts = statusLine.Split(' ');
-                if (parts.Length < 2 || !parts[1].StartsWith("2", StringComparison.Ordinal))
+                var code = parts.Length >= 2 ? parts[1] : string.Empty;
+                if (!code.StartsWith('2'))
                 {
-                    throw new IOException($"上游 HTTP 代理拒绝 CONNECT：{statusLine.Trim()}");
+                    // 407 是最容易「看着像网络问题」的一类：账号密码其实没填或填错。
+                    var hint = code == "407"
+                        ? "（上游要求代理认证：请把账号密码写进出口地址，形如 http://user:pass@host:port）"
+                        : string.Empty;
+                    throw new IOException($"上游 HTTP 代理拒绝 CONNECT：{statusLine.Trim()}{hint}");
                 }
 
                 return;

@@ -91,19 +91,25 @@ public static class ExitProbe
     {
         ArgumentNullException.ThrowIfNull(upstream);
         var started = DateTimeOffset.UtcNow;
-        var limit = TimeSpan.FromMilliseconds(Math.Max(timeoutMs, 3000));
 
-        var direct = await FetchFirstDirectAsync(limit, cancellationToken).ConfigureAwait(false);
-        var exitIp = await FetchFirstViaExitAsync(upstream, limit, cancellationToken).ConfigureAwait(false);
+        // 每个阶段的预算。早先把 ConnectTimeoutMs（默认 10 秒）直接当单源超时、4 个源串行试，
+        // 「直连 + 出口 + 抽检」最坏要 9 个 10 秒——界面上点一下按钮能卡一分半，用户只会以为程序死了。
+        // 现在同一阶段的回显源并行发、谁先拿到 IP 用谁，单阶段最多 8 秒。
+        var limit = TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 3000, 8000));
+
+        var direct = await FetchFirstIpAsync(url => FetchDirectAsync(url, limit, cancellationToken), "直连")
+            .ConfigureAwait(false);
+        var exit = await FetchFirstIpAsync(url => FetchViaExitAsync(upstream, url, limit, cancellationToken), "出口")
+            .ConfigureAwait(false);
 
         var sampleHost = domains.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d)) ?? "www.google.com";
         var sample = await FetchViaExitAsync(upstream, $"https://{sampleHost}", limit, cancellationToken).ConfigureAwait(false);
 
         return new ExitProbeResult(
             upstream.Describe(),
-            direct.Body,
-            exitIp.Body,
-            exitIp.Ok ? null : exitIp.Detail,
+            direct.Ip,
+            exit.Ip,
+            exit.Ip is null ? exit.Detail : null,
             sampleHost,
             sample.Ok,
             sample.Detail,
@@ -138,41 +144,47 @@ public static class ExitProbe
         return null;
     }
 
-    private static async Task<(bool Ok, string? Body, string Detail)> FetchFirstDirectAsync(
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// 同一阶段的所有回显源并行发，谁先拿到像 IP 的结果就用谁；全都不行时返回最后一个失败原因。
+    /// 串行试是为了「先把国内可通的源排在前面」，但代价是任何一个源卡满预算就会往后叠加，
+    /// 并行后即使排在前面的源超时，也不会拖住排在后面的源。
+    /// </summary>
+    private static async Task<(bool Ok, string? Ip, string Detail)> FetchFirstIpAsync(
+        Func<string, Task<(bool Ok, string? Body, string Detail)>> fetch,
+        string label)
     {
-        var last = (Ok: false, Body: (string?)null, Detail: "无可用回显地址");
+        var pending = new List<Task<(bool Ok, string? Body, string Detail)>>(IpEchoUrls.Length);
         foreach (var url in IpEchoUrls)
         {
-            last = await FetchDirectAsync(url, timeout, cancellationToken).ConfigureAwait(false);
-            if (ExtractIp(last.Body) is { } ip)
+            pending.Add(fetch(url));
+        }
+
+        var detail = $"{label}未取到 IP（回显源全部无响应）";
+        while (pending.Count > 0)
+        {
+            var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+            pending.Remove(finished);
+            try
             {
-                return (true, ip, last.Detail);
+                var result = await finished.ConfigureAwait(false);
+                if (result.Detail.Length > 0)
+                {
+                    detail = result.Detail;
+                }
+
+                if (ExtractIp(result.Body) is { } ip)
+                {
+                    return (true, ip, result.Detail);
+                }
+            }
+            catch (Exception ex)
+            {
+                detail = ex.GetBaseException().Message;
             }
         }
 
         // 全部源都抓不到 IP 时不再把整段响应正文当成 IP 返回（否则界面会显示一段网页文案）。
-        return (false, null, last.Detail);
-    }
-
-    private static async Task<(bool Ok, string? Body, string Detail)> FetchFirstViaExitAsync(
-        ExitUpstream upstream,
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
-    {
-        var last = (Ok: false, Body: (string?)null, Detail: "无可用回显地址");
-        foreach (var url in IpEchoUrls)
-        {
-            last = await FetchViaExitAsync(upstream, url, timeout, cancellationToken).ConfigureAwait(false);
-            if (ExtractIp(last.Body) is { } ip)
-            {
-                return (true, ip, last.Detail);
-            }
-        }
-
-        // 全部源都抓不到 IP 时不再把整段响应正文当成 IP 返回（否则界面会显示一段网页文案）。
-        return (false, null, last.Detail);
+        return (false, null, detail);
     }
 
     private static async Task<(bool Ok, string? Body, string Detail)> FetchDirectAsync(

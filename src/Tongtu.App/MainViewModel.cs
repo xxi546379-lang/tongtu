@@ -1251,7 +1251,16 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             // 改了地址要按新地址重建监听：旧连接池里的上游参数已经不对了。
             if (exitEnabled)
             {
-                QueueExitApply(true);
+                if (trimmed.Length == 0)
+                {
+                    // 清空地址等于关掉出口：继续按空地址重建只会失败并往日志里刷警告。
+                    QueueExitApply(false);
+                    ExitStatusText = "出口地址已清空，境外出口已停止监听";
+                }
+                else
+                {
+                    QueueExitApply(true);
+                }
             }
 
             Raise(nameof(ExitText));
@@ -1295,7 +1304,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             }
 
             return runtime.ExitServer.IsListening
-                ? $"出口已开启 127.0.0.1:{runtime.Options.ExitProxyPort} → {upstream!.Describe()}"
+                ? $"出口已开启 127.0.0.1:{runtime.Options.ExitProxyPort} → {upstream!.Describe()}，清单 {runtime.Options.ExitDomains?.Length ?? 0} 条"
                 : $"出口未监听（端口 {runtime.Options.ExitProxyPort} 被占用或地址无效）";
         }
     }
@@ -1310,7 +1319,28 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     public bool ExitCheckBusy
     {
         get => exitCheckBusy;
-        private set => SetField(ref exitCheckBusy, value);
+        private set
+        {
+            if (SetField(ref exitCheckBusy, value))
+            {
+                Raise(nameof(ExitCheckIdle));
+                Raise(nameof(ExitCheckButtonText));
+            }
+        }
+    }
+
+    /// <summary>检测期间禁用按钮：自检最长十几秒，允许连点只会排出好几轮互相打架的探测。</summary>
+    public bool ExitCheckIdle => !exitCheckBusy;
+
+    public string ExitCheckButtonText => exitCheckBusy ? "检测中…" : "检测出口";
+
+    /// <summary>恢复默认清单：清单被误清空后，界面里没有任何一条能点的路，只能去改配置文件。</summary>
+    public void ResetExitDomains()
+    {
+        ExitDomainsText = string.Join(
+            Environment.NewLine,
+            Tongtu.Core.Configuration.ExitDomainSet.DefaultDomains);
+        ExitStatusText = $"已恢复默认清单 {Tongtu.Core.Configuration.ExitDomainSet.DefaultDomains.Length} 条";
     }
 
     /// <summary>自检异常收口：界面事件处理器不能把异常抛到线程池。</summary>
@@ -1362,6 +1392,22 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
                     {
                         StatusText = $"境外出口未启动：检查地址与端口 {runtime.Options.ExitProxyPort}";
                         runtime.Log.Warn("境外出口未启动：地址无效或端口被占用");
+
+                        // 地址无效时把开关拨回去。停在「开」却一个端口都没监听，用户会以为已经生效，
+                        // 回头发现境外站点照旧打不开，根本不知道该查哪里。
+                        // 注意：只能在这里回退（异步、值真的变化），不能在开关的 setter 里当场拒绝——
+                        // 控件被点过之后本地值就是 On，同一轮里通知它自己的值没变，Avalonia 不会把滑块拨回来。
+                        if (!Tongtu.Core.Proxy.ExitUpstream.TryParse(runtime.Options.ExitProxyUrl, out _, out var addressError))
+                        {
+                            runtime.Options.EnableExitProxy = false;
+                            SaveExitConfig();
+                            ExitStatusText = $"出口未开启：{addressError}";
+                            if (SetField(ref exitEnabled, false, nameof(ExitEnabled)))
+                            {
+                                Raise(nameof(ExitText));
+                                RefreshRuntimeState();
+                            }
+                        }
                     }
                 }
                 else

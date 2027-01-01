@@ -20,11 +20,13 @@ public static class ExitDomainSet
         "oaiusercontent.com",
         "anthropic.com",
         "claude.ai",
+        "claudeusercontent.com",
         "generativelanguage.googleapis.com",
         "aistudio.google.com",
         "gemini.google.com",
         "perplexity.ai",
         "poe.com",
+        "openrouter.ai",
         "huggingface.co",
         "hf.co",
         "replicate.com",
@@ -130,7 +132,9 @@ public static class ExitDomainSet
             }
 
             value = value.TrimStart('*', '.');
-            if (value.Length == 0 || !value.Contains('.') || value.Contains(' '))
+            // 只留「长得像域名」的条目：带引号、换行、中文的条目留下来只会让清单看起来脏，
+            // 而且清单会被写进 PAC 与日志，脏字符没有一处需要它。
+            if (value.Length == 0 || !value.Contains('.') || !IsDomainChars(value))
             {
                 continue;
             }
@@ -142,6 +146,21 @@ public static class ExitDomainSet
         }
 
         return result;
+    }
+
+    /// <summary>清单条目只允许 a-z / 0-9 / 点 / 连字符（调用前已转小写）。</summary>
+    private static bool IsDomainChars(string value)
+    {
+        foreach (var c in value)
+        {
+            var allowed = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+            if (!allowed)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>判断主机名是否命中清单（含子域）。</summary>

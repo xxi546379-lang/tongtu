@@ -21,6 +21,14 @@ namespace Tongtu.Core.Proxy;
 public sealed class ExitProxyServer : IAsyncDisposable
 {
     private const int MaxHeaderBytes = 8 * 1024;
+
+    /// <summary>
+    /// 同时在跑的隧道上限。本机端口没有鉴权，只靠回环地址挡人；
+    /// 本机任意进程仍可开一堆连接把上游打满，加个闸门让它最多挤占自己。
+    /// </summary>
+    private const int MaxConnections = 256;
+
+    /// <summary>握手预算。只约束「读到请求头」这一小段，绝不用于隧道转发：见 HandleClientAsync 的注释。</summary>
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan WarnThrottle = TimeSpan.FromSeconds(30);
 
@@ -29,6 +37,7 @@ public sealed class ExitProxyServer : IAsyncDisposable
     private readonly List<TcpListener> listeners = new();
     private readonly List<Task> acceptTasks = new();
     private readonly SemaphoreSlim lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim connectionGate = new(MaxConnections, MaxConnections);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> lastWarnByKey = new(StringComparer.Ordinal);
 
     private CancellationTokenSource? cts;
@@ -162,28 +171,48 @@ public sealed class ExitProxyServer : IAsyncDisposable
     private async Task HandleClientAsync(TcpClient client, CancellationToken cancellationToken)
     {
         client.NoDelay = true;
+
+        // 并发闸门不排队：排队的隧道在用户看来就是「连上却不响应」，不如直接拒绝。
+        if (!connectionGate.Wait(0))
+        {
+            WarnThrottled("exit-busy", $"同时在用的隧道已达 {MaxConnections} 条，新连接被拒（稍后会自动恢复）");
+            client.Dispose();
+            return;
+        }
+
         try
         {
             using (client)
             {
                 var stream = client.GetStream();
-                using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutSource.CancelAfter(HandshakeTimeout);
-                var token = timeoutSource.Token;
 
-                var first = new byte[1];
-                if (await stream.ReadAsync(first, token).ConfigureAwait(false) == 0)
+                // 握手预算与转发取消必须分开：
+                // 早先把这个「10 秒后自动取消」的 token 一路传进了 RelayAsync，结果每条隧道
+                // 都只能活 10 秒——AI 流式回答的思考间隙、大文件传输的空窗期全被它掐断，
+                // 而短请求 0.2 秒就跑完，测试根本看不出来。握手用这里的 token，转发用服务级 token。
+                var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                handshake.CancelAfter(HandshakeTimeout);
+                try
                 {
-                    return;
-                }
+                    var first = new byte[1];
+                    if (await stream.ReadAsync(first, handshake.Token).ConfigureAwait(false) == 0)
+                    {
+                        return;
+                    }
 
-                if (first[0] == 0x05)
+                    if (first[0] == 0x05)
+                    {
+                        await HandleSocks5Async(client, stream, handshake.Token, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+
+                    await HandleHttpConnectAsync(client, stream, first[0], handshake.Token, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
                 {
-                    await HandleSocks5Async(client, stream, token).ConfigureAwait(false);
-                    return;
+                    handshake.Dispose();
                 }
-
-                await HandleHttpConnectAsync(client, stream, first[0], token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -194,29 +223,46 @@ public sealed class ExitProxyServer : IAsyncDisposable
         {
             WarnThrottled($"exit-handle:{ex.GetType().Name}", ex.Message);
         }
+        finally
+        {
+            connectionGate.Release();
+        }
     }
 
-    private async Task HandleSocks5Async(TcpClient client, NetworkStream stream, CancellationToken token)
+    private async Task HandleSocks5Async(
+        TcpClient client,
+        NetworkStream stream,
+        CancellationToken handshakeToken,
+        CancellationToken serviceToken)
     {
         // 版本字节 0x05 已在 HandleClientAsync 里读掉，这里从「方法数量」开始读。
         // 早先按「再读 2 字节版本+数量」处理，会把方法列表挤掉一位，后续命令字节全部错位，
         // 表现就是 curl 报 "cannot complete SOCKS5 connection (7)" —— 实际是服务端读错了自己的协议。
         var countBytes = new byte[1];
-        await ReadExactAsync(stream, countBytes, token).ConfigureAwait(false);
+        await ReadExactAsync(stream, countBytes, handshakeToken).ConfigureAwait(false);
         var methodCount = countBytes[0];
+        var methods = Array.Empty<byte>();
         if (methodCount > 0)
         {
-            var methods = new byte[methodCount];
-            await ReadExactAsync(stream, methods, token).ConfigureAwait(false);
+            methods = new byte[methodCount];
+            await ReadExactAsync(stream, methods, handshakeToken).ConfigureAwait(false);
         }
 
-        await stream.WriteAsync(new byte[] { 0x05, 0x00 }, token).ConfigureAwait(false);
+        // 本服务只做免认证。客户端若一个「免认证」都没提（只给了用户名密码），
+        // 必须回 0xFF 结束协商；早先无条件回 0x00，客户端会按协议判为非法应答并直接断开。
+        if (methodCount == 0 || Array.IndexOf(methods, (byte)0x00) < 0)
+        {
+            await stream.WriteAsync(new byte[] { 0x05, 0xFF }, handshakeToken).ConfigureAwait(false);
+            return;
+        }
+
+        await stream.WriteAsync(new byte[] { 0x05, 0x00 }, handshakeToken).ConfigureAwait(false);
 
         var request = new byte[4];
-        await ReadExactAsync(stream, request, token).ConfigureAwait(false);
+        await ReadExactAsync(stream, request, handshakeToken).ConfigureAwait(false);
         if (request[1] != 0x01)
         {
-            await Socks5ReplyAsync(stream, 0x07, token).ConfigureAwait(false);
+            await Socks5ReplyAsync(stream, 0x07, handshakeToken).ConfigureAwait(false);
             return;
         }
 
@@ -226,7 +272,7 @@ public sealed class ExitProxyServer : IAsyncDisposable
             case 0x01:
             {
                 var raw = new byte[4];
-                await ReadExactAsync(stream, raw, token).ConfigureAwait(false);
+                await ReadExactAsync(stream, raw, handshakeToken).ConfigureAwait(false);
                 host = new IPAddress(raw).ToString();
                 break;
             }
@@ -234,7 +280,7 @@ public sealed class ExitProxyServer : IAsyncDisposable
             case 0x04:
             {
                 var raw = new byte[16];
-                await ReadExactAsync(stream, raw, token).ConfigureAwait(false);
+                await ReadExactAsync(stream, raw, handshakeToken).ConfigureAwait(false);
                 host = new IPAddress(raw).ToString();
                 break;
             }
@@ -242,52 +288,65 @@ public sealed class ExitProxyServer : IAsyncDisposable
             case 0x03:
             {
                 var length = new byte[1];
-                await ReadExactAsync(stream, length, token).ConfigureAwait(false);
+                await ReadExactAsync(stream, length, handshakeToken).ConfigureAwait(false);
                 var raw = new byte[length[0]];
-                await ReadExactAsync(stream, raw, token).ConfigureAwait(false);
+                await ReadExactAsync(stream, raw, handshakeToken).ConfigureAwait(false);
                 host = Encoding.ASCII.GetString(raw);
                 break;
             }
 
             default:
-                await Socks5ReplyAsync(stream, 0x08, token).ConfigureAwait(false);
+                await Socks5ReplyAsync(stream, 0x08, handshakeToken).ConfigureAwait(false);
                 return;
         }
 
         var portBytes = new byte[2];
-        await ReadExactAsync(stream, portBytes, token).ConfigureAwait(false);
+        await ReadExactAsync(stream, portBytes, handshakeToken).ConfigureAwait(false);
         var port = (portBytes[0] << 8) | portBytes[1];
+
+        if (!ExitUpstream.IsValidTargetHost(host))
+        {
+            WarnThrottled($"exit-badhost:{host}", $"目标域名含非法字符，已拒绝：{host}");
+            await Socks5ReplyAsync(stream, 0x08, handshakeToken).ConfigureAwait(false);
+            return;
+        }
 
         if (!IsTargetAllowed(host))
         {
             WarnThrottled($"exit-deny:{host}", $"{host} 不在境外清单内，已拒绝（如需放行请在清单里加该域名）");
-            await Socks5ReplyAsync(stream, 0x02, token).ConfigureAwait(false);
+            await Socks5ReplyAsync(stream, 0x02, handshakeToken).ConfigureAwait(false);
             return;
         }
 
         Socket? target;
         try
         {
-            target = await ConnectViaExitAsync(host, port, token).ConfigureAwait(false);
+            target = await ConnectViaExitAsync(host, port, handshakeToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             WarnThrottled($"exit-fail:{host}", $"经出口连 {host}:{port} 失败：{ex.Message}");
-            await Socks5ReplyAsync(stream, 0x05, token).ConfigureAwait(false);
+            await Socks5ReplyAsync(stream, 0x05, handshakeToken).ConfigureAwait(false);
             return;
         }
 
-        await Socks5ReplyAsync(stream, 0x00, token).ConfigureAwait(false);
-        await RelayAsync(client, target, token).ConfigureAwait(false);
+        await Socks5ReplyAsync(stream, 0x00, handshakeToken).ConfigureAwait(false);
+        await RelayAsync(client, target, serviceToken).ConfigureAwait(false);
     }
 
-    private async Task HandleHttpConnectAsync(TcpClient client, NetworkStream stream, byte firstByte, CancellationToken token)
+    private async Task HandleHttpConnectAsync(
+        TcpClient client,
+        NetworkStream stream,
+        byte firstByte,
+        CancellationToken handshakeToken,
+        CancellationToken serviceToken)
     {
         var buffer = new List<byte>(256) { firstByte };
         var single = new byte[1];
+        var headerComplete = false;
         while (buffer.Count < MaxHeaderBytes)
         {
-            var read = await stream.ReadAsync(single, token).ConfigureAwait(false);
+            var read = await stream.ReadAsync(single, handshakeToken).ConfigureAwait(false);
             if (read == 0)
             {
                 return;
@@ -299,8 +358,18 @@ public sealed class ExitProxyServer : IAsyncDisposable
                 && buffer[count - 4] == (byte)'\r' && buffer[count - 3] == (byte)'\n'
                 && buffer[count - 2] == (byte)'\r' && buffer[count - 1] == (byte)'\n')
             {
+                headerComplete = true;
                 break;
             }
+        }
+
+        // 头没读完就超限：早先直接拿半截头去解析，request-line 可能被截成一个「看起来合法」的目标，
+        // 于是隧道建到了错误的主机上。这里必须先明确拒绝。
+        if (!headerComplete)
+        {
+            await WriteAsync(stream, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n", handshakeToken)
+                .ConfigureAwait(false);
+            return;
         }
 
         var header = Encoding.ASCII.GetString(buffer.ToArray());
@@ -308,7 +377,7 @@ public sealed class ExitProxyServer : IAsyncDisposable
         var parts = requestLine.Split(' ');
         if (parts.Length < 2 || !parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
         {
-            await WriteAsync(stream, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n", token).ConfigureAwait(false);
+            await WriteAsync(stream, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n", handshakeToken).ConfigureAwait(false);
             return;
         }
 
@@ -316,32 +385,39 @@ public sealed class ExitProxyServer : IAsyncDisposable
         var colon = authority.LastIndexOf(':');
         if (colon <= 0 || !int.TryParse(authority[(colon + 1)..], out var port) || port is < 1 or > 65535)
         {
-            await WriteAsync(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", token).ConfigureAwait(false);
+            await WriteAsync(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", handshakeToken).ConfigureAwait(false);
             return;
         }
 
         var host = authority[..colon].Trim('[', ']');
+        if (!ExitUpstream.IsValidTargetHost(host))
+        {
+            WarnThrottled($"exit-badhost:{host}", $"{host} 含非法字符，已拒绝");
+            await WriteAsync(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", handshakeToken).ConfigureAwait(false);
+            return;
+        }
+
         if (!IsTargetAllowed(host))
         {
             WarnThrottled($"exit-deny:{host}", $"{host} 不在境外清单内，已拒绝");
-            await WriteAsync(stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", token).ConfigureAwait(false);
+            await WriteAsync(stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", handshakeToken).ConfigureAwait(false);
             return;
         }
 
         Socket? target;
         try
         {
-            target = await ConnectViaExitAsync(host, port, token).ConfigureAwait(false);
+            target = await ConnectViaExitAsync(host, port, handshakeToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             WarnThrottled($"exit-fail:{host}", $"经出口连 {host}:{port} 失败：{ex.Message}");
-            await WriteAsync(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", token).ConfigureAwait(false);
+            await WriteAsync(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", handshakeToken).ConfigureAwait(false);
             return;
         }
 
-        await WriteAsync(stream, "HTTP/1.1 200 Connection Established\r\n\r\n", token).ConfigureAwait(false);
-        await RelayAsync(client, target, token).ConfigureAwait(false);
+        await WriteAsync(stream, "HTTP/1.1 200 Connection Established\r\n\r\n", handshakeToken).ConfigureAwait(false);
+        await RelayAsync(client, target, serviceToken).ConfigureAwait(false);
     }
 
     private bool IsTargetAllowed(string host) =>
@@ -506,5 +582,6 @@ public sealed class ExitProxyServer : IAsyncDisposable
     {
         await StopAsync().ConfigureAwait(false);
         lifecycleGate.Dispose();
+        connectionGate.Dispose();
     }
 }

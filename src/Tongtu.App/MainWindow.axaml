@@ -821,10 +821,13 @@
                   <TextBox Text="{Binding ExitDomainsText, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" AcceptsReturn="True" Height="104"
                            TextWrapping="Wrap" Classes="mono" FontSize="12"
                            Watermark="每行一个域名，例如 chatgpt.com / google.com" />
-                  <Grid ColumnDefinitions="Auto,*">
-                    <Button Grid.Column="0" Content="检测出口" Click="OnExitCheckClick"
+                  <Grid ColumnDefinitions="Auto,Auto,*">
+                    <Button Grid.Column="0" Content="{Binding ExitCheckButtonText}" Click="OnExitCheckClick"
+                            IsEnabled="{Binding ExitCheckIdle}"
                             AutomationProperties.Name="检测境外出口" />
-                    <TextBlock Grid.Column="1" Text="{Binding ExitStatusText}" Classes="micro"
+                    <Button Grid.Column="1" Content="恢复默认清单" Click="OnExitDomainsResetClick"
+                            Margin="8,0,0,0" AutomationProperties.Name="恢复境外默认清单" />
+                    <TextBlock Grid.Column="2" Text="{Binding ExitStatusText}" Classes="micro"
                                TextWrapping="Wrap" VerticalAlignment="Center" Margin="10,0,0,0" />
                   </Grid>
 

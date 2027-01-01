@@ -63,6 +63,42 @@ public class ExitProxyTests
     }
 
     [Fact]
+    public void Domain_set_drops_entries_that_cannot_be_domains()
+    {
+        var domains = ExitDomainSet.Normalize(new[]
+        {
+            "good.com",
+            "bad\r\nHost: evil.com",
+            "中文.com",
+            "\"quoted\".com",
+            "with space.com",
+        });
+
+        Assert.Equal(new[] { "good.com" }, domains);
+    }
+
+    [Theory]
+    [InlineData("www.google.com", true)]
+    [InlineData("api.openai.com", true)]
+    [InlineData("my-host.example.org", true)]
+    [InlineData("2408:8221:5e18:4d10:9a4a:6bff:fe4e:4756", true)]
+    [InlineData("", false)]
+    [InlineData("evil.com\r\nX-Inject: 1", false)]
+    [InlineData("space in host", false)]
+    [InlineData("中文.com", false)]
+    public void Target_host_whitelist_blocks_header_injection(string host, bool expected)
+    {
+        Assert.Equal(expected, ExitUpstream.IsValidTargetHost(host));
+    }
+
+    [Fact]
+    public void Default_list_covers_ai_supporting_hosts()
+    {
+        Assert.Contains("claudeusercontent.com", ExitDomainSet.DefaultDomains);
+        Assert.Contains("openrouter.ai", ExitDomainSet.DefaultDomains);
+    }
+
+    [Fact]
     public void Reject_message_names_supported_schemes()
     {
         ExitUpstream.TryParse("https://1.2.3.4:443", out _, out var error);

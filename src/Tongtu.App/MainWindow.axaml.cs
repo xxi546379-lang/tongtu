@@ -411,6 +411,19 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>恢复默认境外清单：只改清单，不动开关与出口地址。</summary>
+    private void OnExitDomainsResetClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            viewModel.ResetExitDomains();
+        }
+        catch (Exception ex)
+        {
+            viewModel.ReportExitCheckFailure($"恢复默认清单失败：{ex.Message}");
+        }
+    }
+
     private void OnOpenFeedbackClick(object? sender, RoutedEventArgs e) => viewModel.OpenFeedback();
 
     private void OnCloseFeedbackClick(object? sender, RoutedEventArgs e) => viewModel.CloseFeedback();
