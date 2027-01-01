@@ -4094,24 +4094,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         return head.Length <= maxLength ? head : head[..maxLength] + "…";
     }
 
-    private static bool IsElevated()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        try
-        {
-            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-            var principal = new System.Security.Principal.WindowsPrincipal(identity);
-            return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
+    private static bool IsElevated() => RuntimeElevation.IsAdministrator();
 
     public async ValueTask DisposeAsync()
     {

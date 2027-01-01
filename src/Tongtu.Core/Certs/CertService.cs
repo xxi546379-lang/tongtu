@@ -948,38 +948,19 @@ public sealed class CertService : IDisposable
     /// </summary>
     private static CertutilOutcome InstallWithCertutil(string cerPath, TimeSpan timeout)
     {
-        try
-        {
-            var startInfo = new ProcessStartInfo("certutil")
-            {
-                Arguments = $"-user -addstore Root \"{cerPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-
-            using var process = Process.Start(startInfo);
-            if (process is null)
-            {
-                return CertutilOutcome.Failed;
-            }
-
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit((int)timeout.TotalMilliseconds))
-            {
-                try { process.Kill(); } catch { /* 已退出也无妨 */ }
-                return CertutilOutcome.AwaitingConfirmation;
-            }
-
-            Task.WaitAll(stdout, stderr);
-            return process.ExitCode == 0 ? CertutilOutcome.Succeeded : CertutilOutcome.Failed;
-        }
-        catch
+        var result = ProcessRunner.Run(
+            "certutil", $"-user -addstore Root \"{cerPath}\"", (int)timeout.TotalMilliseconds);
+        if (!result.Started)
         {
             return CertutilOutcome.Failed;
         }
+
+        if (result.TimedOut)
+        {
+            return CertutilOutcome.AwaitingConfirmation;
+        }
+
+        return result.ExitCode == 0 ? CertutilOutcome.Succeeded : CertutilOutcome.Failed;
     }
 
     /// <summary>

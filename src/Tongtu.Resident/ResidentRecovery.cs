@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Tongtu.Core;
 using Tongtu.Core.Hosts;
 
@@ -90,18 +89,7 @@ internal static class ResidentRecovery
         File.Copy(source, tempPath, overwrite: true);
         try
         {
-            if (File.Exists(target))
-            {
-                File.Replace(tempPath, target, null);
-            }
-            else
-            {
-                File.Move(tempPath, target);
-            }
-        }
-        catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
-        {
-            File.Move(tempPath, target, overwrite: true);
+            SafeFile.PromoteTemp(tempPath, target);
         }
         finally
         {
@@ -111,49 +99,10 @@ internal static class ResidentRecovery
 
     private static void FlushDns()
     {
-        if (!OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows())
         {
-            return;
-        }
-
-        try
-        {
-            using var process = Process.Start(new ProcessStartInfo("ipconfig", "/flushdns")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-
-            if (process is null)
-            {
-                return;
-            }
-
-            // 两路输出并发读完，避免任一路管道写满把子进程堵住；超时未退出直接 Kill，不留挂起进程。
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(3000))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (Exception)
-                {
-                    // 进程已退出或无权结束，忽略
-                }
-
-                return;
-            }
-
-            _ = outputTask.GetAwaiter().GetResult();
-            _ = errorTask.GetAwaiter().GetResult();
-        }
-        catch (Exception)
-        {
-            // 刷新失败不影响 hosts 已还原
+            // 刷新失败不影响 hosts 已还原：ProcessRunner 不抛异常。
+            ProcessRunner.Run("ipconfig", "/flushdns", 3000);
         }
     }
 }

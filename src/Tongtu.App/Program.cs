@@ -272,24 +272,7 @@ internal static class Program
                $"{exception}";
     }
 
-    private static bool IsAdministrator()
-    {
-        try
-        {
-            if (!OperatingSystem.IsWindows())
-            {
-                return false;
-            }
-
-            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-            var principal = new System.Security.Principal.WindowsPrincipal(identity);
-            return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
+    private static bool IsAdministrator() => RuntimeElevation.IsAdministrator();
 
     /// <summary>挑一个可写的崩溃现场目录：优先安装目录，不可写时回退数据目录 logs。</summary>
     private static string ChooseCrashDirectory(string preferred, string fallback)

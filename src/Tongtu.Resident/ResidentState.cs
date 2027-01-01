@@ -107,21 +107,7 @@ public sealed class ResidentStateStore
             try
             {
                 File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
-                if (File.Exists(Path))
-                {
-                    try
-                    {
-                        File.Replace(tempPath, Path, null);
-                    }
-                    catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
-                    {
-                        File.Move(tempPath, Path, overwrite: true);
-                    }
-                }
-                else
-                {
-                    File.Move(tempPath, Path, overwrite: true);
-                }
+                SafeFile.PromoteTemp(tempPath, Path);
             }
             finally
             {

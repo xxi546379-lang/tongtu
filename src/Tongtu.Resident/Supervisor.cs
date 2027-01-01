@@ -446,48 +446,20 @@ public sealed class Supervisor : IAsyncDisposable
     private static (string Summary, List<string> Steps) InspectGitProxy()
     {
         var steps = new List<string>();
-        string? value;
-        try
-        {
-            using var process = Process.Start(new ProcessStartInfo("git", "config --global --get http.proxy")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-
-            if (process is null)
-            {
-                steps.Add("未检测到 git，跳过 git 代理检查");
-                return ("未检测到 git", steps);
-            }
-
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(2000))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (Exception)
-                {
-                }
-
-                steps.Add("git 命令超时，跳过 git 代理检查");
-                return ("git 检查超时", steps);
-            }
-
-            value = outputTask.GetAwaiter().GetResult().Trim();
-            _ = errorTask.GetAwaiter().GetResult();
-        }
-        catch (Exception)
+        var result = ProcessRunner.Run("git", "config --global --get http.proxy", 2000);
+        if (!result.Started)
         {
             steps.Add("未检测到 git，跳过 git 代理检查");
             return ("未检测到 git", steps);
         }
 
+        if (result.TimedOut)
+        {
+            steps.Add("git 命令超时，跳过 git 代理检查");
+            return ("git 检查超时", steps);
+        }
+
+        var value = result.Output.Trim();
         if (value.Length == 0)
         {
             steps.Add("git 全局 http.proxy 未设置");
@@ -662,11 +634,7 @@ public sealed class Supervisor : IAsyncDisposable
     private static string FormatTime(DateTimeOffset? time) =>
         time is null ? "未知" : time.Value.ToString("yyyy-MM-dd HH:mm:ss");
 
-    private static bool IsAdministrator()
-    {
-        using var identity = WindowsIdentity.GetCurrent();
-        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-    }
+    private static bool IsAdministrator() => RuntimeElevation.IsAdministrator();
 
     public async ValueTask DisposeAsync()
     {

@@ -102,22 +102,8 @@ public static class PortGuard
 
         try
         {
-            using var process = Process.Start(new ProcessStartInfo("netstat", "-ano -p tcp")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-
-            if (process is null)
-            {
-                return Array.Empty<PortOwner>();
-            }
-
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(3000);
-            return Parse(output, wanted);
+            var result = ProcessRunner.Run("netstat", "-ano -p tcp", 3000);
+            return result.Started ? Parse(result.Output, wanted) : Array.Empty<PortOwner>();
         }
         catch (Exception)
         {
@@ -309,23 +295,13 @@ public static class PortGuard
 
         try
         {
-            using var process = Process.Start(new ProcessStartInfo("netsh", "interface ipv4 show excludedportrange protocol=tcp")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-
-            if (process is null)
+            var result = ProcessRunner.Run("netsh", "interface ipv4 show excludedportrange protocol=tcp", 3000);
+            if (!result.Started)
             {
                 return false;
             }
 
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(3000);
-
-            foreach (var line in output.Split('\n'))
+            foreach (var line in result.Output.Split('\n'))
             {
                 // 形如 "     49800       49899"
                 var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);

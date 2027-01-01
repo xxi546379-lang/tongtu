@@ -1,5 +1,3 @@
-using System.Diagnostics;
-
 namespace Tongtu.Core.Hosts;
 
 /// <summary>
@@ -374,22 +372,7 @@ public sealed class HostsFileService
             try
             {
                 File.WriteAllLines(tempPath, lines);
-                if (File.Exists(hostsPath))
-                {
-                    try
-                    {
-                        File.Replace(tempPath, hostsPath, null);
-                    }
-                    catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
-                    {
-                        File.Move(tempPath, hostsPath, overwrite: true);
-                    }
-                }
-                else
-                {
-                    File.Move(tempPath, hostsPath, overwrite: true);
-                }
-
+                SafeFile.PromoteTemp(tempPath, hostsPath);
                 return;
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
@@ -504,57 +487,21 @@ public sealed class HostsFileService
         {
             if (OperatingSystem.IsWindows())
             {
-                Run("ipconfig", "/flushdns");
+                ProcessRunner.Run("ipconfig", "/flushdns");
             }
             else if (OperatingSystem.IsMacOS())
             {
-                Run("dscacheutil", "-flushcache");
-                Run("killall", "-HUP mDNSResponder");
+                ProcessRunner.Run("dscacheutil", "-flushcache");
+                ProcessRunner.Run("killall", "-HUP mDNSResponder");
             }
             else
             {
-                Run("resolvectl", "flush-caches");
+                ProcessRunner.Run("resolvectl", "flush-caches");
             }
         }
         catch (Exception)
         {
             // 刷新失败不影响 hosts 已写入
         }
-    }
-
-    private static void Run(string fileName, string arguments)
-    {
-        using var process = Process.Start(new ProcessStartInfo(fileName, arguments)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-
-        if (process is null)
-        {
-            return;
-        }
-
-        // 两路输出并发读完，避免任一路管道写满把子进程堵住；超时未退出直接 Kill，不留挂起进程。
-        var outputTask = process.StandardOutput.ReadToEndAsync();
-        var errorTask = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(3000))
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (Exception)
-            {
-                // 进程已退出或无权结束，忽略
-            }
-
-            return;
-        }
-
-        _ = outputTask.GetAwaiter().GetResult();
-        _ = errorTask.GetAwaiter().GetResult();
     }
 }

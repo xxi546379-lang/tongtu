@@ -224,22 +224,7 @@ internal static class AppSession
                     ? filePath + ".tongtu.tmp"
                     : Path.Combine(directory, $".{Path.GetFileName(filePath)}.tongtu.tmp");
                 File.WriteAllText(tempPath, contents);
-
-                if (File.Exists(filePath))
-                {
-                    try
-                    {
-                        File.Replace(tempPath, filePath, null);
-                    }
-                    catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
-                    {
-                        File.Move(tempPath, filePath, overwrite: true);
-                    }
-                }
-                else
-                {
-                    File.Move(tempPath, filePath, overwrite: true);
-                }
+                SafeFile.PromoteTemp(tempPath, filePath);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -260,60 +259,12 @@ public static class CertStoreCleaner
         }
     }
 
-    private static bool IsElevated()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        try
-        {
-            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-            return new System.Security.Principal.WindowsPrincipal(identity)
-                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    private static bool IsElevated() => RuntimeElevation.IsAdministrator();
 
     private static bool DeleteWithCertutil(string storeName, string thumbprint)
     {
-        try
-        {
-            var startInfo = new ProcessStartInfo("certutil")
-            {
-                Arguments = $"-user -delstore {storeName} {thumbprint}",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-
-            using var process = Process.Start(startInfo);
-            if (process is null)
-            {
-                return false;
-            }
-
-            // 并发读取两路输出避免管道对锁；超时直接结束进程，防止挂起的子进程拖住清理流程。
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(5000))
-            {
-                try { process.Kill(); } catch { /* 已退出也无妨 */ }
-                return false;
-            }
-
-            Task.WaitAll(stdout, stderr);
-            return process.ExitCode == 0;
-        }
-        catch
-        {
-            return false;
-        }
+        var result = ProcessRunner.Run("certutil", $"-user -delstore {storeName} {thumbprint}", 5000);
+        return result.Ok;
     }
 
     private static int CleanStore(

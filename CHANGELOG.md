@@ -1,3 +1,20 @@
+## 0.0.0.31
+代码压缩第一轮（纯重构，不改变任何行为与界面）：
+- 新增 `ProcessRunner`：把「起外部命令 → 并发读两路管道 → 超时杀进程」收成一处，
+  HostsFileService / PortGuard（两处）/ PortInspector / ResidentRecovery / Supervisor /
+  CertService / CertStoreCleaner / FileSystemHardening 九处复制粘贴改为调用它。
+- 新增 `SafeFile.PromoteTemp`：临时文件 + 原子替换（Replace，失败退化 Move）的 7 处写法收成一处
+  （配置、累计时长、常驻设置、常驻状态、会话、hosts、常驻恢复）。
+- 四个代理入口（443 前端 / CONNECT / SOCKS5 / SSH·Git 转发）共用 `ProxyAcceptLoop` 与 `ProxyShutdown`：
+  接入循环、停机序列各一份。
+- `ConnectProxyServer` 三处「隧道排干 → 关套接字 → 等两个泵任务」收成 `DrainTunnelAsync`。
+- `UpdateService.DownloadAsync` 三处「下载一次 → 记来源 → 失败记账」收成本地函数 `TryAsync`。
+- 常驻进程的 `SystemProxyManager` 改为委托界面版同款 `SystemProxySwitch`（不再维护第二份快照/还原实现），
+  并删掉一个没有任何调用方的 `EnsureCleanState`。
+- 新增 `RuntimeElevation.IsAdministrator`：界面版、启动器、常驻进程、证书清理 4 处管理员判断收成一处。
+- 打包脚本共用 `scripts/_pack-common.ps1`（版本号读取 + SHA256SUMS 写入）。
+- 账：生产 C# 30,980 → 30,443 行（−537），脚本 1,036 → 1,025 行；1131 个单测全绿。
+
 ## 0.0.0.30
 - 「需注意」和「可达」不再互相打脸：诊断摘要改成「通但有隐患 N」，建议区直接写明两个口径的关系——
   首页「可用域名 10/10 · 全部可达」只看探测域名 TCP 能否连上，诊断看的是五步（DNS/TCP/TLS/证书/内容）。

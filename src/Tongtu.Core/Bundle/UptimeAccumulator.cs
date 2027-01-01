@@ -86,21 +86,7 @@ public sealed class UptimeAccumulator
             // 临时文件 + 原子替换：写到一半崩溃/掉电不会留下截断 JSON，
             // 否则下次 Load 解析失败只能把累计时长静默清零，瘦身阈值重新计时。
             File.WriteAllText(tempPath, JsonSerializer.Serialize(new State(accumulatedTicks), JsonOptions));
-            if (File.Exists(path))
-            {
-                try
-                {
-                    File.Replace(tempPath, path, null);
-                }
-                catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
-                {
-                    File.Move(tempPath, path, overwrite: true);
-                }
-            }
-            else
-            {
-                File.Move(tempPath, path, overwrite: true);
-            }
+            SafeFile.PromoteTemp(tempPath, path);
         }
         catch (Exception)
         {

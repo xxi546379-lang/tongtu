@@ -112,37 +112,17 @@ public sealed class TcpForwardServer : IAsyncDisposable
         }
     }
 
-    private async Task AcceptLoopAsync(
+    private Task AcceptLoopAsync(
         TcpListener listener,
         string name,
         string targetHost,
         int targetPort,
-        CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            TcpClient client;
-            try
-            {
-                client = await listener.AcceptTcpClientAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                log.Warn($"{name} 接受连接失败：{ex.Message}");
-                continue;
-            }
-
-            _ = HandleClientAsync(client, name, targetHost, targetPort, cancellationToken);
-        }
-    }
+        CancellationToken cancellationToken) =>
+        ProxyAcceptLoop.RunAsync(
+            listener,
+            cancellationToken,
+            ex => log.Warn($"{name} 接受连接失败：{ex.Message}"),
+            (client, token) => HandleClientAsync(client, name, targetHost, targetPort, token));
 
     private async Task HandleClientAsync(
         TcpClient client,
@@ -230,32 +210,7 @@ public sealed class TcpForwardServer : IAsyncDisposable
         }
 
         cts = null;
-        source.Cancel();
-
-        foreach (var listener in listeners)
-        {
-            try
-            {
-                listener.Stop();
-            }
-            catch (Exception)
-            {
-            }
-        }
-
-        listeners.Clear();
-        foreach (var task in acceptTasks)
-        {
-            try
-            {
-                await task;
-            }
-            catch (Exception)
-            {
-            }
-        }
-
-        acceptTasks.Clear();
+        await ProxyShutdown.StopAsync(source, listeners, acceptTasks).ConfigureAwait(false);
         source.Dispose();
         IsSshListening = false;
         IsGitListening = false;

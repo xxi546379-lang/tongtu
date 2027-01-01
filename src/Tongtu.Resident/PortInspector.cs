@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Tongtu.Core;
 
 namespace Tongtu.Resident;
 
@@ -19,39 +20,8 @@ public static class PortInspector
 
         try
         {
-            using var process = Process.Start(new ProcessStartInfo("netstat", "-ano -p tcp")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-
-            if (process is null)
-            {
-                return Array.Empty<PortOwner>();
-            }
-
-            // 两路输出并发读完，避免任一路管道写满把子进程堵住；超时未退出直接 Kill，不留挂起进程。
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(3000))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (Exception)
-                {
-                    // 进程已退出或无权结束，忽略
-                }
-
-                return Array.Empty<PortOwner>();
-            }
-
-            var output = outputTask.GetAwaiter().GetResult();
-            _ = errorTask.GetAwaiter().GetResult();
-            return Parse(output, wanted).ToArray();
+            var result = ProcessRunner.Run("netstat", "-ano -p tcp", 3000);
+            return result.Started ? Parse(result.Output, wanted).ToArray() : Array.Empty<PortOwner>();
         }
         catch (Exception)
         {

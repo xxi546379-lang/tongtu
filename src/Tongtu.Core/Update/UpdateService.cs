@@ -724,6 +724,34 @@ public sealed class UpdateService : IDisposable
             ? port
             : (int?)null;
 
+        // 一次下载尝试：成功即记录来源并报 100%；取消原样抛出；失败清掉半截包、记一条失败原因。
+        // 本机代理优先 / 直连与镜像轮询 / 代理兜底 三处共用，只有失败时的说法不同。
+        async Task<bool> TryAsync(string url, string via, string failLabel, Action<Exception>? onFail = null, HttpClient? client = null)
+        {
+            try
+            {
+                await DownloadSingleAsync(url, targetPath, package, progress, cancellationToken, client);
+                LastDownloadUrl = url;
+                LastDownloadVia = via;
+                progress?.Report(1);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                TryDelete(targetPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 中途断网 / 连接中断 / 流读取失败 / 校验不过：清理半截文件，
+                // 避免下次更新把残包当新包校验，然后换下一个源。
+                TryDelete(targetPath);
+                failures.Add($"{failLabel}：{ex.Message}");
+                onFail?.Invoke(ex);
+                return false;
+            }
+        }
+
         // 优先走本机代理：程序自己就在加速 GitHub，直连等于把最好的链路空着不用。
         // 先用 256 KB 探一下速度，太慢就不浪费时间，直接进镜像选路。
         if (PreferLocalProxy(isAsset, proxyPort))
@@ -734,24 +762,11 @@ public sealed class UpdateService : IDisposable
             if (ShouldUseProxy(firstPort, speed))
             {
                 Trace?.Invoke($"经本机代理 {firstPort} 探测 {speed / 1024d:F0} KB/s，优先使用");
-                try
+                if (await TryAsync(
+                        package.Url, $"本机代理 127.0.0.1:{firstPort}", "本机代理",
+                        ex => Trace?.Invoke($"本机代理下载失败，回落到镜像：{ex.Message}"), proxied))
                 {
-                    await DownloadSingleAsync(package.Url, targetPath, package, progress, cancellationToken, proxied);
-                    LastDownloadUrl = package.Url;
-                    LastDownloadVia = $"本机代理 127.0.0.1:{firstPort}";
-                    progress?.Report(1);
                     return targetPath;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    TryDelete(targetPath);
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    TryDelete(targetPath);
-                    failures.Add($"本机代理：{ex.Message}");
-                    Trace?.Invoke($"本机代理下载失败，回落到镜像：{ex.Message}");
                 }
             }
             else
@@ -796,29 +811,13 @@ public sealed class UpdateService : IDisposable
 
         foreach (var url in attempts)
         {
-            try
+            Trace?.Invoke($"开始下载：{HostOf(url)}");
+            var via = string.Equals(url, package.Url, StringComparison.OrdinalIgnoreCase)
+                ? "直连"
+                : $"镜像 {HostOf(url)}";
+            if (await TryAsync(url, via, HostOf(url), ex => Trace?.Invoke($"放弃源 {HostOf(url)}：{ex.Message}")))
             {
-                Trace?.Invoke($"开始下载：{HostOf(url)}");
-                await DownloadSingleAsync(url, targetPath, package, progress, cancellationToken);
-                LastDownloadUrl = url;
-                LastDownloadVia = string.Equals(url, package.Url, StringComparison.OrdinalIgnoreCase)
-                    ? "直连"
-                    : $"镜像 {HostOf(url)}";
-                progress?.Report(1);
                 return targetPath;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                TryDelete(targetPath);
-                throw;
-            }
-            catch (Exception ex)
-            {
-                // 中途断网 / 连接中断 / 流读取失败 / 校验不过：清理半截文件，
-                // 避免下次更新把残包当新包校验，然后换下一个源。
-                TryDelete(targetPath);
-                failures.Add($"{HostOf(url)}：{ex.Message}");
-                Trace?.Invoke($"放弃源 {HostOf(url)}：{ex.Message}");
             }
         }
 
@@ -828,23 +827,9 @@ public sealed class UpdateService : IDisposable
         {
             using var proxied = CreateProxiedClient(fallbackPort);
             Trace?.Invoke($"直连与镜像均失败，最后经本机代理 {fallbackPort} 再试一次");
-            try
+            if (await TryAsync(package.Url, $"本机代理 127.0.0.1:{fallbackPort}", $"本机代理 {fallbackPort}", client: proxied))
             {
-                await DownloadSingleAsync(package.Url, targetPath, package, progress, cancellationToken, proxied);
-                LastDownloadUrl = package.Url;
-                LastDownloadVia = $"本机代理 127.0.0.1:{fallbackPort}";
-                progress?.Report(1);
                 return targetPath;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                TryDelete(targetPath);
-                throw;
-            }
-            catch (Exception ex)
-            {
-                TryDelete(targetPath);
-                failures.Add($"本机代理 {fallbackPort}：{ex.Message}");
             }
         }
 

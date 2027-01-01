@@ -21,4 +21,27 @@ public static class SafeFile
             // 临时文件删不掉不阻断主流程，下次写入会覆盖同名临时文件。
         }
     }
+
+    /// <summary>
+    /// 临时文件落位：目标已存在时用 <see cref="File.Replace(string, string, string?)"/> 原子替换，
+    /// 平台不支持或替换失败就退化为覆盖 Move；目标不存在直接 Move。
+    /// 先写 .tmp 再替换这套动作在配置、状态、会话、hosts 等 7 处各有一份，收在这里。
+    /// </summary>
+    public static void PromoteTemp(string tempPath, string path)
+    {
+        if (File.Exists(path))
+        {
+            try
+            {
+                File.Replace(tempPath, path, null);
+                return;
+            }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+            {
+                // 落到下面的覆盖 Move
+            }
+        }
+
+        File.Move(tempPath, path, overwrite: true);
+    }
 }

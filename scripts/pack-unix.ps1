@@ -9,10 +9,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root "dist"
-if (-not $Version) {
-    $props = Get-Content (Join-Path $root "Directory.Build.props") -Raw
-    if ($props -match "<Version>([^<]+)</Version>") { $Version = $Matches[1].Trim() } else { $Version = "0.0.0" }
-}
+. (Join-Path $PSScriptRoot "_pack-common.ps1")
+if (-not $Version) { $Version = Get-TongtuVersion -Root $root }
 
 $results = @()
 foreach ($rid in $Rids) {
@@ -67,23 +65,7 @@ chmod +x ./Tongtu.Cli 2>/dev/null || true
 
 $results | Format-Table -AutoSize
 
-# 与 Windows 包共用一份 SHA256SUMS：解析已有行 → 覆盖同名 → 整体重写。
-# 早先的追写方式在 PowerShell 5.1 与 7 混跑时会粘行并丢掉 Windows 那一条（0.0.0.30 踩到过）。
-function Update-Sha256Sums {
-    param([string]$Path, [string]$Leaf, [string]$Hash)
-    $map = [ordered]@{}
-    if (Test-Path -LiteralPath $Path) {
-        foreach ($line in Get-Content -LiteralPath $Path) {
-            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-                $map[$matches[2]] = $matches[1].ToLowerInvariant()
-            }
-        }
-    }
-    $map[$Leaf] = $Hash.ToLowerInvariant()
-    $out = @($map.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Value)  $($_.Name)" })
-    Set-Content -LiteralPath $Path -Value $out -Encoding ASCII
-}
-
+# 与 Windows 包共用一份 SHA256SUMS，写法见 _pack-common.ps1 的 Update-Sha256Sums。
 $sums = Join-Path $dist "tongtu-$Version-SHA256SUMS.txt"
 foreach ($r in $results) {
     Update-Sha256Sums -Path $sums -Leaf (Split-Path -Leaf $r.Zip) -Hash $r.Sha256

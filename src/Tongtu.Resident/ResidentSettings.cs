@@ -53,21 +53,7 @@ public sealed class ResidentSettings
         try
         {
             File.WriteAllText(tempPath, contents);
-            if (File.Exists(path))
-            {
-                try
-                {
-                    File.Replace(tempPath, path, null);
-                }
-                catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
-                {
-                    File.Move(tempPath, path, overwrite: true);
-                }
-            }
-            else
-            {
-                File.Move(tempPath, path, overwrite: true);
-            }
+            SafeFile.PromoteTemp(tempPath, path);
         }
         catch
         {

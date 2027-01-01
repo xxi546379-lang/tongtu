@@ -1,4 +1,3 @@
-using System.Diagnostics;
 
 namespace Tongtu.Core.Certs;
 
@@ -58,37 +57,8 @@ public static class FileSystemHardening
             ? $"\"{path}\" /inheritance:r /grant:r \"{user}:{inherit}F\" \"*S-1-5-18:{inherit}F\" \"*S-1-5-32-544:{inherit}F\" \"*S-1-3-4:{inherit}F\""
             : $"\"{path}\" /inheritance:r /grant:r \"{user}:F\" \"*S-1-5-18:F\" \"*S-1-5-32-544:F\"";
 
-        var psi = new ProcessStartInfo("icacls", args)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-
-        using var process = Process.Start(psi);
-        if (process is null)
-        {
-            return false;
-        }
-
-        // 必须把两个管道读干净再等退出，否则 icacls 输出超过缓冲区会卡死。
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
-        if (!process.WaitForExit(5000))
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // 进程已退出
-            }
-
-            return false;
-        }
-
-        return process.ExitCode == 0 && stderr.Length == 0 && stdout.Length > 0;
+        // 两个管道都要读干净再等退出，否则 icacls 输出超过缓冲区会卡死（ProcessRunner 已并发读完）。
+        var result = ProcessRunner.Run("icacls", args, 5000);
+        return result.Ok && result.Error.Length == 0 && result.Output.Length > 0;
     }
 }

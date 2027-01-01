@@ -166,32 +166,12 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         }
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            TcpClient client;
-            try
-            {
-                client = await listener.AcceptTcpClientAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                WarnThrottled("accept", $"443 分流接受连接失败：{ex.Message}");
-                continue;
-            }
-
-            _ = HandleClientAsync(client, cancellationToken);
-        }
-    }
+    private Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken) =>
+        ProxyAcceptLoop.RunAsync(
+            listener,
+            cancellationToken,
+            ex => WarnThrottled("accept", $"443 分流接受连接失败：{ex.Message}"),
+            (client, token) => HandleClientAsync(client, token));
 
     private async Task HandleClientAsync(TcpClient client, CancellationToken cancellationToken)
     {
@@ -689,32 +669,7 @@ public sealed class ProtocolFrontServer : IAsyncDisposable
         }
 
         cts = null;
-        source.Cancel();
-
-        foreach (var listener in listeners)
-        {
-            try
-            {
-                listener.Stop();
-            }
-            catch (Exception)
-            {
-            }
-        }
-
-        listeners.Clear();
-        foreach (var task in acceptTasks)
-        {
-            try
-            {
-                await task;
-            }
-            catch (Exception)
-            {
-            }
-        }
-
-        acceptTasks.Clear();
+        await ProxyShutdown.StopAsync(source, listeners, acceptTasks).ConfigureAwait(false);
         throttles.Clear();
         source.Dispose();
         IsListening = false;

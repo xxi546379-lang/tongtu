@@ -236,32 +236,12 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         }
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            TcpClient client;
-            try
-            {
-                client = await listener.AcceptTcpClientAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                log.Warn($"CONNECT 接受连接失败：{ex.Message}");
-                continue;
-            }
-
-            _ = HandleClientAsync(client, cancellationToken);
-        }
-    }
+    private Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken) =>
+        ProxyAcceptLoop.RunAsync(
+            listener,
+            cancellationToken,
+            ex => log.Warn($"CONNECT 接受连接失败：{ex.Message}"),
+            (client, token) => HandleClientAsync(client, token));
 
     private int activeClients;
     private int rejectedLogged;
@@ -422,19 +402,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                     var rawUpstream = upstream.GetStream();
                     var rawForward = PumpAsync(stream, rawUpstream, cancellationToken, upload: true, host: host);
                     var rawBackward = PumpAsync(rawUpstream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host);
-                    await TunnelDrain.AwaitAsync(rawForward, rawBackward, upstream.Client, client.Client);
-                    client.Close();
-                    upstream.Close();
-
-                    try
-                    {
-                        await Task.WhenAll(rawForward, rawBackward);
-                    }
-                    catch (Exception)
-                    {
-                        // 任一方向关闭后另一端被取消属于正常现象
-                    }
-
+                    await DrainTunnelAsync(rawForward, rawBackward, upstream, client);
                     return;
                 }
 
@@ -490,18 +458,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                         var backward = PumpAsync(
                             upstreamStream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host,
                             onDone: (n, ex) => { Interlocked.Add(ref downBytes, n); downFault = ex; });
-                        await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
-                        client.Close();
-                        upstream.Close();
-
-                        try
-                        {
-                            await Task.WhenAll(forward, backward);
-                        }
-                        catch (Exception)
-                        {
-                            // 任一方向关闭后另一端被取消属于正常现象
-                        }
+                        await DrainTunnelAsync(forward, backward, upstream, client);
 
                         // 建连成功、也收到了首包，但下行几乎没流量就断开：典型是污染节点先回 ServerHello
                         // 再掐断，客户端表现为 SSL 连接错误（curl exit 35/56）。这种情况原先完全无日志，
@@ -766,18 +723,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
             var forward = PumpAsync(tls, upstreamTls, cancellationToken, upload: true, host: host);
             var backward = PumpAsync(upstreamTls, tls, cancellationToken, UpstreamIdleTimeout, upload: false, host: host);
-            await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
-            client.Close();
-            upstream.Close();
-
-            try
-            {
-                await Task.WhenAll(forward, backward);
-            }
-            catch (Exception)
-            {
-                // 任一方向关闭后另一端被取消属于正常现象
-            }
+            await DrainTunnelAsync(forward, backward, upstream, client);
 
             return true;
         }
@@ -838,18 +784,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         var upstreamStream = upstream.GetStream();
         var forward = PumpAsync(stream, upstreamStream, cancellationToken, upload: true, host: host);
         var backward = PumpAsync(upstreamStream, stream, cancellationToken, upload: false, host: host);
-        await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
-        client.Close();
-        upstream.Close();
-
-        try
-        {
-            await Task.WhenAll(forward, backward);
-        }
-        catch (Exception)
-        {
-            // 任一方向关闭后另一端被取消属于正常现象
-        }
+        await DrainTunnelAsync(forward, backward, upstream, client);
     }
 
     /// <summary>
@@ -1871,6 +1806,26 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return builder.ToString();
     }
 
+    /// <summary>
+    /// 隧道收尾：等两个方向把在途数据排干、关掉两侧套接字，再等两个泵任务收完。
+    /// 裸隧道 / MITM 回退 / 直连透传三条路径都有这一段，写法一致。
+    /// </summary>
+    private static async Task DrainTunnelAsync(Task forward, Task backward, TcpClient upstream, TcpClient client)
+    {
+        await TunnelDrain.AwaitAsync(forward, backward, upstream.Client, client.Client);
+        client.Close();
+        upstream.Close();
+
+        try
+        {
+            await Task.WhenAll(forward, backward);
+        }
+        catch (Exception)
+        {
+            // 任一方向关闭后另一端被取消属于正常现象
+        }
+    }
+
     private async Task PumpAsync(
         Stream source,
         Stream destination,
@@ -2208,32 +2163,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             }
 
             cts = null;
-            source.Cancel();
-
-            foreach (var listener in listeners)
-            {
-                try
-                {
-                    listener.Stop();
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            listeners.Clear();
-            foreach (var task in acceptTasks)
-            {
-                try
-                {
-                    await task;
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            acceptTasks.Clear();
+            await ProxyShutdown.StopAsync(source, listeners, acceptTasks).ConfigureAwait(false);
 
             // 选路闸门与目标缓存随进程停止一并释放：否则反复启停时旧 SemaphoreSlim 句柄残留。
             foreach (var gate in selectionGates.Values)
