@@ -28,6 +28,11 @@ public sealed class ExitProxyServer : IAsyncDisposable
     /// </summary>
     private const int MaxConnections = 256;
 
+    /// <summary>
+    /// 节流表上限。表按 key（含目标域名）分区，不设上限时长期运行只涨不落。
+    /// </summary>
+    private const int MaxWarnKeys = 512;
+
     /// <summary>握手预算。只约束「读到请求头」这一小段，绝不用于隧道转发：见 HandleClientAsync 的注释。</summary>
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan WarnThrottle = TimeSpan.FromSeconds(30);
@@ -337,6 +342,16 @@ public sealed class ExitProxyServer : IAsyncDisposable
             return;
         }
 
+        // 端口 0 在 SOCKS5 的 CONNECT 里没有意义。之前会一路传到上游，回一个
+        // 看着像「目标拒绝连接」的错误，掩盖真实原因。放在 host 校验之后，
+        // 日志里的 host 才是已经过字符白名单的。
+        if (port == 0)
+        {
+            WarnThrottled("exit-badport", $"客户端请求的端口为 0，已拒绝：{host}");
+            await Socks5ReplyAsync(stream, 0x01, handshakeToken).ConfigureAwait(false);
+            return;
+        }
+
         if (!IsTargetAllowed(host))
         {
             WarnThrottled($"exit-deny:{host}", $"{host} 不在境外清单内，已拒绝（如需放行请在清单里加该域名）");
@@ -456,33 +471,55 @@ public sealed class ExitProxyServer : IAsyncDisposable
         return await current.ConnectAsync(host, port, timeout, token).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 双向转发。任一方向读到对端 FIN 时只把另一侧的「发送端」半关闭，
+    /// 等对向数据流自然结束后再收尾。
+    ///
+    /// 早先是「任一方向结束即 Shutdown(Both)」：HTTP/1.0 客户端、部分脚本库、
+    /// openssl s_client 这类「发完请求就 shutdown(SHUT_WR) 等响应」的用法，
+    /// 上行一结束就把下行整段掐掉——实测同样的 GET，直连收到 17986 字节 200 OK，
+    /// 经出口收到 0 字节。隧道在语义上必须传播半关闭，「半个连接结束」不等于「整条连接结束」。
+    /// </summary>
     private async Task RelayAsync(TcpClient client, Socket target, CancellationToken token)
     {
         using (target)
         {
-            var down = PumpAsync(client.Client, target, token);
-            var up = PumpAsync(target, client.Client, token);
-            await Task.WhenAny(down, up).ConfigureAwait(false);
+            var up = PumpAsync(client.Client, target, token);
+            var down = PumpAsync(target, client.Client, token);
             try
             {
-                client.Client.Shutdown(SocketShutdown.Both);
+                await Task.WhenAll(up, down).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 服务停止或客户端超时
+            }
+            catch (IOException)
+            {
+                // 对端提前关闭
             }
             catch (SocketException)
             {
-                // 已经断开
+                // 对端 RST
             }
             catch (ObjectDisposedException)
             {
-                // 已经断开
+                // 已释放
             }
-
-            try
+            finally
             {
-                await Task.WhenAll(down, up).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-            }
-            catch
-            {
-                // 对向泵在关闭中抛出的异常无需上报
+                try
+                {
+                    client.Client.Shutdown(SocketShutdown.Both);
+                }
+                catch (SocketException)
+                {
+                    // 已经断开
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 已经断开
+                }
             }
         }
     }
@@ -490,15 +527,39 @@ public sealed class ExitProxyServer : IAsyncDisposable
     private static async Task PumpAsync(Socket from, Socket to, CancellationToken token)
     {
         var buffer = new byte[32 * 1024];
-        while (true)
+        try
         {
-            var read = await from.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
-            if (read == 0)
+            while (true)
             {
-                return;
-            }
+                var read = await from.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    return;
+                }
 
-            await to.SendAsync(buffer.AsMemory(0, read), SocketFlags.None, token).ConfigureAwait(false);
+                await to.SendAsync(buffer.AsMemory(0, read), SocketFlags.None, token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            // 本方向没有更多数据：只关闭对侧的发送端，让另一方向继续把剩余数据送完。
+            ShutdownSend(to);
+        }
+    }
+
+    private static void ShutdownSend(Socket socket)
+    {
+        try
+        {
+            socket.Shutdown(SocketShutdown.Send);
+        }
+        catch (SocketException)
+        {
+            // 对端已关闭
+        }
+        catch (ObjectDisposedException)
+        {
+            // 已经释放
         }
     }
 
@@ -536,6 +597,25 @@ public sealed class ExitProxyServer : IAsyncDisposable
             && now - last < (long)WarnThrottle.TotalMilliseconds)
         {
             return;
+        }
+
+        // key 里带目标域名：被拒的每个新域名都会新增一条，长期运行只涨不落。
+        // 超过上限先把已经过了节流窗口的旧项丢掉（它们再出现会重新记，无副作用），
+        // 若仍满（全是刚记过的新域名）就整表清空——宁可多打几条日志，也不无限占内存。
+        if (lastWarnByKey.Count >= MaxWarnKeys)
+        {
+            foreach (var entry in lastWarnByKey)
+            {
+                if (now - entry.Value >= (long)WarnThrottle.TotalMilliseconds)
+                {
+                    lastWarnByKey.TryRemove(entry.Key, out _);
+                }
+            }
+
+            if (lastWarnByKey.Count >= MaxWarnKeys)
+            {
+                lastWarnByKey.Clear();
+            }
         }
 
         lastWarnByKey[key] = now;

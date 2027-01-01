@@ -85,6 +85,109 @@ public class ExitTunnelTests
         await server.StopAsync();
     }
 
+    [Fact(Timeout = 60_000)]
+    public async Task Half_closed_client_still_receives_target_response()
+    {
+        // 目标只在收到客户端 FIN 之后才回数据 —— HTTP/1.0 服务端与不少脚本库就是这个用法：
+        // 发完请求 shutdown(SHUT_WR)，然后等响应。修复前隧道「任一方向结束即 Shutdown(Both)」，
+        // 上行一结束就把下行掐掉，客户端读到 0 字节；实测直连同款请求能收到 17986 字节。
+        using var target = new TcpListener(IPAddress.Loopback, 0);
+        target.Start();
+        var targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
+        var payload = Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        var targetLoop = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await target.AcceptTcpClientAsync();
+                var targetStream = accepted.GetStream();
+                var sink = new byte[256];
+                while (await targetStream.ReadAsync(sink) > 0)
+                {
+                }
+
+                await targetStream.WriteAsync(payload);
+                await targetStream.FlushAsync();
+            }
+            catch
+            {
+                // 收尾阶段的异常无需上报
+            }
+        });
+
+        using var upstream = new FakeSocks5Upstream();
+        upstream.Start();
+
+        var options = BuildOptions(upstream.Port);
+        await using var server = new ExitProxyServer(options, new LogBus());
+        await server.StartAsync();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, options.ExitProxyPort);
+        var stream = client.GetStream();
+        var request = Encoding.ASCII.GetBytes(
+            $"CONNECT 127.0.0.1:{targetPort} HTTP/1.1\r\nHost: 127.0.0.1:{targetPort}\r\n\r\n");
+        await stream.WriteAsync(request);
+        var head = await ReadHeaderAsync(stream);
+        Assert.StartsWith("HTTP/1.1 200", head, StringComparison.Ordinal);
+
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET / HTTP/1.0\r\n\r\n"));
+        client.Client.Shutdown(SocketShutdown.Send);
+
+        var received = new List<byte>();
+        var buffer = new byte[1024];
+        using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        while (received.Count < payload.Length)
+        {
+            var read = await stream.ReadAsync(buffer, readCts.Token);
+            if (read == 0)
+            {
+                break;
+            }
+
+            received.AddRange(buffer.Take(read));
+        }
+
+        Assert.Equal(payload.Length, received.Count);
+        Assert.Equal("hello", Encoding.ASCII.GetString(received.ToArray())[^5..]);
+
+        await server.StopAsync();
+        target.Stop();
+        await SafeAwait(targetLoop);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Socks5_connect_with_port_zero_is_rejected_locally()
+    {
+        // 端口 0 在 CONNECT 里没有意义。之前一路传到上游，回来的错误码看着像
+        // 「目标拒绝连接」，把「客户端请求本身有问题」掩盖成「目标有问题」。
+        using var upstream = new FakeSocks5Upstream();
+        upstream.Start();
+
+        var options = BuildOptions(upstream.Port);
+        await using var server = new ExitProxyServer(options, new LogBus());
+        await server.StartAsync();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, options.ExitProxyPort);
+        var stream = client.GetStream();
+
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, 0x00 });
+        var method = new byte[2];
+        await ReadExactAsync(stream, method);
+        Assert.Equal(0x00, method[1]);
+
+        // CONNECT + IPv4 地址 + 端口 0
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00 });
+
+        var reply = new byte[10];
+        await ReadExactAsync(stream, reply);
+        Assert.Equal(0x05, reply[0]);
+        Assert.Equal(0x01, reply[1]);
+
+        await server.StopAsync();
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task Http_connect_with_endless_header_is_rejected_instead_of_parsed_halfway()
     {
@@ -362,9 +465,12 @@ public class ExitTunnelTests
                     await stream.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 });
 
                     var targetStream = target.GetStream();
-                    var down = PumpAsync(stream, targetStream);
-                    var up = PumpAsync(targetStream, stream);
-                    await Task.WhenAny(down, up);
+                    _ = targetStream;
+
+                    // 假上游同样要传播半关闭，否则测出来的截断是桩自己的问题。
+                    var down = PumpAsync(client.Client, target.Client);
+                    var up = PumpAsync(target.Client, client.Client);
+                    await Task.WhenAll(down, up);
                 }
                 catch
                 {
@@ -373,18 +479,32 @@ public class ExitTunnelTests
             }
         }
 
-        private static async Task PumpAsync(NetworkStream from, NetworkStream to)
+        private static async Task PumpAsync(Socket from, Socket to)
         {
             var buffer = new byte[4096];
-            while (true)
+            try
             {
-                var read = await from.ReadAsync(buffer);
-                if (read == 0)
+                while (true)
                 {
-                    return;
-                }
+                    var read = await from.ReceiveAsync(buffer, SocketFlags.None);
+                    if (read == 0)
+                    {
+                        return;
+                    }
 
-                await to.WriteAsync(buffer.AsMemory(0, read));
+                    await to.SendAsync(buffer.AsMemory(0, read), SocketFlags.None);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    to.Shutdown(SocketShutdown.Send);
+                }
+                catch
+                {
+                    // 对端已关闭
+                }
             }
         }
 
