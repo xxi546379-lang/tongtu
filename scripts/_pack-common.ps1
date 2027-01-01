@@ -22,5 +22,6 @@ function Update-Sha256Sums {
     }
     $map[$Leaf] = $Hash.ToLowerInvariant()
     $out = @($map.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Value)  $($_.Name)" })
-    Set-Content -LiteralPath $Path -Value $out -Encoding ASCII
+    # 必须 LF 换行、无 BOM：Set-Content 在 Windows 上写 CRLF，Linux 下 sha256sum -c 会把 "`r" 当成文件名的一部分。
+    [IO.File]::WriteAllText($Path, ($out -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 }
