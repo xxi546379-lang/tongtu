@@ -113,6 +113,55 @@ public class ExitTunnelTests
         await server.StopAsync();
     }
 
+    [Fact(Timeout = 60_000)]
+    public async Task Falls_back_to_another_port_when_preferred_is_taken()
+    {
+        // 模拟「38459 被别的程序占用」。早先的实现只要求 IPv4 或 IPv6 有一个绑上就算启动成功，
+        // 于是 IPv6 那半边绑住了、日志照样报「出口已开启」，而所有境外流量实际被投给了
+        // 占着 127.0.0.1:38459 的陌生进程——这里要证的是「IPv4 绑不上就换端口」。
+        var blocker = new TcpListener(IPAddress.Loopback, 0);
+        blocker.Start();
+        var taken = ((IPEndPoint)blocker.LocalEndpoint).Port;
+
+        using var echo = new TcpListener(IPAddress.Loopback, 0);
+        echo.Start();
+        var echoPort = ((IPEndPoint)echo.LocalEndpoint).Port;
+        var echoLoop = EchoLoopAsync(echo);
+
+        using var upstream = new FakeSocks5Upstream();
+        upstream.Start();
+
+        var options = BuildOptions(upstream.Port);
+        options.ExitProxyPort = taken;
+
+        await using var server = new ExitProxyServer(options, new LogBus());
+        await server.StartAsync();
+
+        Assert.True(server.IsListening);
+        Assert.NotEqual(taken, options.ExitProxyPort);
+
+        // 换到的端口必须真的能建隧道，而不是只把标志位点亮。
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, options.ExitProxyPort);
+        var stream = client.GetStream();
+        var request = Encoding.ASCII.GetBytes(
+            $"CONNECT 127.0.0.1:{echoPort} HTTP/1.1\r\nHost: 127.0.0.1:{echoPort}\r\n\r\n");
+        await stream.WriteAsync(request);
+        var head = await ReadHeaderAsync(stream);
+        Assert.StartsWith("HTTP/1.1 200", head, StringComparison.Ordinal);
+
+        await stream.WriteAsync(new byte[] { 0x41 });
+        var buffer = new byte[1];
+        using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await stream.ReadAsync(buffer, readCts.Token));
+        Assert.Equal(0x41, buffer[0]);
+
+        await server.StopAsync();
+        blocker.Stop();
+        echo.Stop();
+        await SafeAwait(echoLoop);
+    }
+
     private static TongtuOptions BuildOptions(int upstreamPort)
     {
         var options = ConfigLoader.CreateDefault();

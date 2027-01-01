@@ -171,7 +171,8 @@ public static class ExitDomainSet
             return false;
         }
 
-        var h = host.Trim().ToLowerInvariant();
+        // 去掉末尾的点：FQDN 写法 google.com. 在协议里合法，按原样比对会漏掉整条清单。
+        var h = host.Trim().ToLowerInvariant().TrimEnd('.');
         if (h.StartsWith('['))
         {
             return false; // IPv6 字面量不做域名匹配

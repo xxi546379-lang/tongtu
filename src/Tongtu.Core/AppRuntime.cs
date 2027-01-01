@@ -680,16 +680,31 @@ public sealed class AppRuntime : IAsyncDisposable
 
         // 境外出口撞到任何一个已有入口时只挪它自己：它是可选功能，
         // 换端口只影响用户填的那一个数，绝不能为了它去动加速链路。
+        // 除 HTTP/HTTPS/CONNECT/SOCKS5 外，也要避开 SSH、Git 转发与本地 DNS：
+        // 出口端口被配成 22 这类值时，运行时若不让位，启动会直接绑不上。
         if (Options.EnableExitProxy
             && (Options.ExitProxyPort == Options.ConnectProxyPort
                 || Options.ExitProxyPort == Options.Socks5Port
                 || Options.ExitProxyPort == Options.HttpPort
-                || Options.ExitProxyPort == Options.HttpsPort))
+                || Options.ExitProxyPort == Options.HttpsPort
+                || Options.ExitProxyPort == Options.SshPort
+                || Options.ExitProxyPort == Options.GitPort
+                || Options.ExitProxyPort == Options.LocalDnsPort))
         {
+            var taken = new HashSet<int>
+            {
+                Options.ConnectProxyPort,
+                Options.Socks5Port,
+                Options.HttpPort,
+                Options.HttpsPort,
+                Options.SshPort,
+                Options.GitPort,
+                Options.LocalDnsPort,
+            };
             var exitCandidates = new List<int>();
             foreach (var candidate in new[] { 38459, 48459, 38461, 38463 })
             {
-                if (candidate != Options.ConnectProxyPort && candidate != Options.Socks5Port)
+                if (!taken.Contains(candidate))
                 {
                     exitCandidates.Add(candidate);
                 }

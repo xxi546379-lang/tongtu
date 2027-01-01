@@ -82,25 +82,51 @@ public sealed class ExitProxyServer : IAsyncDisposable
 
             upstream = parsed;
             var token = (cts = new CancellationTokenSource()).Token;
-            var port = options.ExitProxyPort;
 
-            var ipv4 = TryListen(IPAddress.Loopback, port, warnOnFailure: true);
-            if (ipv4 is not null)
+            // IPv4 回环是主路径：PAC 与用户填的代理地址都是 127.0.0.1。
+            // 早先「IPv4 或 IPv6 有一个监听成功就算启动」，于是端口被别的程序占住时，
+            // IPv6 那半边还能绑上，日志与界面照样报「出口已开启」——
+            // 而所有境外流量实际被投给了占用 127.0.0.1:38459 的那个陌生进程。
+            var preferred = options.ExitProxyPort;
+            TcpListener? ipv4 = null;
+            var boundPort = preferred;
+            foreach (var candidate in new[] { preferred, 48459, 38461, 38463 })
             {
-                listeners.Add(ipv4);
+                if (candidate <= 0)
+                {
+                    continue;
+                }
+
+                ipv4 = TryListen(IPAddress.Loopback, candidate, warnOnFailure: candidate == preferred);
+                if (ipv4 is not null)
+                {
+                    boundPort = candidate;
+                    break;
+                }
             }
 
-            var ipv6 = TryListen(IPAddress.IPv6Loopback, port, warnOnFailure: false);
+            if (ipv4 is null)
+            {
+                log.Warn($"境外出口未启动：127.0.0.1 上的 {preferred}/48459/38461/38463 都无法监听，功能不可用");
+                await StopCoreAsync().ConfigureAwait(false);
+                return;
+            }
+
+            if (boundPort != preferred)
+            {
+                // 换端口必须回写配置：PAC 与界面上的地址都读 options.ExitProxyPort，
+                // 否则界面说 38459、实际听 48459，用户按界面去配客户端又会连错。
+                options.ExitProxyPort = boundPort;
+                log.Warn($"境外出口端口 {preferred} 被占用，改用 {boundPort}（PAC 与界面会跟随新端口）");
+            }
+
+            listeners.Add(ipv4);
+
+            // IPv6 只是附送：绑不上不影响主路径，也不算启动失败。
+            var ipv6 = TryListen(IPAddress.IPv6Loopback, boundPort, warnOnFailure: false);
             if (ipv6 is not null)
             {
                 listeners.Add(ipv6);
-            }
-
-            if (listeners.Count == 0)
-            {
-                log.Warn($"境外出口端口 {port} 未能监听，功能不可用（端口可能被占用）");
-                await StopCoreAsync().ConfigureAwait(false);
-                return;
             }
 
             foreach (var listener in listeners)
@@ -109,7 +135,7 @@ public sealed class ExitProxyServer : IAsyncDisposable
             }
 
             IsListening = true;
-            log.Info($"境外出口已启动：127.0.0.1:{port} → {parsed!.Describe()}，清单 {domains.Count} 条域名"
+            log.Info($"境外出口已启动：127.0.0.1:{boundPort} → {parsed!.Describe()}，清单 {domains.Count} 条域名"
                 + (options.ExitAllowAll ? "（含全量转发）" : string.Empty));
         }
         finally

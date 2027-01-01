@@ -1278,7 +1278,22 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
                 return;
             }
 
-            runtime.Options.ExitDomains = ParseExitDomains(exitDomainsText);
+            var parsed = ParseExitDomains(exitDomainsText);
+
+            // 清单清空这件事在落盘时会被归一化成「回填默认清单」（空清单等于功能静默失效），
+            // 于是界面留空、实际却按 77 条全默认放行，两边说的不是一回事。
+            // 直接把生效的那份写回框里，让用户看见真实内容，而不是对着空格子猜。
+            if (parsed.Length == 0)
+            {
+                parsed = Tongtu.Core.Configuration.ExitDomainSet.DefaultDomains;
+                SetField(
+                    ref exitDomainsText,
+                    string.Join(Environment.NewLine, parsed),
+                    nameof(ExitDomainsText));
+                ExitStatusText = $"清单不能为空，已恢复默认 {parsed.Length} 条";
+            }
+
+            runtime.Options.ExitDomains = parsed;
             SaveExitConfig();
             if (exitEnabled)
             {
@@ -1393,8 +1408,8 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
                         StatusText = $"境外出口未启动：检查地址与端口 {runtime.Options.ExitProxyPort}";
                         runtime.Log.Warn("境外出口未启动：地址无效或端口被占用");
 
-                        // 地址无效时把开关拨回去。停在「开」却一个端口都没监听，用户会以为已经生效，
-                        // 回头发现境外站点照旧打不开，根本不知道该查哪里。
+                        // 停着却显示「开」是最误导的状态：用户会以为已经生效，回头发现境外站点照旧打不开。
+                        // 两种原因都回退开关，只是话要说清楚。
                         // 注意：只能在这里回退（异步、值真的变化），不能在开关的 setter 里当场拒绝——
                         // 控件被点过之后本地值就是 On，同一轮里通知它自己的值没变，Avalonia 不会把滑块拨回来。
                         if (!Tongtu.Core.Proxy.ExitUpstream.TryParse(runtime.Options.ExitProxyUrl, out _, out var addressError))
@@ -1402,11 +1417,19 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
                             runtime.Options.EnableExitProxy = false;
                             SaveExitConfig();
                             ExitStatusText = $"出口未开启：{addressError}";
-                            if (SetField(ref exitEnabled, false, nameof(ExitEnabled)))
-                            {
-                                Raise(nameof(ExitText));
-                                RefreshRuntimeState();
-                            }
+                        }
+                        else
+                        {
+                            runtime.Options.EnableExitProxy = false;
+                            SaveExitConfig();
+                            ExitStatusText =
+                                $"出口未开启：本机 {runtime.Options.ExitProxyPort} 等端口都被占用，关掉占用的程序再打开";
+                        }
+
+                        if (SetField(ref exitEnabled, false, nameof(ExitEnabled)))
+                        {
+                            Raise(nameof(ExitText));
+                            RefreshRuntimeState();
                         }
                     }
                 }
@@ -1462,8 +1485,11 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
                 upstream!,
                 runtime.Options.ExitDomains,
                 runtime.Options.ConnectTimeoutMs);
+            var note = runtime.ExitServer.IsListening
+                ? string.Empty
+                : $"（注意：本机 {runtime.Options.ExitProxyPort} 未监听，浏览器与客户端此刻仍走直连）";
             ExitStatusText =
-                $"{report.Verdict}（直连 {report.DirectIp ?? "未取到"} / 经出口 {report.ExitIp ?? "失败"}）";
+                $"{report.Verdict}（直连 {report.DirectIp ?? "未取到"} / 经出口 {report.ExitIp ?? "失败"}）{note}";
             runtime.Log.Info($"出口自检：{ExitStatusText}");
         }
         catch (Exception ex)

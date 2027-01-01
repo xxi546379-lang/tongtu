@@ -92,6 +92,16 @@ public class ExitProxyTests
     }
 
     [Fact]
+    public void Domain_set_matches_fqdn_with_trailing_dot()
+    {
+        var domains = ExitDomainSet.Normalize(new[] { "google.com" });
+
+        Assert.True(ExitDomainSet.Matches(domains, "google.com."));
+        Assert.True(ExitDomainSet.Matches(domains, "www.google.com."));
+        Assert.False(ExitDomainSet.Matches(domains, "notgoogle.com."));
+    }
+
+    [Fact]
     public void Default_list_covers_ai_supporting_hosts()
     {
         Assert.Contains("claudeusercontent.com", ExitDomainSet.DefaultDomains);
