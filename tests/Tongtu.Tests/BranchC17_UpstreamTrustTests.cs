@@ -21,9 +21,6 @@ public class BranchC17_UpstreamTrustTests
         return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
     }
 
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchc17-" + Guid.NewGuid().ToString("N"));
-
     [Fact]
     public void ObserveSync_RecordsNormalizedHostAndThumbprint()
     {
@@ -83,7 +80,7 @@ public class BranchC17_UpstreamTrustTests
     [Fact]
     public void RootKeyLost_RegeneratesAndWarnsAboutStaleTrust()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var log = new LogBus();

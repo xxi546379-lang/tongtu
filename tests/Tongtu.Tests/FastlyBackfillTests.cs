@@ -13,13 +13,10 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class FastlyBackfillTests
 {
-    private static DomainResolver NewResolver()
-        => new(null!, null!, new LogBus());
-
     [Fact]
     public void PicksFastlyPool_ForGithubusercontentHost()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
 
         var backfill = resolver.PickFastlyBackfill(
             "camo.githubusercontent.com",
@@ -35,7 +32,7 @@ public sealed class FastlyBackfillTests
     [Fact]
     public void SkipsAddressesAlreadyAttempted()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var firstTry = resolver.PickFastlyBackfill("raw.githubusercontent.com", 443, []);
         Assert.NotEmpty(firstTry);
 
@@ -46,7 +43,7 @@ public sealed class FastlyBackfillTests
     [Fact]
     public void EmptyForHostsFastlyDoesNotServe()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
 
         // github.com 走 Azure 前端、githubstatus.com 是 Pages：塞 Fastly 任播只会更差。
         Assert.Empty(resolver.PickFastlyBackfill("github.com", 443, []));
@@ -57,7 +54,7 @@ public sealed class FastlyBackfillTests
     [Fact]
     public void EmptyWhenWholePoolAlreadyTried()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var pool = FastlyFallback.For("github.githubassets.com");
         Assert.NotEmpty(pool);
 

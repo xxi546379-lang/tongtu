@@ -11,13 +11,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class CategorizedFileLogTests
 {
-    private static string NewTempDir()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "tongtu-catlog-" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
-
     private static string LogsDir(string dir) => Path.Combine(dir, "logs");
 
     private static string PathOf(string dir, string prefix)
@@ -29,7 +22,7 @@ public sealed class CategorizedFileLogTests
     [Fact]
     public void SwitchesOff_RuntimeIsDropped_ButFaultErrorStillPersists()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var log = new CategorizedFileLog(dir);
         log.ApplyOptions(runtime: false, connect: false, fault: false, keepDays: 7);
 
@@ -46,7 +39,7 @@ public sealed class CategorizedFileLogTests
     [Fact]
     public void FaultLine_IgnoresFaultSwitch()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var log = new CategorizedFileLog(dir);
         log.ApplyOptions(runtime: true, connect: true, fault: false, keepDays: 7);
 
@@ -60,7 +53,7 @@ public sealed class CategorizedFileLogTests
     [Fact]
     public void DebugEntries_NeverPersist()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var log = new CategorizedFileLog(dir);
         log.Write(Entry("DEBUG", "高频明细"));
 
@@ -70,7 +63,7 @@ public sealed class CategorizedFileLogTests
     [Fact]
     public void RaisingKeepDays_PrunesImmediately()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var log = new CategorizedFileLog(dir, keepDays: 1);
 
         // 10 天前的自有日志：1 天口径下构造时就该被清掉。
@@ -93,7 +86,7 @@ public sealed class CategorizedFileLogTests
     [Fact]
     public void TodayFiles_ListsOnlyExistingCategories()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var log = new CategorizedFileLog(dir);
 
         Assert.Empty(log.TodayFiles());
@@ -108,7 +101,7 @@ public sealed class CategorizedFileLogTests
     [Fact]
     public void Cleanup_KeepsForeignAndNonLogFiles()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logs = LogsDir(dir);
         Directory.CreateDirectory(logs);
 

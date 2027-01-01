@@ -132,10 +132,6 @@
       <Setter Property="FontSize" Value="12.5" />
       <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
     </Style>
-    <Style Selector="TextBlock.weaker">
-      <Setter Property="FontSize" Value="12" />
-      <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
-    </Style>
     <Style Selector="TextBlock.strong">
       <Setter Property="FontSize" Value="13" />
       <Setter Property="FontWeight" Value="SemiBold" />
@@ -232,9 +228,6 @@
     <Style Selector="TextBlock.dot.fail">
       <Setter Property="Foreground" Value="{DynamicResource Down}" />
     </Style>
-    <Style Selector="TextBlock.dot.accent">
-      <Setter Property="Foreground" Value="{DynamicResource Accent}" />
-    </Style>
 
     <!-- 卡片 -->
     <!-- 卡片：去掉描边，层级交给留白与底色差；圆角收敛为 14（卡片）/ 8（控件）/ 6（行内 chip）/ 999（胶囊）四档 -->
@@ -246,12 +239,6 @@
       <!-- FB-353：浅色三层带相影、深色无影（主题字典里给透明值），不再是单层纯黑影 -->
       <Setter Property="BoxShadow" Value="{DynamicResource CardShadow}" />
     </Style>
-    <Style Selector="Border.tile">
-      <Setter Property="Background" Value="Transparent" />
-      <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="0" />
-      <Setter Property="Padding" Value="0" />
-    </Style>
     <!-- 细分隔线：竖线放在 KPI 之间，代替卡片框 -->
     <Style Selector="Border.rule">
       <Setter Property="Background" Value="{DynamicResource BorderBrush}" />
@@ -262,14 +249,6 @@
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="999" />
       <Setter Property="Padding" Value="12,5" />
-    </Style>
-    <!-- 小标签：只装「来源 / 次数 / 单位」这类一个词，不装句子 -->
-    <Style Selector="Border.tag">
-      <Setter Property="Background" Value="{DynamicResource Panel2}" />
-      <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="5" />
-      <Setter Property="Padding" Value="6,1" />
-      <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
     <!-- 代码/链路块：等宽内容贴一层更深的底，一眼看出「这是机器写的东西，不是句子」 -->
     <Style Selector="Border.code-block">
@@ -326,10 +305,6 @@
       <Setter Property="BorderThickness" Value="2" />
       <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
     </Style>
-    <Style Selector="Button.link:focus-visible">
-      <Setter Property="BorderThickness" Value="2" />
-      <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
-    </Style>
 
     <Style Selector="Button.primary">
       <Setter Property="Background" Value="{DynamicResource Accent}" />
@@ -368,15 +343,6 @@
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
       <Setter Property="Padding" Value="6,4" />
-    </Style>
-
-    <Style Selector="Button.link">
-      <Setter Property="Background" Value="Transparent" />
-      <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="Foreground" Value="{DynamicResource Accent}" />
-      <Setter Property="Padding" Value="0" />
-      <Setter Property="MinHeight" Value="0" />
-      <Setter Property="FontSize" Value="12" />
     </Style>
 
     <!-- 侧栏导航 -->

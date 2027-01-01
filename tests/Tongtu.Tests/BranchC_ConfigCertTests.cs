@@ -10,15 +10,12 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchC_ConfigCertTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchc-" + Guid.NewGuid().ToString("N"));
-
     // ---------- FB-82 配置落盘必须原子写，不留下半截文件 ----------
 
     [Fact]
     public void ConfigLoader_Save_RoundTrip_LeavesNoTempResidue()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -74,7 +71,7 @@ public sealed class BranchC_ConfigCertTests
     [InlineData("gopher://host/x")]
     public async Task CheckAsync_NonHttpScheme_ReturnsFailWithoutThrow(string feed)
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -108,7 +105,7 @@ public sealed class BranchC_ConfigCertTests
     [InlineData("evil.zip", "evil.zip")]
     public void SafeDownloadFileName_StaysInsideWorkDir(string name, string expected)
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -129,7 +126,7 @@ public sealed class BranchC_ConfigCertTests
     [Fact]
     public void Uptime_PersistsAcrossInstances_AndResetsOnCorruptRecord()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {

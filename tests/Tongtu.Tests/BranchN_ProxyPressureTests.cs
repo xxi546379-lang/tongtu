@@ -22,15 +22,6 @@ namespace Tongtu.Tests;
 [Collection("HostTrafficLedger")]
 public sealed class BranchN_ProxyPressureTests
 {
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
-    }
-
     /// <summary>
     /// 停止后端口是否已释放：Unix 上已关闭连接的 TIME_WAIT 归内核回收，
     /// 停止后瞬时重绑可能仍失败，按短轮询判定（与 PortGuard.TryReleaseSelf 同口径）。
@@ -235,7 +226,7 @@ public sealed class BranchN_ProxyPressureTests
             EnableGitProxy = false,
             SshTargetHost = "127.0.0.1",
             SshTargetPort = stubPort,
-            SshPort = FreePort(),
+            SshPort = TestEnv.FreePort(),
             ConnectTimeoutMs = 1500,
         };
         var rules = new DomainRuleTable(new Dictionary<string, RouteRule>());
@@ -280,7 +271,7 @@ public sealed class BranchN_ProxyPressureTests
         var options = new TongtuOptions
         {
             EnableConnectProxy = true,
-            ConnectProxyPort = FreePort(),
+            ConnectProxyPort = TestEnv.FreePort(),
             ConnectTimeoutMs = 1500,
             ConnectAllowUnlisted = false,
         };
@@ -436,15 +427,15 @@ public sealed class BranchN_ProxyPressureTests
     [Fact]
     public async Task FrontServer_MixedPrefixBatch_StopReleasesListener()
     {
-        var httpsPort = FreePort();
+        var httpsPort = TestEnv.FreePort();
         var options = new TongtuOptions
         {
             EnableSshOver443 = true,
             SniTunnel = true,
             SshOver443Port = httpsPort,
             HttpsPort = httpsPort,
-            HttpsBackendPort = FreePort(),
-            HttpPort = FreePort(),
+            HttpsBackendPort = TestEnv.FreePort(),
+            HttpPort = TestEnv.FreePort(),
             ProtocolSniffTimeoutMs = 200,
             SshOver443Host = "127.0.0.1",
             SshOver443UpstreamPort = 443,

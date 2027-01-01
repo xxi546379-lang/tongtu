@@ -153,7 +153,7 @@ public sealed class BranchZ12_GuardFixTests
         var options = new TongtuOptions
         {
             EnableConnectProxy = true,
-            ConnectProxyPort = FreePort(),
+            ConnectProxyPort = TestEnv.FreePort(),
             ConnectTimeoutMs = 1000,
             ConnectAllowUnlisted = false,
         };
@@ -192,7 +192,7 @@ public sealed class BranchZ12_GuardFixTests
         // 占住端口，模拟「端口被别的程序占着」：Core 侧绑架失败只记日志不抛异常，
         // 界面要靠 IsListening==false 才能把开关回退，不能停在勾选态。
         // IPv4 与 IPv6 回环都要占：只占 v4 时 v6 仍能绑上，IsListening 会是 true。
-        var port = FreePort();
+        var port = TestEnv.FreePort();
         var blocker = new TcpListener(IPAddress.Loopback, port);
         blocker.Start();
         TcpListener? blockerV6 = null;
@@ -243,7 +243,7 @@ public sealed class BranchZ12_GuardFixTests
         var options = new TongtuOptions
         {
             EnableConnectProxy = true,
-            ConnectProxyPort = FreePort(),
+            ConnectProxyPort = TestEnv.FreePort(),
             ConnectTimeoutMs = 1000,
         };
         var server = new ConnectProxyServer(
@@ -270,15 +270,6 @@ public sealed class BranchZ12_GuardFixTests
         }
 
         Assert.True(await WaitFreeAsync(options.ConnectProxyPort));
-    }
-
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
     }
 
     private static async Task<bool> WaitFreeAsync(int port, int timeoutMs = 3000)

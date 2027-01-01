@@ -13,9 +13,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class SeedFallbackTests
 {
-    private static DomainResolver NewResolver()
-        => new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus());
-
     [Theory]
     [InlineData("github.com")]
     [InlineData("api.github.com")]
@@ -23,7 +20,7 @@ public sealed class SeedFallbackTests
     [InlineData("raw.githubusercontent.com")]
     public void SeedFallback_GithubHosts_HaveCandidates(string host)
     {
-        var candidates = NewResolver().GetSeedFallback(host, 443);
+        var candidates = TestEnv.NewResolver().GetSeedFallback(host, 443);
 
         Assert.NotEmpty(candidates);
         Assert.All(candidates, candidate => Assert.Null(candidate.LatencyMs));
@@ -33,20 +30,20 @@ public sealed class SeedFallbackTests
     public void SeedFallback_NonHttpsPort_IsEmpty()
     {
         // 22/9418 这类协议端口不能拿 HTTPS 边缘地址兜底
-        Assert.Empty(NewResolver().GetSeedFallback("github.com", 22));
-        Assert.Empty(NewResolver().GetSeedFallback("github.com", 9418));
+        Assert.Empty(TestEnv.NewResolver().GetSeedFallback("github.com", 22));
+        Assert.Empty(TestEnv.NewResolver().GetSeedFallback("github.com", 9418));
     }
 
     [Fact]
     public void SeedFallback_UnrelatedHost_IsEmpty()
     {
-        Assert.Empty(NewResolver().GetSeedFallback("example.com", 443));
+        Assert.Empty(TestEnv.NewResolver().GetSeedFallback("example.com", 443));
     }
 
     [Fact]
     public void SeedFallback_SkipsLoopbackAndFailedAddresses()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var candidates = resolver.GetSeedFallback("github.com", 443);
         Assert.NotEmpty(candidates);
 
@@ -64,7 +61,7 @@ public sealed class SeedFallbackTests
     {
         // 兜底路径要能把「刚被判死、其实可能又活了」的边缘地址再试一次
         // （实测 140.82.112.3 判死后几十秒直连又能 200）。
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var all = resolver.GetSeedFallback("github.com", 443);
         Assert.True(all.Count >= 2);
 

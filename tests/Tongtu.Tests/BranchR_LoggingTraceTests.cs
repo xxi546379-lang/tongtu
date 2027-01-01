@@ -14,12 +14,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchR_LoggingTraceTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchr-" + Guid.NewGuid().ToString("N"));
-
-    private static DomainResolver NewResolver() =>
-        new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus(), null);
-
     private sealed class FakeProbe : IUpstreamProbe
     {
         private readonly Func<string, IReadOnlyList<ProbeResult>> probe;
@@ -35,7 +29,7 @@ public sealed class BranchR_LoggingTraceTests
     [Fact]
     public void ConfigLoad_BrokenFile_RecordsPathTypeAndMessage_ThenConsumed()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         // 截断的 JSON：反序列化必抛 JsonException。
@@ -62,7 +56,7 @@ public sealed class BranchR_LoggingTraceTests
     [Fact]
     public void ConfigLoad_BrokenFile_AppendsFaultFile_BusIndependent()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         File.WriteAllText(configPath, "{ broken json");
@@ -84,7 +78,7 @@ public sealed class BranchR_LoggingTraceTests
     [Fact]
     public void ConfigLoad_ValidFile_DoesNotRecordFailure()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         File.WriteAllText(configPath, """
@@ -105,10 +99,10 @@ public sealed class BranchR_LoggingTraceTests
     [Fact]
     public async Task Inspection_LoopException_WarnCarriesTypeNameAndStackSummary()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
 
         var options = new TongtuOptions
@@ -162,10 +156,10 @@ public sealed class BranchR_LoggingTraceTests
     [Fact]
     public async Task Inspection_ItemProbeException_ResultKeepsPlainMessage()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
 
         var options = new TongtuOptions
@@ -217,4 +211,3 @@ public sealed class BranchR_LoggingTraceTests
         Assert.Equal("WARN", warn.Level);
     }
 }
-

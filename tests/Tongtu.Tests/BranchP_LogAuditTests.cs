@@ -10,9 +10,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchP_LogAuditTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchp-" + Guid.NewGuid().ToString("N"));
-
     // ---------- LogBus 分类路由 ----------
 
     [Fact]
@@ -79,7 +76,7 @@ public sealed class BranchP_LogAuditTests
     [Fact]
     public void SharedFileLogger_RoutesCategoryToMatchingFile()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, 7);
 
         logger.Write(new LogEntry(DateTimeOffset.Now, "WARN", "解析失败", LogCategory.Connect));
@@ -100,7 +97,7 @@ public sealed class BranchP_LogAuditTests
     [Fact]
     public void SharedFileLogger_DebugEntry_IsNotPersisted()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, 7);
 
         logger.Write(new LogEntry(DateTimeOffset.Now, "DEBUG", "高频明细", LogCategory.Runtime));
@@ -115,7 +112,7 @@ public sealed class BranchP_LogAuditTests
     [InlineData(120)]
     public void SharedFileLogger_KeepDaysIsClamped(int keepDays)
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, keepDays);
         Assert.InRange(logger.KeepDays, 1, 90);
     }
@@ -123,7 +120,7 @@ public sealed class BranchP_LogAuditTests
     [Fact]
     public void SharedFileLogger_Cleanup_KeepsNonLogAndForeignPrefixFiles()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, 7);
         var logsDir = Path.Combine(dir, "logs");
 
@@ -153,7 +150,7 @@ public sealed class BranchP_LogAuditTests
     [Fact]
     public void SharedFileLogger_StaleOwnPrefixLogs_AreRemovedAfterKeepDays()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, 7);
         var logsDir = Path.Combine(dir, "logs");
 

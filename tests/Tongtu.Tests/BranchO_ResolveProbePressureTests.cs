@@ -14,9 +14,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchO_ResolveProbePressureTests
 {
-    private static DomainResolver NewResolver(string? snapshotPath = null)
-        => new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus(), snapshotPath);
-
     // ---------- 1. 并发可靠性评分 / 失败缓存 ----------
 
     [Fact]
@@ -104,7 +101,7 @@ public sealed class BranchO_ResolveProbePressureTests
     [Fact]
     public async Task Resolve_LiteralIp_Concurrent_ReturnsAddressConsistently()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var ip = IPAddress.Parse("203.0.113.55");
         var workers = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
         {
@@ -218,7 +215,7 @@ public sealed class BranchO_ResolveProbePressureTests
         var dir = Path.Combine(Path.GetTempPath(), "tongtu-brancho-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "ip-cache.json");
-        var resolver = NewResolver(path);
+        var resolver = TestEnv.NewResolver(path);
 
         try
         {
@@ -261,7 +258,7 @@ public sealed class BranchO_ResolveProbePressureTests
             Assert.False(File.Exists(path + ".tmp"), "快照落盘不应残留 .tmp 半截文件");
 
             // 新实例从磁盘回读，条目与内存一致。
-            var reload = NewResolver(path);
+            var reload = TestEnv.NewResolver(path);
             await reload.EnsureSnapshotLoadedAsync();
             Assert.True(reload.TryGetSnapshot(hostA, out var reA));
             Assert.Equal(2, reA.Length);
@@ -285,14 +282,14 @@ public sealed class BranchO_ResolveProbePressureTests
             // 损坏 JSON：安全回退空快照，不抛异常。
             var corruptPath = Path.Combine(dir, "corrupt.json");
             await File.WriteAllTextAsync(corruptPath, "{ this is not json");
-            var corrupt = NewResolver(corruptPath);
+            var corrupt = TestEnv.NewResolver(corruptPath);
             await corrupt.EnsureSnapshotLoadedAsync();
             Assert.False(corrupt.TryGetSnapshot("github.com", out _));
 
             // 空文件：同样回退空快照。
             var emptyPath = Path.Combine(dir, "empty.json");
             await File.WriteAllTextAsync(emptyPath, string.Empty);
-            var empty = NewResolver(emptyPath);
+            var empty = TestEnv.NewResolver(emptyPath);
             await empty.EnsureSnapshotLoadedAsync();
             Assert.False(empty.TryGetSnapshot("github.com", out _));
 
@@ -306,7 +303,7 @@ public sealed class BranchO_ResolveProbePressureTests
               ]
             }
             """);
-            var unknown = NewResolver(unknownPath);
+            var unknown = TestEnv.NewResolver(unknownPath);
             await unknown.EnsureSnapshotLoadedAsync();
             Assert.True(unknown.TryGetSnapshot("github.com", out var entries));
             Assert.Single(entries);
@@ -336,7 +333,7 @@ public sealed class BranchO_ResolveProbePressureTests
         var dir = Path.Combine(Path.GetTempPath(), "tongtu-brancho-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
 
         var options = new TongtuOptions
         {

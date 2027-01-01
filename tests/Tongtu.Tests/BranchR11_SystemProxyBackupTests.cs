@@ -14,31 +14,10 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchR11_SystemProxyBackupTests
 {
-    private static string NewTempDir()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "tongtu-r11-proxy-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
-
-    private static void TryDelete(string dir)
-    {
-        try
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
     [Fact]
     public void PathFor_IsInsideDataDirAndStable()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = SystemProxyBackup.PathFor(dir);
@@ -47,21 +26,21 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void TryRead_MissingFile_ReturnsFalse()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             Assert.False(SystemProxyBackup.TryRead(SystemProxyBackup.PathFor(dir), out _));
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
@@ -75,7 +54,7 @@ public sealed class BranchR11_SystemProxyBackupTests
     [InlineData("[]")]
     public void TryRead_BrokenContent_ReturnsFalse(string content)
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = SystemProxyBackup.PathFor(dir);
@@ -86,14 +65,14 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void TryRead_RoundTrip_PreservesAllThreeFields()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = SystemProxyBackup.PathFor(dir);
@@ -108,14 +87,14 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void TryRead_NullFields_RoundTripAsNull()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = SystemProxyBackup.PathFor(dir);
@@ -129,14 +108,14 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void Write_IsAtomic_LeavesNoTempFileBehind()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = SystemProxyBackup.PathFor(dir);
@@ -151,14 +130,14 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void Write_OverwritesBrokenBackup_SoEnableCanRecover()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = SystemProxyBackup.PathFor(dir);
@@ -174,14 +153,14 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void SafeDelete_MissingFile_DoesNotThrow()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             SystemProxyBackup.SafeDelete(SystemProxyBackup.PathFor(dir));
@@ -189,7 +168,7 @@ public sealed class BranchR11_SystemProxyBackupTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 }

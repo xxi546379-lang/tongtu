@@ -13,9 +13,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchQ_BundleNetworkEdgeTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchq-" + Guid.NewGuid().ToString("N"));
-
     private static readonly string[] KnownRids =
     [
         "win-x64", "win-x86", "win-arm64",
@@ -41,7 +38,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_Disabled_DoesNotAccrueOrClean()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -63,7 +60,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_Unhealthy_DoesNotReachThreshold_NorDeleteForeignRids()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -93,7 +90,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_UnhealthySpell_IsNotChargedToThreshold()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -121,7 +118,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_HealthyPastThreshold_DeletesForeignRids_KeepsCurrent()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -151,7 +148,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_ThresholdBoundary_EqualsThreshold_ProceedsToCleanup()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -184,7 +181,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_OtherRuntimeIds_MatchesCurrentCaseInsensitive()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -208,7 +205,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Cleaner_MissingRuntimesDir_ReturnsEmptyAndDoesNotThrow()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -228,7 +225,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Uptime_CorruptJson_ResetsToZero_NotThrows()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -249,7 +246,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Uptime_NegativeOrMissingTicks_ClampToZero()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -272,7 +269,7 @@ public sealed class BranchQ_BundleNetworkEdgeTests
     [Fact]
     public void Uptime_ConcurrentTicks_PersistsNonnegative_LeavesNoTemp()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {

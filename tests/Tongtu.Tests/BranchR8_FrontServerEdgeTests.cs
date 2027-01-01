@@ -17,15 +17,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchR8_FrontServerEdgeTests
 {
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
-    }
-
     private static DomainResolver OfflineResolver() => new(null!, null!, new LogBus());
 
     private static TongtuOptions BuildOptions(int listenPort) => new()
@@ -34,8 +25,8 @@ public sealed class BranchR8_FrontServerEdgeTests
         SniTunnel = true,
         SshOver443Port = listenPort,
         HttpsPort = listenPort,
-        HttpsBackendPort = FreePort(),
-        HttpPort = FreePort(),
+        HttpsBackendPort = TestEnv.FreePort(),
+        HttpPort = TestEnv.FreePort(),
         ProtocolSniffTimeoutMs = 200,
         SshOver443Host = "127.0.0.1",
         SshOver443UpstreamPort = 443,
@@ -69,7 +60,7 @@ public sealed class BranchR8_FrontServerEdgeTests
     [InlineData(new byte[] { (byte)'S', (byte)'S', (byte)'H', (byte)'-' })]
     public async Task FrontServer_UnknownOrSshPrefix_ClosedWithoutClientError(byte[] prefix)
     {
-        var port = FreePort();
+        var port = TestEnv.FreePort();
         var options = BuildOptions(port);
         var rules = new DomainRuleTable(new Dictionary<string, RouteRule>());
         var server = new ProtocolFrontServer(options, rules, OfflineResolver(), new LogBus());
@@ -117,7 +108,7 @@ public sealed class BranchR8_FrontServerEdgeTests
     [Fact]
     public async Task FrontServer_Stop_ReleasesListenerPort()
     {
-        var port = FreePort();
+        var port = TestEnv.FreePort();
         var options = BuildOptions(port);
         var rules = new DomainRuleTable(new Dictionary<string, RouteRule>());
         var server = new ProtocolFrontServer(options, rules, OfflineResolver(), new LogBus());

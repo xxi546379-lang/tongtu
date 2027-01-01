@@ -282,6 +282,29 @@ public static class PortGuard
     }
 
     /// <summary>
+    /// 一组端口里有没有被别人占着；全空闲、或只有本进程监听时返回 null。
+    /// 原来常驻进程里另有一份 <c>PortInspector</c> 做同一件事（netstat 解析 + 一句话结论），
+    /// 两份实现只在措辞和去重上不同，已经合并到这里。
+    /// </summary>
+    public static string? DescribeOccupied(IEnumerable<int> ports, int selfPid)
+    {
+        var owners = FindListeners(ports)
+            .Where(owner => owner.Pid != selfPid)
+            .OrderBy(owner => owner.Port)
+            .ToArray();
+
+        if (owners.Length == 0)
+        {
+            return null;
+        }
+
+        return string.Join(
+            "；",
+            owners.Select(owner =>
+                $"{owner.Port} 被 PID {owner.Pid}（{owner.ProcessName}）占用，请关闭该进程或把端口改到空闲端口"));
+    }
+
+    /// <summary>
     /// 端口是否落在 Hyper-V / WSL 预留的端口段里。这类端口即使没有进程监听也会绑定失败，
     /// 普通排查（netstat 看不到占用者）会让人误以为是权限问题。
     /// </summary>

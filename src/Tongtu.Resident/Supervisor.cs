@@ -3,6 +3,7 @@ using System.Security.Principal;
 using Tongtu.Core;
 using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
+using Tongtu.Core.Network;
 
 namespace Tongtu.Resident;
 
@@ -88,7 +89,7 @@ public sealed class Supervisor : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                var occupied = PortInspector.DescribeOccupied(StartupPorts(), Environment.ProcessId);
+                var occupied = PortGuard.DescribeOccupied(StartupPorts(), Environment.ProcessId);
                 Runtime.Log.Error($"代理启动失败：{ex.Message}");
                 if (occupied is not null)
                 {
@@ -343,7 +344,7 @@ public sealed class Supervisor : IAsyncDisposable
     private void CheckRecoveryPorts()
     {
         var ports = RecoveryPorts();
-        var owners = PortInspector.GetListeners(ports);
+        var owners = PortGuard.FindListeners(ports);
         state.RemovePending(ResidentState.PendingPorts);
         if (owners.Count == 0)
         {
@@ -412,7 +413,7 @@ public sealed class Supervisor : IAsyncDisposable
     private (string Summary, List<string> Steps, bool Blocked) InspectRepairPorts()
     {
         var ports = RecoveryPorts();
-        var owners = PortInspector.GetListeners(ports);
+        var owners = PortGuard.FindListeners(ports);
         var steps = new List<string>();
         var blocked = false;
 

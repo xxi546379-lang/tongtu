@@ -16,15 +16,12 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchQ_ConfigCertLifecycleTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchq-" + Guid.NewGuid().ToString("N"));
-
     // ---------- 场景 1：坏配置反复加载/保存，回落口径稳定、无半截文件 ----------
 
     [Fact]
     public void Config_RepeatedLoadSave_RoundTripStable_NoTempResidue()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         try
@@ -67,7 +64,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public void Config_BrokenJson_IsPreservedAndFallsBackToDefaults()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         const string broken = "{ \"Tongtu\": { \"HttpPort\": ";
@@ -91,7 +88,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public void Config_NullTongtuSection_LoadsDefaults()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         File.WriteAllText(configPath, "{ \"Tongtu\": null }");
@@ -131,7 +128,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public void Config_MissingExplicitPath_LoadsDefaultsWithoutThrow()
     {
-        var missing = Path.Combine(NewTempDir(), "nope.json");
+        var missing = Path.Combine(TestEnv.NewTempDir(), "nope.json");
         var loaded = ConfigLoader.Load(missing);
         Assert.Null(loaded.LoadedFrom);
         Assert.NotEmpty(loaded.ProbeDomains!);
@@ -154,7 +151,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public async Task DownloadAsync_HashMismatch_ThrowsAndRemovesPartialFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -187,7 +184,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public async Task DownloadAsync_UnreachableUrl_ThrowsAndLeavesNoFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         try
         {
             using var service = new UpdateService(workDir);
@@ -210,7 +207,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public async Task CheckAsync_MalformedJson_ReturnsFailWithoutThrow()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -237,7 +234,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public async Task CertService_ConcurrentRejectedLookups_NoCertCreated()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -265,7 +262,7 @@ public sealed class BranchQ_ConfigCertLifecycleTests
     [Fact]
     public void CertService_Dispose_IsIdempotent_AndPostDisposeLookupReturnsNull()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {

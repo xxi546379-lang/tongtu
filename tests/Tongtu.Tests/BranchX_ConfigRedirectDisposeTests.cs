@@ -11,15 +11,12 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchX_ConfigRedirectDisposeTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchx-" + Guid.NewGuid().ToString("N"));
-
     // C-V1：指定 dataDir 时，配置读取与首次运行播种都落在该目录，与运行数据同源。
 
     [Fact]
     public void Load_WithDataDir_ReadsConfigFromThatDir()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         File.WriteAllText(configPath, """
@@ -41,7 +38,7 @@ public sealed class BranchX_ConfigRedirectDisposeTests
     [Fact]
     public void Load_WithDataDir_SeedsFirstRunConfigIntoThatDir()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var paths = new DataPaths(dir);
         var configPath = paths.ConfigPath;
 
@@ -66,7 +63,7 @@ public sealed class BranchX_ConfigRedirectDisposeTests
     [Fact]
     public async Task AppRuntime_DisposeAsync_DoubleDispose_IsIdempotent_NoThrow()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var options = ConfigLoader.CreateDefault();
         options.DataDir = dir;
 

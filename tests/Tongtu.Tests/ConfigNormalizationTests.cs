@@ -103,7 +103,7 @@ public sealed class ConfigNormalizationTests
         var defaults = new TongtuOptions();
         ConfigLoader.NormalizeOptions(defaults);
 
-        var shipped = FindShippedConfig();
+        var shipped = TestEnv.FindShippedConfig();
         if (shipped is null)
         {
             return; // 测试运行时目录里没有出厂配置，跳过（CI 中由 publish 产物保证存在）
@@ -118,14 +118,4 @@ public sealed class ConfigNormalizationTests
         }
     }
 
-    private static string? FindShippedConfig()
-    {
-        var candidates = new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "appsettings.json"),
-            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "config", "appsettings.json"),
-        };
-
-        return candidates.Select(Path.GetFullPath).FirstOrDefault(File.Exists);
-    }
 }

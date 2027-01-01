@@ -21,7 +21,6 @@
     <StreamGeometry x:Key="IconCert">M8 1.5 L13.5 3.6 V8 C13.5 11.4 11.2 13.6 8 14.5 C4.8 13.6 2.5 11.4 2.5 8 V3.6 Z M5.6 7.4 L7.2 9 L10.6 5.4</StreamGeometry>
     <StreamGeometry x:Key="IconHosts">M3.5 1.5 H9.8 L12.5 4.2 V14.5 H3.5 Z M9.8 1.5 V4.2 H12.5 M5.6 7.6 H10.4 M5.6 10.4 H10.4</StreamGeometry>
     <StreamGeometry x:Key="IconPac">M3 2 V14 M3 8 H12.5 M9.6 5.1 L12.5 8 L9.6 10.9</StreamGeometry>
-    <StreamGeometry x:Key="IconUpdate">M8 1.8 V10 M4.6 6.6 L8 10 L11.4 6.6 M2.5 13.6 H13.5</StreamGeometry>
     <StreamGeometry x:Key="IconElevate">M8 1.5 L13.5 3.4 V8.2 C13.5 11.5 11.2 13.6 8 14.5 C4.8 13.6 2.5 11.5 2.5 8.2 V3.4 Z M8 5.6 V9.4 M8 11.2 V11.6</StreamGeometry>
   </Window.Resources>
 

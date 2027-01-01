@@ -20,12 +20,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchU9_UpdateInspectionTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchu9-" + Guid.NewGuid().ToString("N"));
-
-    private static DomainResolver NewResolver() =>
-        new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus(), null);
-
     private static TongtuOptions InspectionOptions(string[] domains, int intervalSeconds) => new()
     {
         ProbeDomains = domains,
@@ -128,7 +122,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_MissingOptionalFields_AcceptsMinimalManifest()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("""{"Version":"9.9.9"}""");
         using var stub = new LoopbackStub(() => body);
 
@@ -152,7 +146,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_VersionAsNumber_ReturnsFail()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("""{"Version":12345}""");
         using var stub = new LoopbackStub(() => body);
 
@@ -175,7 +169,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_PackagesAsString_ReturnsFail()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("""{"Version":"9.9.9","Packages":"not-an-array"}""");
         using var stub = new LoopbackStub(() => body);
 
@@ -197,7 +191,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_LongNotesString_ParsesWithoutBlowup()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var notes = new string('注', 20_000);
         var manifest = $"{{\"Version\":\"9.9.9\",\"Notes\":{JsonEncoded(notes)}}}";
         var body = Encoding.UTF8.GetBytes(manifest);
@@ -222,7 +216,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_DeepNestedUnknownField_Ignored()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         // 12 层未知嵌套对象：未知字段被忽略，不影响清单解析。
         var nested = "{\"leaf\":1}";
         for (var i = 0; i < 12; i++)
@@ -252,7 +246,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_NullManifestBody_ReturnsFormatInvalid()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("null");
         using var stub = new LoopbackStub(() => body);
 
@@ -274,7 +268,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_EmptyBody_ReturnsFailWithoutThrow()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         using var stub = new LoopbackStub(() => Array.Empty<byte>());
 
         try
@@ -295,7 +289,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_InvalidUtf8Bytes_ReturnsFailWithoutCrash()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         // 非法 UTF-8 序列：0xC3 后接 0x28，不属于任何合法多字节字符。
         var body = new byte[] { 0xC3, 0x28, 0x7B, 0x22, 0x56, 0x22, 0x3A, 0x31, 0x7D };
         using var stub = new LoopbackStub(() => body);
@@ -319,7 +313,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_UnparseableVersion_ReturnsFail()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("""{"Version":"not-a-version"}""");
         using var stub = new LoopbackStub(() => body);
 
@@ -343,7 +337,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task DownloadAsync_HashMatches_ReturnsPathWithIntactFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var payload = Encoding.ASCII.GetBytes("tongtu-update-payload-bytes-0123456789");
         var expected = Convert.ToHexString(SHA256.HashData(payload));
         using var stub = new LoopbackStub(() => payload);
@@ -374,7 +368,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task DownloadAsync_UppercaseHashHex_Accepted()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var payload = Encoding.ASCII.GetBytes("uppercase-hash-check");
         var expected = Convert.ToHexString(SHA256.HashData(payload)).ToUpperInvariant();
         using var stub = new LoopbackStub(() => payload);
@@ -402,7 +396,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task DownloadAsync_EmptyHashSkipped_KeepsFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var payload = Encoding.ASCII.GetBytes("no-hash-declared");
         using var stub = new LoopbackStub(() => payload);
 
@@ -432,7 +426,7 @@ public sealed class BranchU9_UpdateInspectionTests
     {
         // 取证（现状口径）：Size 仅用于进度预估，不与实收字节数比对；
         // 完整性闸门只有 SHA256。本用例固化该现状，不据此立案缺陷。
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var payload = Encoding.ASCII.GetBytes("actual-body-longer-than-declared-size");
         using var stub = new LoopbackStub(() => payload);
 
@@ -461,7 +455,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task DownloadAsync_MidStreamAbort_ThrowsAndRemovesPartialFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var full = Encoding.ASCII.GetBytes("full-binary-payload-that-will-be-cut-halfway-down");
         var half = full.AsSpan(0, full.Length / 2).ToArray();
         // 期望按完整体算的哈希：实收半截必然不匹配。
@@ -497,7 +491,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_PreCancelledToken_ReturnsCancelledFail_NoResidualFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("""{"Version":"9.9.9"}""");
         using var stub = new LoopbackStub(() => body);
         using var cts = new CancellationTokenSource();
@@ -523,7 +517,7 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task CheckAsync_CancelledMidRequest_ReturnsCancelledFail()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -555,7 +549,7 @@ public sealed class BranchU9_UpdateInspectionTests
         // 取证（现状口径）：同一实例上并发 CheckAsync 不共享在途请求，每次调用各发一次 GET。
         // 现有调用点（CLI / MainViewModel）均为每次新建实例，UI 路径另有 busy 守卫，
         // 生产路径未观测到同实例并发；此处固化现状，是否加在途去重留 organizer 定口径。
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var body = Encoding.UTF8.GetBytes("""{"Version":"9.9.9"}""");
         var stub = new LoopbackStub(() => body);
 
@@ -582,10 +576,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_ScheduledTicks_AtConfiguredInterval()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
         var options = InspectionOptions(new[] { "a.github.com" }, intervalSeconds: 1);
         var probe = new FakeProbe(_ => new[]
@@ -619,10 +613,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_RequestImmediateRun_WakesBeforeInterval()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
         // 周期 30 秒：第二轮回调只能来自立即唤醒信号。
         var options = InspectionOptions(new[] { "a.github.com" }, intervalSeconds: 30);
@@ -659,10 +653,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_StopAsync_DoesNotScheduleNewRuns()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
         var options = InspectionOptions(new[] { "a.github.com" }, intervalSeconds: 1);
         var probe = new FakeProbe(_ => new[]
@@ -700,10 +694,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_DisposeAsync_Twice_IsIdempotent()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var options = InspectionOptions(new[] { "a.github.com" }, intervalSeconds: 30);
         var probe = new FakeProbe(_ => Array.Empty<ProbeResult>());
 
@@ -724,10 +718,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_PartialProbeFailure_AggregatesAllTargets()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
         var options = InspectionOptions(new[] { "a.github.com", "b.github.com", "c.github.com" }, intervalSeconds: 30);
 
@@ -762,10 +756,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_RepeatedFailures_LogEntriesStayBounded()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
         var options = InspectionOptions(new[] { "a.github.com" }, intervalSeconds: 30);
         var probe = new FakeProbe(_ => new[]
@@ -794,10 +788,10 @@ public sealed class BranchU9_UpdateInspectionTests
     [Fact]
     public async Task Inspection_ContinuousLoopExceptions_LoopSurvives()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hosts = new HostsFileService(Path.Combine(dir, "hosts"));
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
         var options = InspectionOptions(new[] { "a.github.com" }, intervalSeconds: 1);
         options.AutoRepairHosts = true;
@@ -924,4 +918,3 @@ public sealed class BranchU9_UpdateInspectionTests
         return sb.ToString();
     }
 }
-

@@ -1,3 +1,18 @@
+## 0.0.0.33
+第二轮代码压缩（只删重复与死配置，不改任何对外行为）：
+- 删掉常驻进程里重复的 `PortInspector`（120 行）：它和 Core 的 `PortGuard` 做的是同一件事
+  （netstat 解析 + 一句话占用结论），连 `Parse` / `ExtractPort` / `GetProcessName` 三段实现都逐字相同。
+  现在统一走 `PortGuard.FindListeners`，并在 `PortGuard` 上补一个 `DescribeOccupied`（文案沿用原来的）。
+  两版原本有两个语义差异，按更严格的一侧统一：越界端口（0 / 99999）不再返回、同一端口的 IPv4+IPv6 双栈行只留一条。
+- 测试工程 39 份复制粘贴的 helper 收敛到 `TestEnv`：`NewTempDir` 原来在 20 个测试类里各抄一份、
+  `NewResolver` 9 份、`FreePort` 4 份、`TryDelete` 4 份、`FindShippedConfig` 2 份。
+- 删掉 6 条从未被任何元素挂上的死样式（`Border.tag` / `Border.tile` / `Button.link` / `Button.link:focus-visible` /
+  `TextBlock.weaker` / `TextBlock.dot.accent`）和一个没人用的图标几何 `IconUpdate`。
+- 账：生产 C# 30,443 → 30,347 行、测试 17,644 → 17,491 行、XAML 2,006 → 1,971 行（合计 −396）；
+  1131 个单测全绿，编译 0 警告。
+- 顺带做了一轮安全面核查（只核查、未改代码）：没有硬编码凭据；`src` 里没有任何注册表网络写入；
+  外部命令只起 netstat / netsh / explorer / open / xdg-open 且不经 shell；监听全部绑回环地址。
+
 ## 0.0.0.32
 界面深度优化（只动外观与排版，不改任何功能与交互逻辑）：
 - 令牌与字阶：深色底压到 `#0E1116`、卡片 `#171C23`、发丝线半透白；正文两档提对比；

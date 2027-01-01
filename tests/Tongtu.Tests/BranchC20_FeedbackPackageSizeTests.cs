@@ -17,31 +17,10 @@ public sealed class BranchC20_FeedbackPackageSizeTests
 {
     private const int Cap = 2 * 1024 * 1024;
 
-    private static string NewTempDir()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "tongtu-c20-feedback-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
-
-    private static void TryDelete(string dir)
-    {
-        try
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
     [Fact]
     public void ReadLogTail_SmallFile_ReturnedAsIs()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = Path.Combine(dir, "run.log");
@@ -55,14 +34,14 @@ public sealed class BranchC20_FeedbackPackageSizeTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void ReadLogTail_OversizeFile_KeepsTailWithNote()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var path = Path.Combine(dir, "run.log");
@@ -90,28 +69,28 @@ public sealed class BranchC20_FeedbackPackageSizeTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void ReadLogTail_MissingFile_ReturnsEmpty()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             Assert.Equal(string.Empty, FeedbackPackageBuilder.ReadLogTail(Path.Combine(dir, "nope.log"), Cap));
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void Build_OversizeLog_StaysSmallAndKeepsMarker()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var log = Path.Combine(dir, "run-20261216.log");
@@ -155,14 +134,14 @@ public sealed class BranchC20_FeedbackPackageSizeTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void Build_StillRedactsTruncatedTail()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var log = Path.Combine(dir, "connect-20261216.log");
@@ -192,7 +171,7 @@ public sealed class BranchC20_FeedbackPackageSizeTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 }

@@ -12,16 +12,13 @@ namespace Tongtu.Tests;
 /// </summary>
 public class BranchC16_CaResilienceTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchc16-" + Guid.NewGuid().ToString("N"));
-
     private static CertService NewService(string dir) =>
         new(dir, new LogBus(), cleanStoreOnStart: false);
 
     [Fact]
     public void CorruptPlaintextKey_IsQuarantinedAndRegenerated()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         string firstThumbprint;
         try
         {
@@ -45,14 +42,14 @@ public class BranchC16_CaResilienceTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void CorruptProtectedKey_IsQuarantinedAndRegenerated()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             string firstThumbprint;
@@ -82,14 +79,14 @@ public class BranchC16_CaResilienceTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
     [Fact]
     public void ConcurrentFirstStart_ConvergesToSingleRootCa()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         try
         {
             var thumbprints = new string[8];
@@ -106,25 +103,8 @@ public class BranchC16_CaResilienceTests
         }
         finally
         {
-            TryDelete(dir);
+            TestEnv.TryDelete(dir);
         }
     }
 
-    private static void TryDelete(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir))
-            {
-                Directory.Delete(dir, recursive: true);
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
 }
-

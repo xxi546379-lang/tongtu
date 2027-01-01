@@ -122,13 +122,10 @@ public sealed class BranchE_ConcurrencyTests
 
     // ---------- CertService：Dispose 与并发 GetOrCreate 的竞态不能泄漏证书 ----------
 
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branche-" + Guid.NewGuid().ToString("N"));
-
     [Fact]
     public void CertService_Dispose_DoesNotLeakCertBuiltBeforeDispose()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -162,7 +159,7 @@ public sealed class BranchE_ConcurrencyTests
     [Fact]
     public async Task CertService_ConcurrentGetOrCreateAndDispose_NoException()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {

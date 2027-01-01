@@ -15,12 +15,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchU_ResidualTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchu-" + Guid.NewGuid().ToString("N"));
-
-    private static DomainResolver NewResolver() =>
-        new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus(), null);
-
     private sealed class FakeProbe : IUpstreamProbe
     {
         private readonly Func<string, IReadOnlyList<ProbeResult>> probe;
@@ -36,7 +30,7 @@ public sealed class BranchU_ResidualTests
     [Fact]
     public async Task Inspection_RepairHostsFailure_WarnCarriesTypeNameAndStackSummary()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var hostsPath = Path.Combine(dir, "hosts");
         // 已有完整 Tongtu 标记块（IsApplied=true），待校验域名集为空使 VerifyDomains=false，
@@ -48,7 +42,7 @@ public sealed class BranchU_ResidualTests
             "# ==== Tongtu END ====\n");
 
         var hosts = new HostsFileService(hostsPath);
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var bus = new LogBus();
 
         var options = new TongtuOptions
@@ -99,7 +93,7 @@ public sealed class BranchU_ResidualTests
     [Fact]
     public void Resolver_StaleGenerationWriteback_AfterClear_IsDiscarded()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
         var addr = new ResolvedAddress(IPAddress.Parse("20.205.243.166"), 12);
 
         // 启动代际 0：前台直写（null 代际）与同代际后台回写都接受。

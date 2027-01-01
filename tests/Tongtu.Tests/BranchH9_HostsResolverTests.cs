@@ -289,16 +289,13 @@ public sealed class BranchH9_HostsResolverTests
 
     // ---------- B. DomainResolver：TTL 边界 / 取消 / 容量 / 并发 ----------
 
-    private static DomainResolver NewResolver(string? snapshotPath = null)
-        => new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus(), snapshotPath);
-
     private static ResolvedAddress SampleAddress(string ip)
         => new(IPAddress.Parse(ip), 12);
 
     [Fact]
     public async Task Resolve_FreshCacheEntry_ReturnsCachedWithoutLiveUpstream()
     {
-        using var resolver = NewResolver();
+        using var resolver = TestEnv.NewResolver();
         resolver.WriteCacheEntryForTest(
             "h9.test:443",
             new[] { SampleAddress("203.0.113.21") },
@@ -316,7 +313,7 @@ public sealed class BranchH9_HostsResolverTests
     [Fact]
     public async Task Resolve_ExpiredCacheEntry_RefetchesAndWritesNegative()
     {
-        using var resolver = NewResolver();
+        using var resolver = TestEnv.NewResolver();
         // TTL 为零：条目在读取瞬间已过期，必须走实时解析路径。
         resolver.WriteCacheEntryForTest(
             "h9-expired.test:443",
@@ -334,7 +331,7 @@ public sealed class BranchH9_HostsResolverTests
     [Fact]
     public async Task Resolve_CancelledToken_DoesNotWriteCacheOrLeaveSuspendedTask()
     {
-        using var resolver = NewResolver();
+        using var resolver = TestEnv.NewResolver();
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
@@ -348,7 +345,7 @@ public sealed class BranchH9_HostsResolverTests
     [Fact]
     public void Resolve_CacheOverflow_BoundedEvictionNoException()
     {
-        using var resolver = NewResolver();
+        using var resolver = TestEnv.NewResolver();
 
         for (var i = 0; i < 300; i++)
         {
@@ -366,7 +363,7 @@ public sealed class BranchH9_HostsResolverTests
     [Fact]
     public async Task Resolve_ConcurrentSameCachedHost_KeepsSingleEntry()
     {
-        using var resolver = NewResolver();
+        using var resolver = TestEnv.NewResolver();
         resolver.WriteCacheEntryForTest(
             "h9.concurrent:443",
             new[] { SampleAddress("203.0.113.31") },

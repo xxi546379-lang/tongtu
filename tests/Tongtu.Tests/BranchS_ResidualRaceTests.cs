@@ -12,18 +12,12 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchS_ResidualRaceTests
 {
-    private static DomainResolver NewResolver(string? snapshotPath = null)
-        => new(new DohDnsClient(Array.Empty<string>()), new PlainDnsClient(Array.Empty<string>()), new LogBus(), snapshotPath);
-
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchs-" + Guid.NewGuid().ToString("N"));
-
     // ---------- FB-206（复核 FB-159）：内存缓存键忽略大小写，与快照/失败缓存口径一致 ----------
 
     [Fact]
     public async Task Resolver_CacheKey_IgnoresCase_MergesVariant()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "ip-cache.json");
         var now = DateTimeOffset.UtcNow.ToString("O");
@@ -35,7 +29,7 @@ public sealed class BranchS_ResidualRaceTests
         }
         """);
 
-        var resolver = NewResolver(path);
+        var resolver = TestEnv.NewResolver(path);
         try
         {
             var first = await resolver.ResolveAsync("github.com", 443, new RouteRule(), CancellationToken.None);
@@ -59,7 +53,7 @@ public sealed class BranchS_ResidualRaceTests
     [Fact]
     public async Task Resolver_CacheCaseVariants_Concurrent_NoDuplicateEntry()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "ip-cache.json");
         var now = DateTimeOffset.UtcNow.ToString("O");
@@ -71,7 +65,7 @@ public sealed class BranchS_ResidualRaceTests
         }
         """);
 
-        var resolver = NewResolver(path);
+        var resolver = TestEnv.NewResolver(path);
         try
         {
             var workers = Enumerable.Range(0, 8).Select(i => Task.Run(async () =>
@@ -197,7 +191,7 @@ public sealed class BranchS_ResidualRaceTests
     [Fact]
     public void Resolver_Dispose_IsIdempotent()
     {
-        var resolver = NewResolver();
+        var resolver = TestEnv.NewResolver();
 
         resolver.Dispose();
         resolver.Dispose(); // 重复释放不抛异常

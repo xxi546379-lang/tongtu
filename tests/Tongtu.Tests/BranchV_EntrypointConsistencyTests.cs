@@ -13,15 +13,12 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchV_EntrypointConsistencyTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchv-" + Guid.NewGuid().ToString("N"));
-
     // 1. 配置归一化：CLI 早返回分支（--resolve/--check-update）读到的清单/端口/超时/天数必须经同一闸门。
 
     [Fact]
     public void Load_NormalizesEarlyBranchFacingOptions_AfterLoad()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         File.WriteAllText(configPath, """
@@ -64,7 +61,7 @@ public sealed class BranchV_EntrypointConsistencyTests
     [Fact]
     public void Load_SeededAndExplicitPath_RecordLoadedFromConsistently()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var configPath = Path.Combine(dir, "config.json");
         File.WriteAllText(configPath, """
@@ -104,7 +101,7 @@ public sealed class BranchV_EntrypointConsistencyTests
     [Fact]
     public async Task AppRuntime_DisposeAsync_IsIdempotent_NoThrow()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var options = ConfigLoader.CreateDefault();
         options.DataDir = dir;
 
@@ -119,7 +116,7 @@ public sealed class BranchV_EntrypointConsistencyTests
     [Fact]
     public void SharedFileLogger_FaultEntry_RoutesToFaultFile_DebugNotPersisted()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, 7);
 
         logger.Write(new LogEntry(DateTimeOffset.Now, "DEBUG", "高频明细", LogCategory.Runtime));

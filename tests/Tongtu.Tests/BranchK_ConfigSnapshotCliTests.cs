@@ -16,9 +16,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchK_ConfigSnapshotCliTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchk-" + Guid.NewGuid().ToString("N"));
-
     // ---------- FB-138 ConnectTimeoutMs / InspectionIntervalSeconds 补上限钳制 ----------
 
     [Fact]
@@ -176,7 +173,7 @@ public sealed class BranchK_ConfigSnapshotCliTests
     [Fact]
     public async Task DownloadAsync_MidStreamFailureRemovesPartialFile()
     {
-        var workDir = NewTempDir();
+        var workDir = TestEnv.NewTempDir();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -226,7 +223,7 @@ public sealed class BranchK_ConfigSnapshotCliTests
     [Fact]
     public async Task LoadSnapshot_SkipsNullAndInvalidEntriesWithoutDroppingWholeFile()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "ip-cache.json");
         var now = DateTimeOffset.UtcNow;
@@ -270,7 +267,7 @@ public sealed class BranchK_ConfigSnapshotCliTests
     [Fact]
     public void ShippedConfig_AgreesWithBuiltInDefaults()
     {
-        var shipped = FindShippedConfig();
+        var shipped = TestEnv.FindShippedConfig();
         if (shipped is null)
         {
             return; // 测试运行目录无出厂配置时跳过（publish 产物中由打包流程保证）
@@ -297,14 +294,4 @@ public sealed class BranchK_ConfigSnapshotCliTests
         }
     }
 
-    private static string? FindShippedConfig()
-    {
-        var candidates = new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "appsettings.json"),
-            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "config", "appsettings.json"),
-        };
-
-        return candidates.Select(Path.GetFullPath).FirstOrDefault(File.Exists);
-    }
 }

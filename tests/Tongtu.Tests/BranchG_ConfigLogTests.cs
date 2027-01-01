@@ -10,15 +10,12 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchG_ConfigLogTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchg-" + Guid.NewGuid().ToString("N"));
-
     // ---------- FB-110 SharedFileLogger 必须按 LogKeepDays 清理过期日志 ----------
 
     [Fact]
     public void SharedFileLogger_RemovesLogsOlderThanKeepDays()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, 7);
 
         var oldPath = Path.Combine(dir, "logs", "run-20000101.log");
@@ -38,7 +35,7 @@ public sealed class BranchG_ConfigLogTests
     [InlineData(9999)]
     public void SharedFileLogger_ClampsKeepDays(int keepDays)
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         var logger = new SharedFileLogger(dir, keepDays);
         Assert.InRange(logger.KeepDays, 1, 90);
     }

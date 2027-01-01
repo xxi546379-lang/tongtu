@@ -18,17 +18,10 @@ namespace Tongtu.Tests;
 /// </summary>
 public sealed class BranchC19_ApplyScriptTests
 {
-    private static string NewTempDir()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "tongtu-branchc19-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
-
     [Fact]
     public void ApplyScript_UsesConfiguredHealthPort_NotHardcoded443()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         try
         {
             var script = UpdateService.BuildApplyScriptContent(
@@ -54,7 +47,7 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void ApplyScript_ZeroHealthPort_FallsBackToAnyListener()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         try
         {
             var script = UpdateService.BuildApplyScriptContent(
@@ -74,7 +67,7 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void ApplyScript_NegativeHealthPort_IsSanitizedToZero()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         try
         {
             var script = UpdateService.BuildApplyScriptContent(
@@ -91,8 +84,8 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void ApplyScript_QuotesChinesePathsAndKeepsUserConfig()
     {
-        var work = NewTempDir();
-        var install = NewTempDir();
+        var work = TestEnv.NewTempDir();
+        var install = TestEnv.NewTempDir();
         try
         {
             // 安装目录里存在用户改过的 appsettings.json 时，脚本必须排除它，否则端口与域名列表被重置。
@@ -118,8 +111,8 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void ApplyScript_SkipsForeignExecutablesThatWereNotInstalled()
     {
-        var work = NewTempDir();
-        var install = NewTempDir();
+        var work = TestEnv.NewTempDir();
+        var install = TestEnv.NewTempDir();
         try
         {
             // 界面版目录只有 Tongtu.exe；更新包是三形态共用的，全量复制会塞进
@@ -144,8 +137,8 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void ApplyScript_KeepsForeignExecutableThatAlreadyExists()
     {
-        var work = NewTempDir();
-        var install = NewTempDir();
+        var work = TestEnv.NewTempDir();
+        var install = TestEnv.NewTempDir();
         try
         {
             // 用户本来就装了 CLI 在一起，升级时就不能排除它，否则等于把人家文件「不更新」。
@@ -167,7 +160,7 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void Extract_RejectsZipSlipEntry()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         try
         {
             using var service = new UpdateService(Path.Combine(work, "update"));
@@ -193,7 +186,7 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void Extract_ClearsStaleStagingBeforeUnpacking()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         UpdateService? service = null;
         try
         {
@@ -235,7 +228,7 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public async Task Inspection_InternalTimeout_IsReportedInChineseNotRawCanceled()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         var hostsPath = Path.Combine(work, "hosts");
         File.WriteAllText(hostsPath, "127.0.0.1 localhost\r\n");
         try
@@ -261,7 +254,7 @@ public sealed class BranchC19_ApplyScriptTests
         }
         finally
         {
-            TryDeleteDir(work);
+            TestEnv.TryDelete(work);
         }
     }
 
@@ -270,7 +263,7 @@ public sealed class BranchC19_ApplyScriptTests
     [Fact]
     public void ApplyScript_KillsOnlyProcessFromSameInstallDirectory()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         try
         {
             var install = Path.Combine(work, "install");
@@ -300,14 +293,14 @@ public sealed class BranchC19_ApplyScriptTests
         }
         finally
         {
-            TryDeleteDir(work);
+            TestEnv.TryDelete(work);
         }
     }
 
     [Fact]
     public void ApplyScript_QuotesInstallPathWithSpaceAndApostrophe()
     {
-        var work = NewTempDir();
+        var work = TestEnv.NewTempDir();
         try
         {
             var install = Path.Combine(work, "Program Files", "O'Brien 通途");
@@ -328,21 +321,8 @@ public sealed class BranchC19_ApplyScriptTests
         }
         finally
         {
-            TryDeleteDir(work);
+            TestEnv.TryDelete(work);
         }
     }
 
-    private static void TryDeleteDir(string dir)
-    {
-        try
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
 }

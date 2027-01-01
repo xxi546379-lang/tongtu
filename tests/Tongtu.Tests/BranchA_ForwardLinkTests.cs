@@ -18,15 +18,6 @@ namespace Tongtu.Tests;
 [Collection("HostTrafficLedger")]
 public sealed class BranchA_ForwardLinkTests
 {
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
-    }
-
     /// <summary>
     /// 等到账本记够字节再断言：记账发生在 WriteAsync 返回之后（先写后计，写失败不计），
     /// 客户端读到字节时计数器可能还没自增，并行用例挤占线程池时尤其明显。
@@ -98,7 +89,7 @@ public sealed class BranchA_ForwardLinkTests
             EnableGitProxy = false,
             SshTargetHost = "127.0.0.1",
             SshTargetPort = upstreamPort,
-            SshPort = FreePort(),
+            SshPort = TestEnv.FreePort(),
             // CI 2 核 runner 上并行用例会挤占线程与端口，3 秒容易超时导致对端被断开。
             ConnectTimeoutMs = 15000,
         };
@@ -143,4 +134,3 @@ public sealed class BranchA_ForwardLinkTests
         await acceptTask;
     }
 }
-

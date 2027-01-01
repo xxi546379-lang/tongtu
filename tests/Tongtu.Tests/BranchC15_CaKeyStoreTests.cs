@@ -12,9 +12,6 @@ namespace Tongtu.Tests;
 /// </summary>
 public class BranchC15_CaKeyStoreTests
 {
-    private static string NewTempDir() =>
-        Path.Combine(Path.GetTempPath(), "tongtu-branchc15-" + Guid.NewGuid().ToString("N"));
-
     private static X509Certificate2 NewCa(string cn = "CN=Tongtu Test CA")
     {
         using var rsa = RSA.Create(2048);
@@ -84,7 +81,7 @@ public class BranchC15_CaKeyStoreTests
     [Fact]
     public void SaveLoad_KeepsThumbprint_AndFileIsProtected()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -111,7 +108,7 @@ public class BranchC15_CaKeyStoreTests
     [Fact]
     public void MigratePlaintext_EncryptsLegacyFile()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -149,7 +146,7 @@ public class BranchC15_CaKeyStoreTests
     [Fact]
     public void MigratePlaintext_CorruptFile_IsLeftUntouched()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -169,14 +166,14 @@ public class BranchC15_CaKeyStoreTests
     [Fact]
     public void MigratePlaintext_MissingFile_ReturnsFalse()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Assert.False(CaKeyStore.MigratePlaintext(Path.Combine(dir, "nope.pfx")));
     }
 
     [Fact]
     public void CertService_WritesProtectedPfx_AndReloadsSameCa()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -215,7 +212,7 @@ public class BranchC15_CaKeyStoreTests
     [Fact]
     public void RestrictFile_DoesNotBreakReadability()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -239,7 +236,7 @@ public class BranchC15_CaKeyStoreTests
     [Fact]
     public void RestrictDirectory_DoesNotBlockChildCreation()
     {
-        var dir = NewTempDir();
+        var dir = TestEnv.NewTempDir();
         Directory.CreateDirectory(dir);
         try
         {
@@ -260,7 +257,6 @@ public class BranchC15_CaKeyStoreTests
         Assert.False(FileSystemHardening.RestrictFile(Path.Combine(Path.GetTempPath(), "tongtu-absent-" + Guid.NewGuid().ToString("N") + ".pfx")));
     }
 }
-
 
 
 
