@@ -1,3 +1,16 @@
+## 0.0.0.34
+Unix 交付包补上图形界面（0.0.0.33 及更早的 Linux / macOS 包里只有 CLI）：
+- `scripts/pack-unix.ps1` 现在先 publish `Tongtu.App`（产物名 `Tongtu`）再 publish `Tongtu.Cli`，四个 RID 的包里
+  同时有界面与命令行。界面与 Windows 是同一套 `App.axaml` / `MainWindow.axaml`，没有为 Unix 另写 UI；
+  Avalonia 的 X11 / macOS 后端本来就在 `Avalonia.Desktop` 里，`Tongtu.App.csproj` 一处不用改。
+- `run.sh` 补图形界面入口与依赖提示：缺 `libx11-6 / libice6 / libsm6 / fonts-noto-cjk` 时报什么、怎么装；
+  macOS 补 `xattr -d com.apple.quarantine` 放行命令。
+- 体积：linux-x64 40.9 MB → 91.3 MB、osx-arm64 39.5 MB → 82.7 MB（多一个 50 MB 左右的自包含界面可执行）。
+- 实测：Ubuntu 22.04 + Xvfb 起 `./Tongtu`，侧栏 / 加速面板 / 域名表 / 运行状态 / 引导弹窗与中文渲染全部正常，
+  版本号显示 `v0.0.0.34 测试版`（截图 `测试/截图/ui-0034-linux-home.png`）。
+- macOS 侧仅编译通过（本机无 Mac 真机），渲染与交互以 Linux / Windows 实测为准。
+- `docs/linux-quickstart.md`、`docs/macos-quickstart.md` 同步改写，不再声称「只有 CLI」。
+
 ## 0.0.0.33
 第二轮代码压缩（只删重复与死配置，不改任何对外行为）：
 - 删掉常驻进程里重复的 `PortInspector`（120 行）：它和 Core 的 `PortGuard` 做的是同一件事

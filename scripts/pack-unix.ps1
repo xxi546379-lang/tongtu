@@ -1,5 +1,5 @@
-﻿# 打包 Linux / macOS CLI 交付包：自包含单文件 CLI + 默认配置 + 法务文件，输出 dist\tongtu-<版本>-<rid>.zip
-# 只打 CLI：界面（Avalonia）目前只落了 Windows 宿主，跨平台界面还没有。
+﻿# 打包 Linux / macOS 交付包：图形界面 + 命令行两个自包含单文件 + 默认配置 + 法务文件，输出 dist\tongtu-<版本>-<rid>.zip
+# 界面与 Windows 是同一套 XAML（App.axaml / MainWindow.axaml），Avalonia 自带 X11 与 macOS 后端，不需要另写界面。
 [CmdletBinding()]
 param(
     [string]$Version,
@@ -20,21 +20,25 @@ foreach ($rid in $Rids) {
     Remove-Item -LiteralPath $pkg -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $stage, $pkg | Out-Null
 
-    & dotnet publish (Join-Path $root "src\Tongtu.Cli\Tongtu.Cli.csproj") -c Release -r $rid --self-contained `
+    # 1) 图形界面（产物名 Tongtu，没有扩展名）
+    $appOut = Join-Path $stage "app"
+    & dotnet publish (Join-Path $root "src\Tongtu.App\Tongtu.App.csproj") -c Release -r $rid --self-contained `
         -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-        -o $stage -v q --nologo
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "publish 失败，跳过：$rid"
-        continue
+        -o $appOut -v q --nologo
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $appOut "Tongtu"))) {
+        Copy-Item -LiteralPath (Join-Path $appOut "Tongtu") -Destination (Join-Path $pkg "Tongtu") -Force
+    }
+    else {
+        Write-Warning "界面 publish 失败，本次只出命令行包：$rid"
     }
 
-    # 注意：产物名是 `Tongtu.Cli`（没有扩展名，Path.GetExtension 会把它当成 `.Cli`），
-    # 所以按确切文件名拷贝，不要用 *.Cli* 这类后缀过滤——第一版就是这么漏掉可执行文件的。
-    foreach ($name in @("Tongtu.Cli", "Tongtu.Cli.exe")) {
-        $src = Join-Path $stage $name
-        if (Test-Path -LiteralPath $src) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $pkg $name) -Force
-        }
+    # 2) 命令行（产物名 Tongtu.Cli，同样没有扩展名；不要用 *.Cli* 过滤，Path.GetExtension 会把它当 .Cli）
+    $cliOut = Join-Path $stage "cli"
+    & dotnet publish (Join-Path $root "src\Tongtu.Cli\Tongtu.Cli.csproj") -c Release -r $rid --self-contained `
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+        -o $cliOut -v q --nologo
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $cliOut "Tongtu.Cli"))) {
+        Copy-Item -LiteralPath (Join-Path $cliOut "Tongtu.Cli") -Destination (Join-Path $pkg "Tongtu.Cli") -Force
     }
 
     if (-not (Test-Path -LiteralPath (Join-Path $pkg "Tongtu.Cli"))) {
@@ -48,8 +52,12 @@ foreach ($rid in $Rids) {
     # zip 里保留可执行权限靠解压端自己 chmod；附一份一键脚本免得用户去查
     @"
 #!/bin/sh
-# 解压后执行：chmod +x Tongtu.Cli && ./Tongtu.Cli --selftest
-chmod +x ./Tongtu.Cli 2>/dev/null || true
+# 图形界面：./Tongtu            命令行：./Tongtu.Cli --version
+# Linux 缺 X11 库时（报 libX11.so / libice.so / libSM.so 找不到）：
+#   Debian/Ubuntu: sudo apt install -y libx11-6 libice6 libsm6 fontconfig fonts-noto-cjk
+#   Fedora:        sudo dnf install -y libX11 libICE libSM fontconfig google-noto-sans-cjk-fonts
+# macOS 若提示「无法验证开发者」：xattr -d com.apple.quarantine ./Tongtu
+chmod +x ./Tongtu ./Tongtu.Cli 2>/dev/null || true
 ./Tongtu.Cli --version
 "@ | Set-Content -LiteralPath (Join-Path $pkg "run.sh") -Encoding utf8 -NoNewline
 

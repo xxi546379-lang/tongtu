@@ -1,23 +1,35 @@
-# macOS 使用说明（命令行）
+# macOS 使用说明
 
-macOS 目前**只有 CLI 形态**，没有托盘 / 界面版。代理、hosts、证书这些能力都有，但安装证书要靠命令行完成。
+> 通途（Tongtu）在 macOS 上提供 **图形界面 + 命令行** 两种形态，同一个包里都有。
+> 界面与 Windows 是同一套 Avalonia 界面；macOS 侧用 Avalonia 原生后端，没有另写一套 UI。
 
-## 1. 前置条件
+macOS 侧目前是**仅编译验证**（本机没有 Mac 真机），渲染与交互以 Linux / Windows 实测为准。
 
-- .NET 8 运行时（`brew install dotnet`，或从 dotnet.microsoft.com 下 arm64 / x64 对应包）。
-- `sudo` 权限只在「写 /etc/hosts」「装根证书」时用到。
+## 1. 取包
 
-## 2. 取包
-
-从 Release 下 `tongtu-<版本>-osx-<arch>.zip` 解压；或者自己打：
+从 Release 下 `tongtu-<版本>-osx-arm64.zip`（Apple Silicon）或 `-osx-x64.zip`（Intel），解压后：
 
 ```bash
-dotnet publish src/Tongtu.Cli/Tongtu.Cli.csproj -c Release -r osx-arm64 --self-contained true -o out/osx-arm64
+chmod +x ./Tongtu ./Tongtu.Cli
+xattr -d com.apple.quarantine ./Tongtu ./Tongtu.Cli   # 未签名包首次运行要放行
+./Tongtu          # 图形界面
 ```
+
+或者自己打：
+
+```bash
+pwsh scripts/pack-unix.ps1 -Rids osx-arm64
+```
+
+## 2. 图形界面
+
+首启弹四步引导，可「跳过引导」。测速、写 / 还原 hosts、导出 PAC、CONNECT / SOCKS5、流量与日志都在界面里。
+
+**差异**：macOS 上没有「提权」入口；写 `/etc/hosts`、装根证书需要 `sudo`，直接 `sudo ./Tongtu` 启动即可。
 
 ## 3. 数据目录
 
-`~/.local/share/Tongtu`（遵循 XDG，`XDG_DATA_HOME` 可覆盖）。可用 `TONGTU_HOME` 整体改名。
+`~/.local/share/Tongtu`（遵循 XDG，`XDG_DATA_HOME` 可覆盖），可用 `TONGTU_HOME` 整体改名。
 
 - 配置：`config.json`
 - 根证书：`cacert/tongtu-root-ca.cer`
@@ -63,14 +75,16 @@ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keyc
 
 | 能力 | Windows | macOS |
 |---|---|---|
-| 界面 / 托盘 / 开机自启 | 有 | 无（仅 CLI） |
-| 写 / 还原 hosts | 界面按钮 + 提权 | `sudo --apply-hosts`，刷新 DNS 用 `dscacheutil` |
+| 图形界面 | 有 | 有（同一套界面，未经 Mac 真机验证） |
+| 托盘 / 开机自启 | 有 | 无 |
+| 写 / 还原 hosts | 界面按钮 + 提权 | 界面按钮或 `sudo --apply-hosts`，刷新 DNS 用 `dscacheutil` |
 | 装根证书 | 界面「安装证书」自动装 | 需手动执行 `security add-trusted-cert`（CLI 会打印命令） |
 | CONNECT / SOCKS5 代理 | 有 | 有，端口同 Windows（38457 / 38456） |
 | 本地 DNS（127.0.0.1:53） | 有 | 未实现，用 `--resolve` 或 PAC 代替 |
 
 ## 7. 已知限制
 
-- 关掉终端即停止，没有守护进程与开机自启。
-- 不做 TUN / 全局透明代理（与 Windows 版口径一致：定位是加速与本地代理，不是 VPN）。
+- 没有守护进程与开机自启（与 Linux 一致）。
+- 不做 TUN / 全局透明代理（定位是加速与本地代理，不是 VPN）。
 - 上游证书的吊销状态探测依赖网络，离线时按「未检查」处理，不阻断连接。
+- 包未做 codesign / notarize，首次运行需 `xattr -d com.apple.quarantine`。

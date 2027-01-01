@@ -1,6 +1,6 @@
 # 通途 Tongtu
 
-> 当前构建版本：`0.0.0.33 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
+> 当前构建版本：`0.0.0.34 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
 
 GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、本地证书签发与多端口转发，改善 GitHub 及其相关域名的连接稳定性；附带域名测速巡检、连接与故障日志、崩溃留痕能力。
 
@@ -133,6 +133,9 @@ pwsh scripts/build-release.ps1
 ## 发布产物
 
 两套方案，均由 `scripts/build-release.ps1` 生成到 `dist/`，再由 `scripts/upload-release.ps1` 挂载到 Release；本体为自包含单文件，目标机器无需安装 .NET 运行时。
+
+> 自 `0.0.0.34` 起，Unix 交付包（`tongtu-<版本>-<rid>.zip`，由 `scripts/pack-unix.ps1` 产出）**同时包含图形界面与 CLI**：`Tongtu` 是界面（与 Windows 同一套 Avalonia XAML），`Tongtu.Cli` 是命令行。`0.0.0.33` 及更早的 Unix 包只有 CLI。
+> 下表中 `tongtu-cli-*` 是 `build-release.ps1` 的另一条链路（CI 分架构 CLI 载荷），与本节的跨平台界面包不要混淆。
 
 ### 方案 A：分 RID 精简包（推荐）
 

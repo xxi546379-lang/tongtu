@@ -1,56 +1,68 @@
 # Tongtu Linux 快速使用说明
 
-> 通途（Tongtu）在 Linux 上目前以 **命令行（CLI）** 方式运行。  
-> GUI（Avalonia 界面）目前主要面向 Windows；Linux / macOS 下请使用 CLI。
+> 通途（Tongtu）在 Linux 上提供 **图形界面 + 命令行** 两种形态，同一个包里都有。
+> 界面与 Windows 是同一套 Avalonia 界面（`App.axaml` / `MainWindow.axaml`），不是另做的 Linux 版。
+
+已在 Ubuntu 22.04（X11，Xvfb 虚拟屏）实测启动并截图核对：侧栏、加速面板、域名表、运行状态、引导弹窗、中文渲染全部正常。
 
 ## 环境要求
 
-- Linux（已在 Ubuntu 24.04 验证）
-- .NET 8 SDK 或运行时
-
-安装 .NET 8（Ubuntu 示例）：
-
-```bash
-# 按微软官方文档添加源后
-sudo apt update
-sudo apt install -y dotnet-sdk-8.0
-```
-
-## 获取与编译
+- 桌面环境（X11；Wayland 下走 XWayland 也可启动）。
+- 自包含单文件，**不需要**预先安装 .NET 运行时。
+- 缺 X11 库时（报 `libX11.so` / `libice.so` / `libSM.so` 找不到）：
 
 ```bash
-git clone https://github.com/xxi546379-lang/tongtu.git
-cd tongtu
-dotnet build src/Tongtu.Cli -c Release
+# Debian / Ubuntu
+sudo apt install -y libx11-6 libice6 libsm6 fontconfig fonts-noto-cjk
+# Fedora
+sudo dnf install -y libX11 libICE libSM fontconfig google-noto-sans-cjk-fonts
 ```
 
-可执行文件一般在：
+`fonts-noto-cjk` 不装的话，界面能开但中文会变方块。
 
-`src/Tongtu.Cli/bin/Release/net8.0/`
+## 取包
 
-## 常用命令
+从 Release 下 `tongtu-<版本>-linux-<arch>.zip`（x64 / arm64），解压后：
 
 ```bash
-# 查看版本
-./tongtu-cli --version
-
-# 帮助
-./tongtu-cli --help
-
-# 自检（建议先跑）
-./tongtu-cli --selftest
-
-# 启动代理服务
-./tongtu-cli --serve
+chmod +x ./Tongtu ./Tongtu.Cli
+./Tongtu          # 图形界面
 ```
 
-## 说明
+或者自己打：
 
-- CLI 核心代理逻辑（SNI、DoH、hosts、CONNECT 等）在 Linux 上可正常运行。
-- 系统 hosts 修改、系统代理设置等需要管理员权限时，请使用 `sudo`（按你的发行版习惯操作）。
-- 当前没有独立 Linux GUI 安装包；需要图形界面时请在 Windows 使用官方 GUI，或等待后续跨平台 UI 打包。
+```bash
+pwsh scripts/pack-unix.ps1 -Rids linux-x64
+```
+
+## 图形界面
+
+```bash
+./Tongtu
+```
+
+首启会弹四步引导（「通途做什么」→ 测速 → 写 hosts → 装证书），「跳过引导」可直接关闭。
+界面里能做的事与 Windows 版一致：一键测速、写 / 还原 hosts、导出 PAC、开 CONNECT / SOCKS5、看流量与日志。
+
+**差异**：Linux 上没有「提权」入口（界面里按 `OperatingSystem.IsWindows()` 隐藏）；需要 root 的操作（写 `/etc/hosts`、装根证书）用 `sudo ./Tongtu` 启动，或改用下面的 CLI 命令。
+
+## 命令行
+
+```bash
+./Tongtu.Cli --version                  # 版本
+./Tongtu.Cli --selftest                 # 自检（端口、证书、网络）
+./Tongtu.Cli --resolve gist.github.com  # 走 DoH 解析候选 IP
+./Tongtu.Cli --inspect                  # 当前实际生效情况
+./Tongtu.Cli --serve                    # 起反向代理 + CONNECT/SOCKS5（前台）
+./Tongtu.Cli --pac ~/tongtu.pac         # 导出 PAC
+sudo ./Tongtu.Cli --apply-hosts         # 写 /etc/hosts
+sudo ./Tongtu.Cli --restore-hosts       # 还原
+```
+
+## 数据目录
+
+`~/.local/share/Tongtu`（XDG，可用 `TONGTU_HOME` 覆盖）：`config.json`、`cacert/`、`logs/run-<日期>.log`。
 
 ## 问题反馈
 
-请到仓库 Issues 提交：  
 https://github.com/xxi546379-lang/tongtu/issues
