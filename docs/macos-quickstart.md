@@ -32,7 +32,8 @@ pwsh scripts/pack-unix.ps1 -Rids osx-arm64
 `~/.local/share/Tongtu`（遵循 XDG，`XDG_DATA_HOME` 可覆盖），可用 `TONGTU_HOME` 整体改名。
 
 - 配置：`config.json`
-- 根证书：`cacert/tongtu-root-ca.cer`
+- 根证书：`cacert/tongtu-root-ca.pem`（同一份证书的 PEM 文本，`security` / `curl --cacert` / openssl 都用它；
+  `tongtu-root-ca.cer` 是 DER 二进制，供 Windows 侧 certutil 与双击安装用）
 - 日志：`logs/run-<日期>.log`
 
 ## 4. 常用命令
@@ -57,7 +58,7 @@ sudo ./Tongtu.Cli --restore-hosts   # 还原
 
 ```bash
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \
-  ~/.local/share/Tongtu/cacert/tongtu-root-ca.cer
+  ~/.local/share/Tongtu/cacert/tongtu-root-ca.pem
 ```
 
 不需要 https 解密就别装：只用代理（`--serve`）时拿的是真证书。

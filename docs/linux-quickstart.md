@@ -63,6 +63,23 @@ sudo ./Tongtu.Cli --restore-hosts       # 还原
 
 `~/.local/share/Tongtu`（XDG，可用 `TONGTU_HOME` 覆盖）：`config.json`、`cacert/`、`logs/run-<日期>.log`。
 
+根证书有两种写法，用途不同（都在 `cacert/` 下）：
+
+| 文件 | 格式 | 给谁用 |
+|---|---|---|
+| `tongtu-root-ca.pem` | PEM 文本 | `curl --cacert`、openssl、`update-ca-certificates`、Java/Node 等 |
+| `tongtu-root-ca.cer` | DER 二进制 | Windows 侧 certutil / 双击安装，Linux 上一般用不到 |
+
+装进系统信任库（让浏览器与命令行都认）：
+
+```bash
+sudo cp ~/.local/share/Tongtu/cacert/tongtu-root-ca.pem /usr/local/share/ca-certificates/tongtu.crt
+sudo update-ca-certificates
+```
+
+只想让某条 curl 命令认（不装系统）：`curl --cacert ~/.local/share/Tongtu/cacert/tongtu-root-ca.pem ...`。
+指 `.cer` 会报 `did not add any certificates from CA file`，那是格式不对，不是证书坏了。
+
 ## 问题反馈
 
 https://github.com/xxi546379-lang/tongtu/issues

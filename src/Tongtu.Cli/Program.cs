@@ -8,6 +8,8 @@ using Tongtu.Core.Bundle;
 using Tongtu.Core.DomainResolve;
 
 Console.OutputEncoding = Encoding.UTF8;
+// 控制台代码页不是 UTF-8 时（典型 cmd 窗口），先提示一句，免得中文乱码被当成程序故障。
+ConsoleEncodingHint.WriteIfLegacyCodePage();
 
 // 运行期未处理异常 / 未观测任务异常兜底：必须在 runtime 构造之前挂上，
 // 钩子内只读 runtime 引用，未就绪时直接写 fault 文件兜底，且自身不再抛异常（与常驻版/界面版同口径）。
@@ -109,7 +111,33 @@ if (args.Contains("--runtime-id"))
     return 0;
 }
 
-var options = ConfigLoader.Load(GetValue(args, "--config"));
+// 显式 --config 必须当场确认可用：旧逻辑在文件不存在/JSON 写坏时静默回落到内置默认值，
+// 用户以为正在跑自己那份配置（自定义端口、接管域名全都没生效），排查时完全看不出来。
+// 文件不存在多半是路径打错，直接拒绝运行；文件损坏仍允许回默认值（不覆盖用户文件），
+// 但必须把「正在用默认值」这件事说到 stderr 上，且不污染 stdout（--pac 等要重定向取内容）。
+var configArg = GetValue(args, "--config");
+if (configArg is not null)
+{
+    if (string.IsNullOrWhiteSpace(configArg))
+    {
+        Console.WriteLine("参数 --config 取值不能为空。用 --help 查看用法。");
+        return 2;
+    }
+
+    if (!File.Exists(configArg))
+    {
+        Console.WriteLine($"配置文件不存在：{configArg}。用 --help 查看用法。");
+        return 2;
+    }
+}
+
+var options = ConfigLoader.Load(configArg);
+
+if (configArg is not null
+    && !string.Equals(options.LoadedFrom, configArg, StringComparison.OrdinalIgnoreCase))
+{
+    Console.Error.WriteLine($"警告：配置文件 {configArg} 解析失败，本次改用内置默认值运行；原文件未被改写，请检查 JSON 语法。");
+}
 
 // 参数先做范围校验再覆盖：ConfigLoader 的钳制只作用于配置文件，
 // 「--http-port 70000」这类取值会绕过钳制一路走到绑定阶段才抛 SocketException，
@@ -500,8 +528,8 @@ if (args.Contains("--clean-certs"))
     {
         var removed = runtime.Certs.PurgeStaleStoreCertificates();
         Console.WriteLine(removed > 0
-            ? $"已清理 {removed} 张历史中间证书（保留当前在用的那套）"
-            : "没有需要清理的历史中间证书");
+            ? $"已清理 {removed} 张历史证书（根 CA 与中间 CA，保留当前在用的那套）"
+            : "没有需要清理的历史证书（根 CA 与中间 CA 都只有当前这套）");
         return 0;
     }
     catch (Exception ex)
@@ -774,14 +802,14 @@ static void PrintHelp()
           tongtu-cli --apply-hosts              写入 hosts（需管理员/root）
           tongtu-cli --restore-hosts            还原 hosts
           tongtu-cli --install-ca               安装自签 CA 到当前用户信任区
-          tongtu-cli --clean-certs              清理信任区里本项目的历史中间证书
+          tongtu-cli --clean-certs              清理信任区里本项目的历史 CA（根 + 中间，保留当前这套）
           tongtu-cli --resolve <域名>           三路解析对比（DoH / 传统 DNS / 系统 DNS）
           tongtu-cli --check-update [url]       检查更新清单，可加 --download-update 下载校验
           tongtu-cli --pac [path]               生成 PAC 自动代理脚本（不写路径则打印到标准输出）
           tongtu-cli --runtime-id               输出运行时标识
 
         可选参数：
-          --config <path>           指定配置文件
+          --config <path>           指定配置文件（必须是已存在的文件；写坏时改用默认值并告警）
           --http-port <port>        覆盖 HTTP 监听端口（默认 80）
           --https-port <port>       覆盖 HTTPS 监听端口（默认 443）
           --ssh-port <port>         覆盖 SSH 监听端口（默认 22）

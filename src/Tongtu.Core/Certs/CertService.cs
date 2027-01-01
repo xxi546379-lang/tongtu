@@ -74,6 +74,14 @@ public sealed class CertService : IDisposable
 
     public string CaCertPath { get; }
 
+    /// <summary>
+    /// 根 CA 的 PEM 副本。.cer 是 DER，curl --cacert、部分 Java/Node 客户端只认 PEM，
+    /// 直接指向 .cer 会报 "did not add any certificates from CA file"，用户照着文档做必然失败。
+    /// 两份并存：Windows 侧沿用 .cer（certutil / X509Certificate2 都认），
+    /// 安装指引与非 Windows 文档统一指 .pem。
+    /// </summary>
+    public string CaCertPemPath { get; }
+
     public string CaPfxPath { get; }
 
     public string IntermediateCertPath { get; }
@@ -113,6 +121,7 @@ public sealed class CertService : IDisposable
         FileSystemHardening.RestrictDirectory(certDir);
         CaPfxPath = Path.Combine(certDir, "tongtu-root-ca.pfx");
         CaCertPath = Path.Combine(certDir, "tongtu-root-ca.cer");
+        CaCertPemPath = Path.Combine(certDir, "tongtu-root-ca.pem");
         IntermediatePfxPath = Path.Combine(certDir, "tongtu-intermediate-ca.pfx");
         IntermediateCertPath = Path.Combine(certDir, "tongtu-intermediate-ca.cer");
 
@@ -171,8 +180,9 @@ public sealed class CertService : IDisposable
     }
 
     /// <summary>
-    /// 手动清理信任区里本项目的历史证书（不避让其他实例），只处理可直接写入的中间 CA 存储。
+    /// 手动清理信任区里本项目的历史证书（不避让其他实例），中间 CA 与根 CA 都清。
     /// 用于历史残留已经堆起来、又因为「其他实例在运行」而一直被自净跳过的情况。
+    /// 只清「同名但不是当前在用」的证书：当前这套的指纹始终保留，删了就当场失联。
     /// </summary>
     public int PurgeStaleStoreCertificates()
     {
@@ -183,11 +193,15 @@ public sealed class CertService : IDisposable
             var removed = CertStoreCleaner.CleanIntermediateStore(log, keepRoot, keepIntermediate);
             // 机器级存储里的历史证书当前用户删不掉，提权时才处理（安装器早期版本会写进去）
             removed += CertStoreCleaner.CleanMachineIntermediateStore(log, keepRoot, keepIntermediate);
+            // 根存储同样要清：每换一次数据目录就多一张同名根 CA，攒下来既多攻击面，
+            // 也会让链构建选错签发者。此前只清中间 CA，用户点「清理证书」后
+            // 信任区里那几张同名根证书一张都没少，等于功能缺失。
+            removed += CertStoreCleaner.CleanRootStore(log, keepRoot, keepIntermediate);
             return removed;
         }
         catch (Exception ex)
         {
-            log.Warn($"清理历史中间证书失败：{ex.Message}");
+            log.Warn($"清理历史证书失败：{ex.Message}");
             return 0;
         }
     }
@@ -537,9 +551,9 @@ public sealed class CertService : IDisposable
             {
                 return CreateRootCa();
             }
-            if (!File.Exists(CaCertPath))
+            if (!File.Exists(CaCertPath) || !File.Exists(CaCertPemPath))
             {
-                File.WriteAllBytes(CaCertPath, existing.Export(X509ContentType.Cert));
+                WriteRootCertFiles(existing);
             }
 
             log.Info($"已加载根 CA 证书：{CaCertPath}");
@@ -594,10 +608,28 @@ public sealed class CertService : IDisposable
         WarnStaleRootCert(certificate);
         // 私钥经 DPAPI 加密后落盘，不再写明文 pfx。
         CaKeyStore.Save(CaPfxPath, certificate);
-        File.WriteAllBytes(CaCertPath, certificate.Export(X509ContentType.Cert));
+        WriteRootCertFiles(certificate);
         log.Info($"已生成根 CA 证书：{CaCertPath}");
 
         return CaKeyStore.Load(CaPfxPath);
+    }
+
+    /// <summary>
+    /// 根 CA 的双格式落盘：.cer（DER，给 Windows certutil / X509Certificate2 与既有文档用）
+    /// 加 .pem（给 curl --cacert / openssl / update-ca-certificates / macOS security 用）。
+    /// PEM 写不进去不能阻断启动，但必须留日志，否则用户拿到一份命令行工具读不了的证书却不知道原因。
+    /// </summary>
+    private void WriteRootCertFiles(X509Certificate2 certificate)
+    {
+        File.WriteAllBytes(CaCertPath, certificate.Export(X509ContentType.Cert));
+        try
+        {
+            File.WriteAllText(CaCertPemPath, new string(PemEncoding.Write("CERTIFICATE", certificate.RawData)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            log.Warn($"根 CA 的 PEM 副本写入失败（{ex.GetType().Name}），命令行工具请改用 .cer 或手工转换");
+        }
     }
 
     private X509Certificate2 LoadOrCreateIntermediateCore()
@@ -801,10 +833,10 @@ public sealed class CertService : IDisposable
 
         if (OperatingSystem.IsMacOS())
         {
-            return $"请手动执行：sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{CaCertPath}\"";
+            return $"请手动执行：sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{CaCertPemPath}\"";
         }
 
-        return $"请手动执行：sudo cp \"{CaCertPath}\" /usr/local/share/ca-certificates/tongtu.crt && sudo update-ca-certificates";
+        return $"请手动执行：sudo cp \"{CaCertPemPath}\" /usr/local/share/ca-certificates/tongtu.crt && sudo update-ca-certificates";
     }
 
     /// <summary>根 CA 已进信任区后，再按指纹清掉同名的历史根。</summary>

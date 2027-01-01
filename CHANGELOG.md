@@ -1,3 +1,31 @@
+## 0.0.0.35
+全项目回归测试后修掉的四个缺陷（都是「看着像正常，实际功能没生效」那一类）：
+
+- **`--config` 指向不存在的文件时会静默用默认配置**：旧逻辑只认路径、不认文件是否存在，
+  路径打错（或大小写错、盘符错）时程序照常起，用户以为自定义端口 / 接管域名在生效，其实全是默认值。
+  现在文件不存在直接报错退出（`exit 2`，提示「配置文件不存在：<路径>」）；文件存在但 JSON 写坏时
+  仍允许回落到默认值（**不覆盖用户文件**），但会往 stderr 打一行明确告警，不再无声无息。
+- **`--clean-certs` 清不掉历史根证书**：该命令此前只清理中间 CA 存储（`CurrentUser\CA` 与机器级 CA），
+  根存储（`CurrentUser\Root`）一张都不动。实测本机信任区已经堆了 3 张同名 `CN=Tongtu Root CA`，
+  点「清理证书」后仍是 3 张。现在同一条命令把根存储里**非当前在用**的证书一并清掉，
+  实测清掉 2 张历史根 + 10 张历史中间 CA，当前这套（指纹 `B9CE2F85…`）保留，HTTPS 不受影响。
+- **非 Windows 导出的根 CA 是 DER，命令行工具读不了**：`cacert/tongtu-root-ca.cer` 一直是
+  `X509ContentType.Cert`（DER 二进制），而 Linux 启动提示与 quickstart 都让用户拿它去
+  `update-ca-certificates` / `curl --cacert`。`curl --cacert <DER>` 会直接报
+  `error setting certificate file`、`did not add any certificates from CA file` 并中断请求，
+  用户只会看到「加速把 HTTPS 弄坏了」。现在**同时**导出 `tongtu-root-ca.pem`（同一张证书的 PEM 文本），
+  安装指引、`docs/linux-quickstart.md`、`docs/macos-quickstart.md` 统一指向 `.pem`；
+  Windows 侧继续用 `.cer`（certutil / 双击安装 / X509Certificate2 都认）。
+- **cmd / PowerShell 5.1 里 CLI 中文全乱码**：程序输出 UTF-8，而这两个宿主按控制台代码页（简体中文 936）
+  解码子进程输出，于是「写入 hosts」显示成「鍐欏叆 hosts」。`InvariantGlobalization` 下拿不到 GBK 编码器，
+  改不了输出编码（且管道 / 重定向仍该保持 UTF-8），改为在代码页不是 65001 时用纯 ASCII 提示一句
+  `chcp 65001`，走 stderr，不污染 `--pac` 之类要重定向取内容的输出。
+
+回归与验证：`dotnet build` 0 警告 0 错误，单元测试 **1131/1131 通过**；Linux（Ubuntu 22.04 + Xvfb）
+实机跑通 `--version / --runtime-id / --selftest / --resolve / --pac / --serve`（四端口监听、
+MITM 反向代理 302、CONNECT 隧道 302 0.53 s、SSH 转发监听、巡检 8/10），`--profile-*` 与
+`--check-update` 在 Windows 侧全流程通过。
+
 ## 0.0.0.34
 Unix 交付包补上图形界面（0.0.0.33 及更早的 Linux / macOS 包里只有 CLI）：
 - `scripts/pack-unix.ps1` 现在先 publish `Tongtu.App`（产物名 `Tongtu`）再 publish `Tongtu.Cli`，四个 RID 的包里
