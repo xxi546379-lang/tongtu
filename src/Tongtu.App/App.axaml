@@ -13,13 +13,15 @@
       <ResourceDictionary.ThemeDictionaries>
 
         <ResourceDictionary x:Key="Dark">
-          <SolidColorBrush x:Key="Bg" Color="#101318" />
-          <SolidColorBrush x:Key="Sidebar" Color="#0B0E12" />
-          <SolidColorBrush x:Key="Card" Color="#181D24" />
-          <SolidColorBrush x:Key="Panel2" Color="#222932" />
-          <SolidColorBrush x:Key="Hover" Color="#20262F" />
+          <SolidColorBrush x:Key="Bg" Color="#0E1116" />
+          <SolidColorBrush x:Key="Sidebar" Color="#0A0D11" />
+          <SolidColorBrush x:Key="Card" Color="#171C23" />
+          <SolidColorBrush x:Key="Panel2" Color="#232A33" />
+          <!-- 卡片内的次级面板（链路块、代码块、步骤卡）：比 Panel2 更贴卡片底色，靠明度差而不是描边分层 -->
+          <SolidColorBrush x:Key="SurfaceHi" Color="#1E252D" />
+          <SolidColorBrush x:Key="Hover" Color="#242C36" />
           <!-- FB-353：发丝线按产品 register 收到 9% alpha，原来的 12% 在深底上偏硬 -->
-          <SolidColorBrush x:Key="BorderBrush" Color="#17FFFFFF" />
+          <SolidColorBrush x:Key="BorderBrush" Color="#1AFFFFFF" />
           <!-- 滚动条：默认 Fluent 深色轨道是亮白，压在卡片上比内容还显眼，收到 25%/40% 墨色 -->
           <SolidColorBrush x:Key="ScrollThumb" Color="#40A7B0BE" />
           <SolidColorBrush x:Key="ScrollThumbHover" Color="#66A7B0BE" />
@@ -28,11 +30,14 @@
           <!-- 深色不用黑影（压在染色底上发脏），层级交给明度：page 950 → card 900 → panel 800 -->
           <BoxShadows x:Key="CardShadow">0 0 0 0 #00000000</BoxShadows>
           <SolidColorBrush x:Key="Ink1" Color="#F2F5F9" />
-          <SolidColorBrush x:Key="Ink2" Color="#A7B0BE" />
+          <SolidColorBrush x:Key="Ink2" Color="#AEB7C4" />
           <!-- FB-347：Ink3 承 11px 副文本，原 #6E7787 在卡片上只有 3.75:1，低于 WCAG AA 4.5:1 -->
-          <SolidColorBrush x:Key="Ink3" Color="#8A94A6" />
+          <SolidColorBrush x:Key="Ink3" Color="#97A1B2" />
+          <!-- 四级墨色：只给「可见但不必读」的装饰性文字（分隔标签、序号），不承信息 -->
+          <SolidColorBrush x:Key="Ink4" Color="#6C7686" />
           <SolidColorBrush x:Key="ScoreArc" Color="#EAF0F7" />
           <SolidColorBrush x:Key="Accent" Color="#2FD3C5" />
+          <SolidColorBrush x:Key="AccentHover" Color="#46E4D6" />
           <SolidColorBrush x:Key="AccentSoft" Color="#2E2FD3C5" />
           <SolidColorBrush x:Key="OnAccent" Color="#07211E" />
           <SolidColorBrush x:Key="Up" Color="#3FCB86" />
@@ -52,11 +57,12 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="Bg" Color="#F6F7F9" />
+          <SolidColorBrush x:Key="Bg" Color="#F4F6F8" />
           <SolidColorBrush x:Key="Sidebar" Color="#FFFFFF" />
           <SolidColorBrush x:Key="Card" Color="#FFFFFF" />
-          <SolidColorBrush x:Key="Panel2" Color="#EEF0F3" />
-          <SolidColorBrush x:Key="Hover" Color="#F1F2F5" />
+          <SolidColorBrush x:Key="Panel2" Color="#EDF0F4" />
+          <SolidColorBrush x:Key="SurfaceHi" Color="#F7F9FB" />
+          <SolidColorBrush x:Key="Hover" Color="#EEF1F5" />
           <SolidColorBrush x:Key="BorderBrush" Color="#1A12161A" />
           <SolidColorBrush x:Key="ScrollThumb" Color="#40889096" />
           <SolidColorBrush x:Key="ScrollThumbHover" Color="#66889096" />
@@ -66,8 +72,10 @@
           <SolidColorBrush x:Key="Ink1" Color="#0F1319" />
           <SolidColorBrush x:Key="Ink2" Color="#48505C" />
           <SolidColorBrush x:Key="Ink3" Color="#5C6572" />
+          <SolidColorBrush x:Key="Ink4" Color="#8A93A0" />
           <SolidColorBrush x:Key="ScoreArc" Color="#1A2028" />
           <SolidColorBrush x:Key="Accent" Color="#0E8C82" />
+          <SolidColorBrush x:Key="AccentHover" Color="#0A7A71" />
           <SolidColorBrush x:Key="AccentSoft" Color="#2E0E8C82" />
           <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF" />
           <SolidColorBrush x:Key="Up" Color="#1E8A5F" />
@@ -92,11 +100,25 @@
   <Application.Styles>
     <FluentTheme />
 
-    <!-- 文字 -->
+    <!-- 文字：层级靠「字号断崖 + 字重 + 墨色三档」，不靠加粗行数
+         页面标题 20 / 卡片标题 15 / 正文 12.5 / 副文本 11 / 数值 28 等宽 —— 五档，跨档即跨语义 -->
     <Style Selector="TextBlock">
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
       <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI" />
       <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="TextBlock.page-title">
+      <Setter Property="FontSize" Value="20" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="LetterSpacing" Value="0.2" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
+    </Style>
+    <Style Selector="TextBlock.h2">
+      <Setter Property="FontSize" Value="15" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <!-- 中文字面本身方整，卡片标题补 0.3 字距，和紧排的正文拉开一档 -->
+      <Setter Property="LetterSpacing" Value="0.3" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
     </Style>
     <Style Selector="TextBlock.label">
       <Setter Property="FontSize" Value="11" />
@@ -107,15 +129,15 @@
       <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
     </Style>
     <Style Selector="TextBlock.muted">
-      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontSize" Value="12.5" />
       <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
     </Style>
     <Style Selector="TextBlock.weaker">
       <Setter Property="FontSize" Value="12" />
       <Setter Property="Foreground" Value="{DynamicResource Ink3}" />
     </Style>
-    <Style Selector="TextBlock.h2">
-      <Setter Property="FontSize" Value="15" />
+    <Style Selector="TextBlock.strong">
+      <Setter Property="FontSize" Value="13" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
     </Style>
@@ -137,7 +159,10 @@
     </Style>
     <Style Selector="TextBlock.value">
       <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
-      <Setter Property="FontSize" Value="24" />
+      <Setter Property="FontSize" Value="28" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <!-- 等宽数字默认排得松，收紧半像素后才像一个整块数字 -->
+      <Setter Property="LetterSpacing" Value="-0.6" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
     </Style>
     <Style Selector="TextBlock.value.ok">
@@ -238,17 +263,40 @@
       <Setter Property="CornerRadius" Value="999" />
       <Setter Property="Padding" Value="12,5" />
     </Style>
+    <!-- 小标签：只装「来源 / 次数 / 单位」这类一个词，不装句子 -->
+    <Style Selector="Border.tag">
+      <Setter Property="Background" Value="{DynamicResource Panel2}" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Padding" Value="6,1" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <!-- 代码/链路块：等宽内容贴一层更深的底，一眼看出「这是机器写的东西，不是句子」 -->
+    <Style Selector="Border.code-block">
+      <Setter Property="Background" Value="{DynamicResource SurfaceHi}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="10,8" />
+    </Style>
+    <!-- 键值行：label 左、值右，行间一条极淡分隔，七行堆在一起也不再糊成一块 -->
+    <Style Selector="Border.kvrow">
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+      <Setter Property="BorderThickness" Value="0,0,0,1" />
+      <Setter Property="Padding" Value="0,5" />
+    </Style>
 
     <!-- 按钮 -->
-    <!-- 按钮：MinHeight 对齐 Fluent 控件 32px，避免与输入框、下拉框基线不齐 -->
+    <!-- 按钮：MinHeight 对齐 Fluent 控件 32px，避免与输入框、下拉框基线不齐；
+         高度给到 34 是让「主/次」按钮在工具栏一排里有分量，不再像一行标签 -->
     <Style Selector="Button">
       <Setter Property="Background" Value="{DynamicResource Panel2}" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Foreground" Value="{DynamicResource Ink1}" />
       <Setter Property="CornerRadius" Value="8" />
-      <Setter Property="Padding" Value="14,6" />
-      <Setter Property="MinHeight" Value="32" />
+      <Setter Property="Padding" Value="15,7" />
+      <Setter Property="MinHeight" Value="34" />
       <Setter Property="FontSize" Value="13" />
       <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI" />
     </Style>
@@ -290,18 +338,29 @@
       <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="{DynamicResource Accent}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
-      <Setter Property="Opacity" Value="0.88" />
+      <Setter Property="Background" Value="{DynamicResource AccentHover}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentHover}" />
     </Style>
     <Style Selector="Button.primary:pressed /template/ ContentPresenter">
-      <Setter Property="Opacity" Value="0.78" />
+      <Setter Property="Background" Value="{DynamicResource Accent}" />
+      <Setter Property="Opacity" Value="0.92" />
     </Style>
 
     <Style Selector="Button.ghost">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
+    </Style>
+    <!-- 危险/中断类动作：同一个幽灵壳，只把字与描边换成警示色，不和「全量测速」抢同一个视觉重量 -->
+    <Style Selector="Button.danger">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Down}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Foreground" Value="{DynamicResource Down}" />
+    </Style>
+    <Style Selector="Button.danger:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource LogErrorBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Down}" />
     </Style>
 
     <Style Selector="Button.plain">
@@ -361,13 +420,24 @@
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="Padding" Value="0" />
-      <Setter Property="Height" Value="34" />
+      <Setter Property="Height" Value="36" />
       <Setter Property="HorizontalAlignment" Value="Stretch" />
       <Setter Property="HorizontalContentAlignment" Value="Stretch" />
       <Setter Property="CornerRadius" Value="6" />
     </Style>
     <Style Selector="Button.action:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="{DynamicResource Hover}" />
+    </Style>
+    <!-- 行首图标：和侧栏同一套线宽，hover 时跟着染品牌色，整行才像一个可点的入口 -->
+    <Style Selector="Button.action Path">
+      <Setter Property="Stroke" Value="{DynamicResource Ink3}" />
+      <Setter Property="StrokeThickness" Value="1.5" />
+      <Setter Property="StrokeLineCap" Value="Round" />
+      <Setter Property="StrokeJoin" Value="Round" />
+      <Setter Property="Fill" Value="Transparent" />
+    </Style>
+    <Style Selector="Button.action:pointerover Path">
+      <Setter Property="Stroke" Value="{DynamicResource Accent}" />
     </Style>
 
     <!-- 域名列表 -->
@@ -445,6 +515,35 @@
       <!-- FB-359：浅色主题下 18% 青压在白壳容器上几乎读不出选中，补 1px 品牌描边 -->
       <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
       <Setter Property="BorderThickness" Value="1" />
+    </Style>
+
+    <!-- 下拉框：默认 Fluent 灰壳带描边，和整页「无描边 + 明度分层」不是一路，收成 Panel2 底 -->
+    <Style Selector="ComboBox">
+      <Setter Property="Background" Value="{DynamicResource Panel2}" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="MinHeight" Value="34" />
+      <Setter Property="Padding" Value="12,6" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+
+    <!-- 折叠区：把 Fluent 默认的表头（带下划线的灰条）换成本项目的 SurfaceHi 圆角块 -->
+    <Style Selector="Expander">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="0" />
+    </Style>
+    <Style Selector="Expander /template/ ToggleButton#ExpanderHeader">
+      <Setter Property="Background" Value="{DynamicResource SurfaceHi}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="12,7" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink2}" />
+    </Style>
+    <Style Selector="Expander /template/ ToggleButton#ExpanderHeader:pointerover">
+      <Setter Property="Background" Value="{DynamicResource Hover}" />
     </Style>
   </Application.Styles>
 </Application>
