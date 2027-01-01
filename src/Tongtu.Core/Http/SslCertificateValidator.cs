@@ -15,6 +15,13 @@ public static class SslCertificateValidator
     /// <summary>同一域名每分钟最多报一次“名称豁免放行”，避免边缘节点持续返回错名证书时刷日志。</summary>
     private static readonly ConcurrentDictionary<string, long> LastRelaxedWarn = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 告警节流表的键上限。键是域名，而域名来自上游握手的 TargetHost（客户端可影响），
+    /// 加上本类被进程内所有连接共用，长期运行必须封顶——同类问题在本项目已出现过一次
+    /// （出口转发那张 lastWarnByKey 只涨不落，见 FB-493）。
+    /// </summary>
+    private const int MaxRelaxedWarnKeys = 512;
+
     public static bool Validate(
         string host,
         RouteRule config,
@@ -93,6 +100,24 @@ public static class SslCertificateValidator
         if (LastRelaxedWarn.TryGetValue(key, out var last) && now - last < 60_000)
         {
             return;
+        }
+
+        // 先清过期项再写入：过期项留着没有任何用处，清完还满就整表清空（节流表按域名分区，
+        // 一次清空最多让下一分钟多报几条 WARN，比无界增长安全）。
+        if (LastRelaxedWarn.Count >= MaxRelaxedWarnKeys && !LastRelaxedWarn.ContainsKey(key))
+        {
+            foreach (var pair in LastRelaxedWarn)
+            {
+                if (now - pair.Value >= 60_000)
+                {
+                    LastRelaxedWarn.TryRemove(pair.Key, out _);
+                }
+            }
+
+            if (LastRelaxedWarn.Count >= MaxRelaxedWarnKeys)
+            {
+                LastRelaxedWarn.Clear();
+            }
         }
 
         LastRelaxedWarn[key] = now;

@@ -53,7 +53,17 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// 5 秒在坏链路下会白等两轮，把整条隧道拖到客户端超时。
     /// </summary>
     private static readonly TimeSpan UpstreamFirstByteTimeout = TimeSpan.FromSeconds(3);
+    /// <summary>
+    /// 下行「还没收到任何数据」时只等 5 秒：这一档就是原来的首包判定，
+    /// 用来快速砍掉「握手过了但数据面沉默」的节点，保持原来「隧道不转圈」的体感。
+    /// </summary>
     private static readonly TimeSpan UpstreamIdleTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// 一旦数据开始流动，停顿阈值放宽到 20 秒：codeload 现场打包 zip、大文件分片、
+    /// 服务端限速抖动都会出现几秒到十几秒的真空，5 秒阈值会把「下载到一半」当成死连接砍掉，
+    /// 用户看到的是任务失败重下而不是慢。死连接仍由上一档 5 秒在上游沉默时兜住。
+    /// </summary>
+    private static readonly TimeSpan UpstreamSteadyIdleTimeout = TimeSpan.FromSeconds(20);
     /// <summary>MITM 回退的 TLS 握手上限：正常边缘 1 秒内完成，10 秒只会把失败拖到客户端放弃。</summary>
     private static readonly TimeSpan MitmHandshakeTimeout = TimeSpan.FromSeconds(6);
 
@@ -401,7 +411,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 {
                     var rawUpstream = upstream.GetStream();
                     var rawForward = PumpAsync(stream, rawUpstream, cancellationToken, upload: true, host: host);
-                    var rawBackward = PumpAsync(rawUpstream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host);
+                    var rawBackward = PumpAsync(rawUpstream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host, steadyIdleTimeout: UpstreamSteadyIdleTimeout);
                     await DrainTunnelAsync(rawForward, rawBackward, upstream, client);
                     return;
                 }
@@ -456,7 +466,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                             stream, upstreamStream, cancellationToken, upload: true, host: host,
                             onDone: (n, ex) => { Interlocked.Add(ref upBytes, n); upFault = ex; });
                         var backward = PumpAsync(
-                            upstreamStream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host,
+                            upstreamStream, stream, cancellationToken, UpstreamIdleTimeout, upload: false, host: host, steadyIdleTimeout: UpstreamSteadyIdleTimeout,
                             onDone: (n, ex) => { Interlocked.Add(ref downBytes, n); downFault = ex; });
                         await DrainTunnelAsync(forward, backward, upstream, client);
 
@@ -722,7 +732,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             log.Info($"CONNECT MITM 回退成功 {remote} {host}:{port} -> {target}");
 
             var forward = PumpAsync(tls, upstreamTls, cancellationToken, upload: true, host: host);
-            var backward = PumpAsync(upstreamTls, tls, cancellationToken, UpstreamIdleTimeout, upload: false, host: host);
+            var backward = PumpAsync(upstreamTls, tls, cancellationToken, UpstreamIdleTimeout, upload: false, host: host, steadyIdleTimeout: UpstreamSteadyIdleTimeout);
             await DrainTunnelAsync(forward, backward, upstream, client);
 
             return true;
@@ -1750,7 +1760,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
         using var link = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var up = PumpAsync(stream, upstreamStream, link.Token, upload: true, host: host);
-        var down = PumpAsync(upstreamStream, stream, link.Token, UpstreamIdleTimeout, upload: false, host: host);
+        var down = PumpAsync(upstreamStream, stream, link.Token, UpstreamIdleTimeout, upload: false, host: host, steadyIdleTimeout: UpstreamSteadyIdleTimeout);
         await Task.WhenAny(up, down).ConfigureAwait(false);
         link.Cancel();
         try
@@ -1833,7 +1843,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         TimeSpan? idleTimeout = null,
         bool upload = false,
         string? host = null,
-        Action<long, Exception?>? onDone = null)
+        Action<long, Exception?>? onDone = null,
+        TimeSpan? steadyIdleTimeout = null)
     {
         // 每条连接两个方向各一块 80 KB：短连接密集时，纯分配就能把 Gen0 打满。
         // 从池里租、用完清零归还（缓冲区里可能是明文 HTTP，不给同进程的其他租用者留残留）。
@@ -1851,7 +1862,11 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 int read;
-                if (idleTimeout is { } timeout && idleSource is not null)
+                // 首字节前用紧阈值，数据已经流动后用放宽阈值（见 UpstreamSteadyIdleTimeout 注释）。
+                var effectiveIdle = idleTimeout is null
+                    ? null
+                    : total == 0 ? idleTimeout : steadyIdleTimeout ?? idleTimeout;
+                if (effectiveIdle is { } timeout && idleSource is not null)
                 {
                     idleSource.CancelAfter(timeout);
                     try

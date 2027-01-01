@@ -29,8 +29,21 @@ public sealed class SniHttpHandler : DelegatingHandler
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             ConnectCallback = ConnectAsync,
-            // 2 分钟太短：GitHub 页面动辄十几秒一条连接，池还没热就过期，等于每次重连重握手
-            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10),
+            // 空闲连接保留 2 分钟：再长也没意义，连接寿命 60 秒就会重建，
+            // 留太久只是把半死连接待在池里更久。
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+            // 空闲超时管不住「池里拿到的连接其实早就死了」：本机换网、边缘节点被摘、
+            // NAT/防火墙静默丢表项都不会通知客户端，连接照样躺在池里。客户端把这个半死连接
+            // 用出去，用户看到的就是一次莫名其妙的 502，而且之后每次命中同一条连接还会继续 502。
+            // 给连接一个寿命，超过就重建，把「半死连接」的窗口封在 60 秒内（同类项目实测口径）。
+            PooledConnectionLifetime = TimeSpan.FromSeconds(60),
+            // 只在有活跃请求时发 HTTP/2 PING：空闲连接不发，避免被对端当成探测流量；
+            // 有请求时 25 秒探一次，探测超时就主动断开，让下一次请求重新建连而不是复用死连接。
+            KeepAlivePingDelay = TimeSpan.FromSeconds(25),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(10),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
+            // HTTP/2 单连接默认只建一条：高并发大文件下载会在一条连接上排队，吞吐上不去。
+            EnableMultipleHttp2Connections = true,
             // 给单域名一个上限，避免异常流量把套接字开满
             MaxConnectionsPerServer = 32,
         };

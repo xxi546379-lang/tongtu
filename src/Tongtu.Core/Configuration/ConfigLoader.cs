@@ -566,6 +566,12 @@ public static class ConfigLoader
             ["githubstatus.com"] = new() { SendSni = true },
             ["gist.github.com"] = new() { RelaxNameCheck = true },
             ["vscode-auth.github.com"] = new() { SendSni = true },
+            // 通配规则为了兼容错名边缘是必要的，但不能顺手放宽「自有正规证书」的服务：
+            // codeload 的证书本身就是 *.github.com，一旦被 ["*.github.com"] 放宽名称校验，
+            // 返回 Fastly 默认证书的假边缘也会被当成可用节点（同类项目实测：源码 zip 直接 404 /
+            // 归档请求 301 回主站）。这里按精确条目把它们钉回严格校验，SNI 行为不变。
+            ["codeload.github.com"] = new(),
+            ["uploads.github.com"] = new(),
             ["*.github.com"] = new() { RelaxNameCheck = true },
             ["*.github.io"] = new() { RelaxNameCheck = true },
             ["*.githubapp.com"] = new() { RelaxNameCheck = true },

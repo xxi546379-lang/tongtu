@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace Tongtu.Core;
 
-/// <summary>一次同步外部命令执行的结果。<see cref="TimedOut"/> 为真时进程已被结束，输出为空。</summary>
+/// <summary>一次同步外部命令执行的结果。<see cref="TimedOut"/> 为真时进程已被结束。</summary>
 public readonly record struct ProcessResult(bool Started, bool TimedOut, int ExitCode, string Output, string Error)
 {
     /// <summary>起得来、没超时、且退出码为 0。</summary>
@@ -21,9 +21,10 @@ public static class ProcessRunner
 {
     public static ProcessResult Run(string fileName, string arguments, int timeoutMs = 3000)
     {
+        Process? process = null;
         try
         {
-            using var process = Process.Start(new ProcessStartInfo(fileName, arguments)
+            process = Process.Start(new ProcessStartInfo(fileName, arguments)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -49,15 +50,51 @@ public static class ProcessRunner
                     // 进程已退出或无权结束，忽略
                 }
 
-                return new ProcessResult(true, true, -1, string.Empty, string.Empty);
+                // 超时不能把输出一起丢掉：`certutil -addstore` 卡在系统确认框、`icacls` 卡在权限提示时，
+                // 已经打出来的那几行是判断「卡在确认」还是「卡在别处」的唯一证据，
+                // 也是用户反馈包里唯一能复现现场的东西。
+                var (partialOutput, partialError) = Drain(stdout, stderr);
+                return new ProcessResult(true, true, -1, partialOutput, partialError);
             }
 
-            Task.WaitAll(stdout, stderr);
-            return new ProcessResult(true, false, process.ExitCode, stdout.Result, stderr.Result);
+            var (output, error) = Drain(stdout, stderr);
+            return new ProcessResult(true, false, process.ExitCode, output, error);
+        }
+        catch (Exception ex)
+        {
+            // 这里必须把「根本没启动」和「启动了但收尾失败」分开报：
+            // 原来所有异常都归成 Started=false，调用方于是统一提示「命令不存在或无权限」，
+            // 于是权限问题、命令自身行为问题（例如退出码读不到）都被指到一个错的方向。
+            return new ProcessResult(
+                Started: process is not null,
+                TimedOut: false,
+                ExitCode: -1,
+                Output: string.Empty,
+                Error: $"{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            process?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 取两路管道的输出。进程被结束、管道被对端关闭时读任务可能抛异常，
+    /// 这里只「已完成的取走，没完成的等一小会儿」，绝不因为收尾失败把整次调用判成启动失败。
+    /// </summary>
+    private static (string Output, string Error) Drain(Task<string> stdout, Task<string> stderr)
+        => (Completed(stdout), Completed(stderr));
+
+    private static string Completed(Task<string> task)
+    {
+        try
+        {
+            // 进程已退出（或被结束）后管道会关闭，正常毫秒级完成；给 500 ms 兜住「数据还没刷上来」的竞态。
+            return task.Wait(500) ? task.Result : string.Empty;
         }
         catch (Exception)
         {
-            return Failed();
+            return string.Empty;
         }
     }
 
