@@ -62,6 +62,7 @@ public sealed class CertService : IDisposable
     /// 一次并发就足以让某个 HTTPS 握手直接失败；构建一次只要几毫秒，串行化代价可以忽略。
     /// </summary>
     private readonly object chainGate = new();
+    private readonly object crlGate = new();
     private readonly Dictionary<string, LinkedListNode<CachedCert>> cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CachedCert> cacheOrder = new();
     private readonly ConcurrentQueue<(DateTimeOffset Due, X509Certificate2 Certificate)> pendingDisposals = new();
@@ -97,6 +98,34 @@ public sealed class CertService : IDisposable
 
     public string IntermediatePfxPath { get; }
 
+    /// <summary>叶证书的 CRL（由中间 CA 签发）。叶证书的 CRL 分发点就指向它。</summary>
+    public string LeafCrlPath { get; }
+
+    /// <summary>中间 CA 的 CRL（由根 CA 签发）。</summary>
+    public string RootCrlPath { get; }
+
+    private string LeafCrlUrl => new Uri(LeafCrlPath).AbsoluteUri;
+
+    private string RootCrlUrl => new Uri(RootCrlPath).AbsoluteUri;
+
+    /// <summary>
+    /// 本机 CRL 的 HTTP 端点（连通代理端口上的 <c>/tongtu.crl</c>）。
+    /// 实测 file:// 分发点在 Windows 链引擎里会被判成 OfflineRevocation（从不去读那个文件），
+    /// http:// 指向本机才能真的取到；所以两者都挂，http 在前。
+    /// </summary>
+    private readonly string? crlHttpBaseUrl;
+
+    public const string LeafCrlFileName = "tongtu-leaf.crl";
+    public const string RootCrlFileName = "tongtu-root.crl";
+
+    public string? LeafCrlHttpUrl => crlHttpBaseUrl is null ? null : $"{crlHttpBaseUrl}/{LeafCrlFileName}";
+
+    public string? RootCrlHttpUrl => crlHttpBaseUrl is null ? null : $"{crlHttpBaseUrl}/{RootCrlFileName}";
+
+    private string[] LeafCrlUrls => crlHttpBaseUrl is null ? [LeafCrlUrl] : [crlHttpBaseUrl + "/" + LeafCrlFileName, LeafCrlUrl];
+
+    private string[] RootCrlUrls => crlHttpBaseUrl is null ? [RootCrlUrl] : [crlHttpBaseUrl + "/" + RootCrlFileName, RootCrlUrl];
+
     /// <summary>当前缓存的域名证书数量，用于容量验收。</summary>
     public int ServerCertCacheCount
     {
@@ -118,11 +147,13 @@ public sealed class CertService : IDisposable
         DomainRuleTable? rules = null,
         int cacheCapacity = 256,
         bool allowLocalhost = true,
-        bool cleanStoreOnStart = true)
+        bool cleanStoreOnStart = true,
+        string? crlHttpBaseUrl = null)
     {
         this.log = log;
         this.rules = rules;
         this.certDir = certDir;
+        this.crlHttpBaseUrl = string.IsNullOrWhiteSpace(crlHttpBaseUrl) ? null : crlHttpBaseUrl.TrimEnd('/');
         this.cacheCapacity = cacheCapacity <= 0 ? 256 : cacheCapacity;
         this.allowLocalhost = allowLocalhost;
         Directory.CreateDirectory(certDir);
@@ -133,6 +164,9 @@ public sealed class CertService : IDisposable
         CaCertPemPath = Path.Combine(certDir, "tongtu-root-ca.pem");
         IntermediatePfxPath = Path.Combine(certDir, "tongtu-intermediate-ca.pfx");
         IntermediateCertPath = Path.Combine(certDir, "tongtu-intermediate-ca.cer");
+        // 叶证书（由中间 CA 签）与中间 CA（由根签）各要一份 CRL：Schannel 会逐个校验除根以外的链元素
+        LeafCrlPath = Path.Combine(certDir, "tongtu-leaf.crl");
+        RootCrlPath = Path.Combine(certDir, "tongtu-root.crl");
 
         root = new Lazy<X509Certificate2>(LoadOrCreateRoot, LazyThreadSafetyMode.ExecutionAndPublication);
         intermediate = new Lazy<X509Certificate2>(LoadOrCreateIntermediate, LazyThreadSafetyMode.ExecutionAndPublication);
@@ -149,12 +183,55 @@ public sealed class CertService : IDisposable
             TimeSpan.FromSeconds(30),
             TimeSpan.FromSeconds(30));
 
+        // 证书还没签之前先把 CRL 落盘：叶证书的 CRL 分发点指向这个文件，
+        // 客户端拿不到它就是「吊销状态未知」，Schannel 直接中止握手。
+        EnsureCrlFiles();
+
         // 启动即自净：Schannel 会把每套历史中间证书缓存进 CurrentUser\CA，
         // 攒多了会让链构建选错签发者、所有 HTTPS 握手失败。只留当前这套。
         if (cleanStoreOnStart)
         {
             CleanupStaleStoreCertificates();
         }
+    }
+
+    /// <summary>
+    /// 保证两份 CRL 文件存在且足够新。失败只记一条 WARN：
+    /// 没有 CRL 就退化成当前的「Schannel 客户端握手失败」，不能因此阻断启动。
+    /// </summary>
+    private void EnsureCrlFiles()
+    {
+        lock (crlGate)
+        {
+            try
+            {
+                WriteCrlIfNeeded(LeafCrlPath, intermediate.Value);
+                WriteCrlIfNeeded(RootCrlPath, root.Value);
+            }
+            catch (Exception ex)
+            {
+                log.Warn($"CRL 生成失败（{ex.GetType().Name} {ex.Message}）：Schannel 客户端可能报 CRYPT_E_NO_REVOCATION_CHECK");
+            }
+        }
+    }
+
+    private static void WriteCrlIfNeeded(string path, X509Certificate2 issuer)
+    {
+        // 有效期一年，剩不到一个月就重签：链引擎会缓存 CRL 到 nextUpdate，
+        // 让它长期保持「还早着」，避免用户隔很久不用后一开机就撞上过期 CRL。
+        if (File.Exists(path) && File.GetLastWriteTimeUtc(path) > DateTime.UtcNow.AddDays(-330))
+        {
+            return;
+        }
+
+        var bytes = CrlBuilder.Build(
+            issuer,
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddDays(365),
+            crlNumber: 1);
+        var temp = path + ".tmp";
+        File.WriteAllBytes(temp, bytes);
+        SafeFile.PromoteTemp(temp, path);
     }
 
     private void CleanupStaleStoreCertificates()
@@ -666,6 +743,15 @@ public sealed class CertService : IDisposable
                 return CreateIntermediateCa();
             }
 
+            // 0.0.0.45 及更早签的中间 CA 没有 CRL 分发点：Schannel 校验这一级时拿不到吊销信息，
+            // 整条握手以 CRYPT_E_NO_REVOCATION_CHECK 失败（curl 直连必中）。同样重签，根 CA 不动。
+            if (!HasCrlDistributionPoint(existing))
+            {
+                log.Warn("中间 CA 缺少 CRL 分发点（Schannel 会判吊销状态未知），已重新签发中间 CA（根 CA 不变，无需重装证书）");
+                existing.Dispose();
+                return CreateIntermediateCa();
+            }
+
             if (!File.Exists(IntermediateCertPath))
             {
                 File.WriteAllBytes(IntermediateCertPath, existing.Export(X509ContentType.Cert));
@@ -695,6 +781,19 @@ public sealed class CertService : IDisposable
         return false;
     }
 
+    private static bool HasCrlDistributionPoint(X509Certificate2 certificate)
+    {
+        foreach (var item in certificate.Extensions)
+        {
+            if (item is X509Extension extension && extension.Oid?.Value == "2.5.29.31")
+            {
+                return extension.RawData.Length > 0;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>用当前根 CA 签发一套新的中间 CA。</summary>
     private X509Certificate2 CreateIntermediateCa()
     {
@@ -715,6 +814,9 @@ public sealed class CertService : IDisposable
         // 中间 CA 也标无需吊销检查：部分客户端（如 curl 的 Schannel 后端）会逐级校验证书链
         request.CertificateExtensions.Add(
             new X509Extension(OcspNoCheckOid, OcspNoCheckValue, critical: false));
+        // Schannel 的 CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT 会连中间 CA 一起校验，
+        // 所以这一级同样要有可查的吊销信息，指向根 CA 签的那份 CRL。
+        request.CertificateExtensions.Add(CrlBuilder.DistributionPoints(RootCrlUrls));
 
         using var certificate = request.Create(
             root.Value,
@@ -762,6 +864,10 @@ public sealed class CertService : IDisposable
         // 叶子证书同样声明无需吊销检查，避免 Schannel 因找不到 CRL/OCSP 而中断握手
         request.CertificateExtensions.Add(
             new X509Extension(OcspNoCheckOid, OcspNoCheckValue, critical: false));
+        // 但 ocsp-nocheck 只在「本来有地方可查」时才省一次往返；链上完全没有任何吊销信息时
+        // Schannel 仍然以 CRYPT_E_NO_REVOCATION_CHECK 中止（curl.exe 必中）。
+        // 所以再挂一条本机 CRL 分发点，链引擎读到「Good」即放行。
+        request.CertificateExtensions.Add(CrlBuilder.DistributionPoints(LeafCrlUrls));
 
         using var certificate = request.Create(
             intermediate.Value,

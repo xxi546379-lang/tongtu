@@ -361,7 +361,31 @@ public sealed class Socks5Server : IAsyncDisposable
             return null;
         }
 
-        return Encoding.ASCII.GetString(raw).Trim().TrimEnd('.');
+        // 这段域名会被拼进发往本机 CONNECT 代理的请求行/:SNI 头里，所以必须是「干净主机名」：
+        // 带 CRLF 的串能把额外头部塞进那条请求（请求行注入），带空格的串会把它拆成两段。
+        // SOCKS5 客户端只会发主机名，这里的严格校验不影响任何正常用法。
+        var host = Encoding.ASCII.GetString(raw).Trim().TrimEnd('.');
+        return IsPlainHost(host) ? host : null;
+    }
+
+    /// <summary>只允许 a-z/A-Z/0-9/点/连字符/下划线，长度符合主机名上限。</summary>
+    internal static bool IsPlainHost(string host)
+    {
+        if (host.Length is 0 or > 253)
+        {
+            return false;
+        }
+
+        foreach (var c in host)
+        {
+            var allowed = char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_';
+            if (!allowed)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static async Task ReplyAsync(NetworkStream stream, byte rep, CancellationToken token)

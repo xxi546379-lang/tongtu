@@ -55,10 +55,12 @@ public sealed class BranchC29_OcspNoCheckEncodingTests
     }
 
     [Fact]
-    public void IssuedCert_ChainsToRoot_WithoutRevocationEndpoints()
+    public void IssuedCert_ChainsToRoot_WithoutOcspEndpoint()
     {
-        // 这条钉的是「为什么必须有 nocheck」：我们确实不提供 CRL/OCSP，
-        // 所以任何要求吊销信息的客户端只能靠 nocheck 放行。
+        // 0.0.0.46 起这条用例的口径变了：原来断言「叶证书既没有 CRL 也没有 AIA」，
+        // 那等于把「Schannel 客户端握手失败」固化成了期望。现在叶证书必须带 CRL 分发点
+        // （本机自签的空吊销清单），AIA/OCSP 仍然不提供。在线吊销校验能不能过由
+        // BranchC32_CrlRevocationTests 验收。
         var dir = TestEnv.NewTempDir();
         using var service = new CertService(dir, new LogBus(), cleanStoreOnStart: false);
 
@@ -74,6 +76,7 @@ public sealed class BranchC29_OcspNoCheckEncodingTests
 
         var leafCrl = leaf!.Extensions["2.5.29.31"]; // CRL Distribution Points
         var leafOcsp = leaf.Extensions["1.3.6.1.5.5.7.48.1"]; // Authority Information Access
-        Assert.True(leafCrl is null && leafOcsp is null);
+        Assert.NotNull(leafCrl);
+        Assert.True(leafOcsp is null);
     }
 }

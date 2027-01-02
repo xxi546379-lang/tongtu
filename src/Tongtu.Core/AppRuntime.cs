@@ -152,7 +152,8 @@ public sealed class AppRuntime : IAsyncDisposable
             Log,
             Rules,
             options.CertCacheCapacity,
-            options.CertAllowLocalhost);
+            options.CertAllowLocalhost,
+            crlHttpBaseUrl: ConnectProxyServer.PacUrlBase(options.ConnectProxyPort));
         Clients = new ProxyHttpClientFactory(connector);
         Hosts = new HostsFileService(options.HostsPath);
         Server = new ProxyServer(options, Rules, Clients, Certs, Log);

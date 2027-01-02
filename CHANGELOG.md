@@ -1,3 +1,34 @@
+## 0.0.0.46
+修掉「hosts 接管之后，命令行与 Schannel 客户端一律握手失败」这条硬故障，并补三处协议边角。
+
+- **主缺陷（P1）**：接管域名经 hosts 指向 127.0.0.1 后，本机下发的是我方中间 CA 签的叶证书；
+  链上既没有 CRL 也没有 OCSP 可查，Windows Schannel 直接判 `CRYPT_E_NO_REVOCATION_CHECK (0x80092012)`。
+  表现是 `curl https://github.com`、`curl https://raw.githubusercontent.com` **100% 失败**，
+  只有加 `--ssl-no-revoke` 或改走 CONNECT 拿真证书才 200；`git`（OpenSSL）与浏览器不查吊销，
+  所以这个坑长期没被暴露。0.0.0.43 判定「加 `id-pkix-ocsp-nocheck` 就够了」只在 .NET 侧成立，Schannel 不认。
+- **修复**：由本机自签并发布 CRL，再给叶证书与中间 CA 挂 CRL 分发点。
+  - 新增 `Tongtu.Core/Certs/CrlBuilder.cs`：手写 DER `CertificateList`（v2、sha256WithRSAEncryption、
+    issuer、thisUpdate/nextUpdate、`[0] EXPLICIT` 内 cRLNumber + AKI 扩展、空吊销清单），
+    并生成 `2.5.29.31` 分发点扩展。要点：`[0] EXPLICIT` 里面必须再套一层 `PushSequence()`，
+    否则解析器报 `raw_crl_extensions[0] UnexpectedTag OID`，Windows 链引擎也判无效。
+  - `CertService`：新增 `cacert\tongtu-leaf.crl` / `tongtu-root.crl`（330 天自动刷新）、
+    ctor 可选参数 `crlHttpBaseUrl`；旧中间 CA（无分发点）启动时自动重签，根 CA 不动，**用户无需重装信任**。
+  - `ConnectProxyServer`：在既有 `/tongtu.pac` 路由旁新增 `/tongtu-leaf.crl`、`/tongtu-root.crl`
+    （`application/pkix-crl`、`Cache-Control: max-age=86400`）。
+  - 实测：`file://` 分发点会被 Windows 判「吊销服务器已脱机」且不读文件，必须走本地 http。
+- **本地 DNS 两个坑（P2）**：上游写成 `[2400:3200::1]:53` 或 `::1` 时被静默丢弃、一直用默认 223.5.5.5
+  （用户以为配置生效）；转发不校验事务 ID 与来源地址，错包会被当成答案回给客户端。
+  现在支持 `[IPv6]:port` / 裸 IPv6，解析失败记 WARN 而不是静默回退；应答校验 ID 与来源，不符即丢弃。
+- **SOCKS5 请求行注入（P2）**：域名长度由客户端给，带 CRLF 的串会被拼进发往 CONNECT 代理的请求行。
+  新增 `IsPlainHost` 白名单（LDH + 点），不合法直接回 `0x01` 通用失败。
+- **「建连后即断」判据误伤（P3）**：`下行 < 2 KB 且 < 3 秒` 单次就把 IP 降级，但 HEAD、204/304、
+  几百字节的 API 响应本来就是这个形态。改为 `TruncationStreak`：同一 域名|IP 在 90 秒内连续两次才降级，
+  首次只记明细；表按 key 收敛并设总量上限，不随运行时长膨胀。
+
+验证：0.0.0.46 部署后 `cacert\tongtu-leaf.crl` 415 B / `tongtu-root.crl` 406 B 落盘，
+`curl https://github.com` 200（0.63 s，不带任何参数）、`raw.githubusercontent.com` 301、`api.github.com` 200；
+CRL 端点 200（415/406 B），PAC 仍 200。单测 1214/1214（新增 `BranchC32_CrlRevocationTests` 5 条、
+`BranchC33_ProtocolHardeningTests` 24 条）。
 ## 0.0.0.45
 补掉「程序自己被杀掉」这条路径上的连带伤害——这是 hosts 模式下最后一块会影响其他软件的地方。
 

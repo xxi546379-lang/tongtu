@@ -31,14 +31,16 @@
 | 工具 | 现象 | 处置 |
 |---|---|---|
 | `git` | `SSL peer certificate or SSH remote key was not OK` | 导出根证书为 PEM（`certutil -encode` 或在证书管理器导出），设置 `http.sslBackend=openssl` + `http.sslCAInfo=<pem>` |
-| `curl`（Windows 自带 Schannel 版） | `schannel: CRYPT_E_NO_REVOCATION_CHECK (0x80092012)`，退出码 35 | 加 `--ssl-no-revoke`；或 `-x http://127.0.0.1:38457` 走 CONNECT 拿真证书 |
+| `curl`（Windows 自带 Schannel 版） | 0.0.0.46 起正常；旧版本报 `schannel: CRYPT_E_NO_REVOCATION_CHECK (0x80092012)`，退出码 35 | 升级到 0.0.0.46 及以上（本机自带 CRL 分发点）；旧版本临时加 `--ssl-no-revoke`，或 `-x http://127.0.0.1:38457` 走 CONNECT 拿真证书 |
 | `PowerShell` / .NET | 一般正常 | 用的系统证书库，默认不做吊销检查（`ServicePointManager.checkCertificateRevocationList=false`），不需要额外配置 |
 
-关于 `--ssl-no-revoke`：Windows 的链校验在「检查吊销」时会要求 CRL/OCSP，私有 CA 没有这两个端点，
-所以 Schannel 客户端会直接判失败。证书上带 `id-pkix-ocsp-nocheck`（DER NULL）只是 RFC 层面的声明，
-**Windows 的 CryptoAPI 链校验并不因它跳过检查**（实测：叶证书与中间 CA 都带该扩展，仍报
-`RevocationStatusUnknown`）。要实现「不带参数也能用」必须由本机提供 CRL，本项目明确不做（见
-`docs/optimization-roadmap.md`「明确不做」）。
+关于吊销检查：Windows 的链校验在「检查吊销」时会要求 CRL/OCSP。0.0.0.43 只在证书里加了
+`id-pkix-ocsp-nocheck`（DER NULL），那是 RFC 层面的声明，**Windows 的 CryptoAPI 链校验并不因它跳过检查**，
+Schannel 客户端仍然失败（实测 `RevocationStatusUnknown`）。0.0.0.46 改为由本机自己签发并发布 CRL
+（`cacert\tongtu-leaf.crl`、`cacert\tongtu-root.crl`，通过 `http://127.0.0.1:38457/` 对外提供，
+叶证书与中间 CA 都带 CRL 分发点），链校验能真正取到吊销列表，`curl` 不带任何参数即可访问被接管域名。
+注意：`file://` 形式的分发点 Windows 链引擎会判「吊销服务器已脱机」且不会去读文件，所以必须走本地 http。
+如果 `cacert\` 下的 `.crl` 被手工删掉，下次启动会自动重建；旧版中间 CA（没有分发点）也会自动重签。
 
 ## 四、端口被占用 / 启动进降级模式
 

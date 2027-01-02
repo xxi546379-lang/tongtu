@@ -27,7 +27,10 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     public const string PacPath = "/tongtu.pac";
 
     /// <summary>系统代理（PAC）应填的脚本地址。</summary>
-    public static string PacUrl(int port) => $"http://127.0.0.1:{port}{PacPath}";
+    public static string PacUrl(int port) => $"{PacUrlBase(port)}{PacPath}";
+
+    /// <summary>本端口作为本机资源源的基址（PAC、CRL 都从这里取）。</summary>
+    public static string PacUrlBase(int port) => $"http://127.0.0.1:{port}";
 
     private const int MaxHeaderBytes = 16 * 1024;
     private const int FirstChunkBytes = 16 * 1024;
@@ -493,9 +496,21 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                         var up = Interlocked.Read(ref upBytes);
                         if (IsTruncatedTunnel(down, lasted))
                         {
-                            MarkFailed(host, cacheKey, target, port, TimeoutFailureTtl);
-                            log.Warn(
-                                $"CONNECT 隧道 {target} 建连后即断（下行 {down} 字节 / {lasted.TotalMilliseconds:0} 毫秒），疑似上游污染截断，已临时降级该地址");
+                            // 单次「很小 + 很快」不能定罪：HEAD、204/304、几百字节的 API 响应
+                            // 本来就是这个形态，客户端读完主动关闭时两个方向都是干净 EOF。
+                            // 污染截断的特征是「同一个地址反复这样」，所以第二次才降级。
+                            var demote = truncations.Note($"{cacheKey}|{target}", DateTimeOffset.UtcNow);
+                            if (demote)
+                            {
+                                MarkFailed(host, cacheKey, target, port, TimeoutFailureTtl);
+                                log.Warn(
+                                    $"CONNECT 隧道 {target} 建连后即断（下行 {down} 字节 / {lasted.TotalMilliseconds:0} 毫秒），连续 {TruncationStreakThreshold} 次同样表现，疑似上游污染截断，已临时降级该地址");
+                            }
+                            else
+                            {
+                                log.Detail(
+                                    $"CONNECT 隧道 {target} 建连后即断（下行 {down} 字节 / {lasted.TotalMilliseconds:0} 毫秒），可能是正常的短响应，先只记录");
+                            }
                         }
                         else if (downFault is not null)
                         {
@@ -1725,6 +1740,75 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// 80 端口不一定是我们的（可能被 IIS/其他软件占着），而本端口只要产品在跑就必定在监听；
     /// 脚本本身每次请求重算，规则一改立刻生效，不用重启浏览器。
     /// </summary>
+    /// <summary>
+    /// 提供本机 CRL（<c>/tongtu-leaf.crl</c>、<c>/tongtu-root.crl</c>）。
+    ///
+    /// 为什么也要从这个端口出：Tongtu 的证书链上没有公共 CRL/OCSP 可查，Windows 链引擎判
+    /// 「吊销状态未知」，Schannel 客户端（curl.exe 必中）直接中止握手。给证书挂的 CRL 分发点
+    /// 第一个 URL 就是这里，<c>file://</c> 只作兜底（实测 file: 分发点在链引擎里会被当成吊销服务器脱机）。
+    /// 内容是我们自己签的空吊销清单，没有敏感信息，缓存一天。
+    /// </summary>
+    private async Task<bool> TryServeCrlAsync(
+        NetworkStream stream,
+        string target,
+        string method,
+        CancellationToken cancellationToken)
+    {
+        var fileName = target.TrimStart('/');
+        string path;
+        if (fileName.Equals(CertService.LeafCrlFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            path = certs.LeafCrlPath;
+        }
+        else if (fileName.Equals(CertService.RootCrlFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            path = certs.RootCrlPath;
+        }
+        else
+        {
+            return false;
+        }
+
+        var body = method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
+            ? []
+            : await TryReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        if (body is null)
+        {
+            await WriteStatusAsync(stream, "404 Not Found", cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        var head = new StringBuilder()
+            .Append("HTTP/1.1 200 OK\r\n")
+            .Append("Content-Type: application/pkix-crl\r\n")
+            .Append($"Content-Length: {body.Length}\r\n")
+            .Append("Cache-Control: public, max-age=86400\r\n")
+            .Append("Proxy-Agent: Tongtu\r\n")
+            .Append("Connection: close\r\n\r\n")
+            .ToString();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head), cancellationToken).ConfigureAwait(false);
+        if (body.Length > 0)
+        {
+            await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
+        }
+
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static async Task<byte[]?> TryReadAllBytesAsync(string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            // CRL 是「不重写就复用」的文件，读失败只可能是被删/被占用，回 404 让链引擎走下一份分发点。
+            return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private async Task<bool> TryServePacAsync(
         NetworkStream stream,
         string[] parts,
@@ -1751,7 +1835,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
         if (!target.Equals(PacPath, StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return await TryServeCrlAsync(stream, target, method, cancellationToken).ConfigureAwait(false);
         }
 
         var body = method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
@@ -2027,6 +2111,18 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     {
         return downBytes < 2048 && lasted < TimeSpan.FromSeconds(3);
     }
+
+    /// <summary>
+    /// 「建连后即断」的连续计数：同一个 域名|IP 在窗口内第二次出现才认定是污染截断。
+    /// 判据与窗口见 <see cref="TruncationStreak"/>。
+    /// </summary>
+    private readonly TruncationStreak truncations =
+        new(TruncationStreakWindow, TruncationStreakThreshold);
+
+    /// <summary>两次「建连后即断」要落在这个窗口内才算同一处污染；隔太久多半是两次独立的小请求。</summary>
+    internal static readonly TimeSpan TruncationStreakWindow = TimeSpan.FromSeconds(90);
+
+    private const int TruncationStreakThreshold = 2;
 
     private void MarkFailed(string host, string cacheKey, IPAddress address, int port, TimeSpan? ttl = null)
     {

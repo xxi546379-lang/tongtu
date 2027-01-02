@@ -41,7 +41,7 @@ public sealed class LocalDnsServer : IDisposable
         this.rules = rules;
         this.log = log;
         this.reliability = reliability;
-        upstream = ParseUpstream(options.LocalDnsUpstream);
+        upstream = ParseUpstream(options.LocalDnsUpstream, log);
         handler = new LocalDnsHandler(
             name => rules.TryGet(name, out var rule) && rule is not null,
             ResolveManagedAsync,
@@ -259,9 +259,33 @@ public sealed class LocalDnsServer : IDisposable
         try
         {
             await udp.SendToAsync(query, SocketFlags.None, upstream, timeoutSource.Token);
-            var buffer = new byte[1500];
+            // 4096 而不是 1500：EDNS0 客户端（Chrome、部分 .NET/Go 程序）会把上游应答拉到 1232+ 字节，
+            // 缓冲小了在 Windows 上直接抛 MessageSize 被当成转发失败，客户端表现为「偶尔解析不出来」。
+            var buffer = new byte[4096];
             var received = await udp.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), timeoutSource.Token);
-            return buffer.AsSpan(0, received.ReceivedBytes).ToArray();
+            var bytes = received.ReceivedBytes;
+            if (bytes < 12)
+            {
+                log.Detail($"本地 DNS 上游 {upstream} 回了 {bytes} 字节的残包，丢弃");
+                return null;
+            }
+
+            // 事务 ID 必须与查询一致：UDP 上没有连接概念，端口上来的任何一个包都不该被当成这次查询的答案。
+            // 以前直接回传，客户端看到 ID 不符会整包丢弃（Windows 解析器表现为超时→重试→更慢）。
+            if (buffer[0] != query[0] || buffer[1] != query[1])
+            {
+                log.Detail($"本地 DNS 上游 {upstream} 回了 ID 不匹配的应答，丢弃");
+                return null;
+            }
+
+            // 源地址必须是配置的上游：非上游回包只可能是伪造或旧包。
+            if (received.RemoteEndPoint is IPEndPoint source && !source.Equals(upstream))
+            {
+                log.Detail($"本地 DNS 收到非上游 {source} 的回包，丢弃");
+                return null;
+            }
+
+            return buffer.AsSpan(0, bytes).ToArray();
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -275,16 +299,73 @@ public sealed class LocalDnsServer : IDisposable
         }
     }
 
-    private static IPEndPoint ParseUpstream(string value)
+    /// <summary>实际使用的上游地址，便于排查「配置写了但没生效」。</summary>
+    internal IPEndPoint UpstreamEndpoint => upstream;
+
+    /// <summary>
+    /// 解析上游地址：支持 <c>1.1.1.1:53</c>、<c>[2606:4700:4700::1111]:53</c>、裸 <c>1.1.1.1</c>（默认 53）。
+    /// 解析不出来时必须留一条 WARN 再退回默认——以前静默退回 223.5.5.5，
+    /// 用户配了 IPv6 上游（<c>[2400:3200::1]:53</c>）却一直在用默认，日志里一个字都没有。
+    /// </summary>
+    internal static IPEndPoint ParseUpstream(string? value, LogBus? log = null)
     {
-        var parts = value.Split(':', 2, StringSplitOptions.TrimEntries);
-        if (parts.Length == 2 && IPAddress.TryParse(parts[0], out var address) &&
-            int.TryParse(parts[1], out var port) && port is > 0 and <= 65535)
+        if (TryParseUpstream(value, out var endpoint))
         {
-            return new IPEndPoint(address, port);
+            return endpoint;
         }
 
+        log?.Warn($"本地 DNS 上游地址无法解析（{value}），已退回 223.5.5.5:53；IPv6 请写成 [地址]:端口");
         return new IPEndPoint(IPAddress.Parse("223.5.5.5"), 53);
+    }
+
+    internal static bool TryParseUpstream(string? value, out IPEndPoint endpoint)
+    {
+        endpoint = new IPEndPoint(IPAddress.Any, 0);
+        var text = (value ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        string host;
+        int port;
+        if (text.StartsWith('['))
+        {
+            var close = text.IndexOf(']');
+            if (close <= 1 || close + 2 >= text.Length || text[close + 1] != ':'
+                || !int.TryParse(text[(close + 2)..], out port))
+            {
+                return false;
+            }
+
+            host = text[1..close];
+        }
+        else
+        {
+            var lastColon = text.LastIndexOf(':');
+            // 只有「一个冒号」才能确定是 host:port；多个冒号说明是裸 IPv6（::1 这类），端口按 53。
+            if (lastColon <= 0 || text.IndexOf(':') != lastColon)
+            {
+                host = text;
+                port = 53;
+            }
+            else
+            {
+                host = text[..lastColon];
+                if (!int.TryParse(text[(lastColon + 1)..], out port))
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (port is <= 0 or > 65535 || !IPAddress.TryParse(host.Trim(), out var address))
+        {
+            return false;
+        }
+
+        endpoint = new IPEndPoint(address, port);
+        return true;
     }
 
     public void Dispose() => Stop();
