@@ -1,6 +1,6 @@
 # 通途 Tongtu
 
-> 当前构建版本：`0.0.0.36 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
+> 当前构建版本：`0.0.0.47 测试版`（Test build），历史产物见 [Releases](https://github.com/xxi546379-lang/tongtu/releases)。项目仍在自用测试阶段，尚无外部使用者，也没有任何下载记录，因此不存在存量升级迁移问题。版本号只从 `Directory.Build.props` 取，凡是给人看的地方（界面、`--version`、`--help`、反馈与诊断包）都带「测试版」字样。
 
 GitHub 访问加速与本地代理工具：通过 SNI 改写、DoH/DNS 回退、本地证书签发与多端口转发，改善 GitHub 及其相关域名的连接稳定性；附带域名测速巡检、连接与故障日志、崩溃留痕能力。
 
@@ -175,7 +175,7 @@ pwsh scripts/build-release.ps1
 
 - 程序会在当前用户信任区安装一个**本地私有根 CA**，仅用于本地 MITM 解密；不向其他机器或第三方导出密钥。
 - 接管域名时会改写本机 `hosts`；不修改系统代理注册表，程序自身端口被占用时仅更换监听端口。
-- 私有 CA 不带 CRL/OCSP 吊销链，严格吊销检查环境下可能提示无吊销信息。
+- 私有 CA 由本机自签并随程序发布空吊销清单（`tongtu-leaf.crl` / `tongtu-root.crl`，挂在 CONNECT 端口的 `/tongtu-*.crl`），叶证书与中间 CA 都带 CRL 分发点；0.0.0.46 起 `curl.exe` 这类强制吊销检查的客户端也能正常握手，无需 `--ssl-no-revoke`。
 - 更新包仅做 SHA256 完整性校验（校验值取自 GitHub API 的 `digest`）。**发布包当前没有 Authenticode 签名**：签名需要代码签名证书（私钥资产，不能进仓库）。仓库已提供 `scripts/sign-release.ps1`，拿到证书后一条命令即可签完并逐文件验签；脚本在缺证书时直接以退出码 2 失败，不会生成假签名。`-SelfTest` 可用临时自签证书验证脚本链路（已实测通过）。
 - 国内直连 GitHub 资产主机（`release-assets.githubusercontent.com`）实测只有几 KB/s，因此下载更新包时会在**直连过慢后自动改走公共镜像**（默认 `gh-proxy.com`、`ghfast.top`）。镜像只负责搬运字节，内容必须与清单里的 SHA256 一致才会落盘，不一致直接丢弃；清单没有 SHA256 时不会使用镜像。可在配置里用 `UpdateUseMirrors: false` 关闭，或用 `UpdateMirrors` 换成自建镜像。
 - 本工具仅用于改善自有开发环境的网络访问，使用前请遵守当地法律法规与目标站点条款。
@@ -187,8 +187,10 @@ pwsh scripts/build-release.ps1
 - Windows 自动升级会排除更新包里「本机原本没有的另外两个形态」的可执行文件，避免界面版目录被塞入 CLI 与常驻版。
 - 非 Windows 平台的界面、托盘、常驻自启能力尚未适配。
 - 部分被污染网络下，个别域名可能出现证书复验失败，多为解析到污染 IP 导致。
-- 走 Windows Schannel 且强制吊销检查的客户端（典型是 `curl.exe`）访问被接管域名时会报 `CRYPT_E_NO_REVOCATION_CHECK`（0x80092012）。私有 CA 不带 CRL/OCSP，属预期行为：`curl` 加 `--ssl-no-revoke` 即可；Git（OpenSSL）、`Invoke-WebRequest`、浏览器不受影响。
+- 走 CONNECT / SOCKS5 代理进 MITM 的连接**不协商 HTTP/2**，一律按 HTTP/1.1 转发：实测把上游协商到的 `h2` 透传给客户端后，未编译 h2 支持的 Schannel 客户端（本机 `curl.exe` 即典型）会在握手阶段直接报 `SEC_E_UNSUPPORTED_FUNCTION`（0x80090302），整条连接挂掉，代价大于收益。裸隧道（未接管域名）仍可正常协商 `h2`。
+- 0.0.0.45 及更早版本签发的证书没有吊销信息，走 Schannel 且强制吊销检查的客户端（典型是 `curl.exe`）会报 `CRYPT_E_NO_REVOCATION_CHECK`（0x80092012）；0.0.0.46 起已随包发布本机自签 CRL 解决。若把 CONNECT 端口（默认 38457）用防火墙挡住，这条本机 CRL 取不到，严格吊销检查的客户端仍会提示无吊销信息。
 
 ## 协议
 
 本项目基于 [MIT License](LICENSE) 发布，允许商用与二次分发。
+
