@@ -7,6 +7,7 @@ using System.Threading;
 using Avalonia;
 using Tongtu.Core;
 using Tongtu.Core.Ui;
+using Tongtu.Core.Watchdog;
 
 namespace Tongtu.App;
 
@@ -24,6 +25,14 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        // 退出兜底进程分支必须排在单实例锁之前：watchdog 不是一个界面实例，
+        // 让它去抢互斥量会把正在运行的那个窗口「唤醒」，而且永远退不出来。
+        if (ExitWatchdog.TryParseArgs(args, out var watchOwner, out var watchRoot, out var watchPort))
+        {
+            ExitWatchdog.Run(watchOwner, watchRoot, watchPort);
+            return;
+        }
+
         // 单实例必须在最前面：以前没有这道闸，用户重复双击会启动第二份。
         // 第二份拿不到 80/443，会静默降级成一个什么都不干的空壳，
         // 还多一个托盘图标、多一条日志流，用户只会看到"有两个通途"。
@@ -41,6 +50,15 @@ internal static class Program
         NativeCrashGuard.Install(paths.Root);
         AppSession.Begin(paths.Root);
         AppSession.StartHeartbeat();
+
+        // 退出兜底：界面进程被强杀 / 崩溃 / 卸载脚本结束时，hosts 与系统代理没人还原，
+        // 这些域名对整机所有软件就成了「指向没人监听的端口」。这个子进程只等主人消失，
+        // 该还原就还原；正常退出时它醒来发现无事可做，静默结束。
+        ExitWatchdog.TrySpawn(
+            Environment.ProcessId,
+            paths.Root,
+            ExitWatchdog.ReadConnectPort(paths.Root),
+            message => LogFile.AppendFault(message, "WARN"));
 
         // 隐藏自检开关：验证"程序自己崩了"能否留下完整现场。
         // 正常使用不会触发；排查日志链路时手动带 --crash-test 即可复现一次真实的未处理异常。
