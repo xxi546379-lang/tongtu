@@ -2158,7 +2158,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             // 先把脚本落盘并拉起，再还原 hosts：脚本生成失败（目录只读、PowerShell 被策略拦）时
             // hosts 还能保持接管，加速不中断；顺序反过来就会出现「更新失败、状态还显示运行中，
             // 但 GitHub 已经不加速了」——直到用户重启才发现。
-            service.CreateApplyScript(staging, installDirectory, executable, runtime.Options.HttpsPort);
+            service.CreateApplyScript(staging, installDirectory, executable, runtime.Options.HttpsPort, check.LatestVersion);
 
             // 脚本先等 4 秒再杀进程，这段时间本进程仍在监听；还原 hosts 后到新版本接管之间
             // 只有两三秒空窗，此时 hosts 已恢复成真实地址，访问不会断。
