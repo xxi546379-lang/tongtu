@@ -524,6 +524,12 @@ public sealed class AppRuntime : IAsyncDisposable
         return Certs.InstallCa();
     }
 
+    /// <summary>
+    /// 启动后的配置体检：只读、不联网、不改任何设置，回答「现在这套配置是不是最优的」。
+    /// 系统代理不是本程序的内部状态，得由调用方读注册表后作为参数传进来。
+    /// </summary>
+    public ConfigAuditReport AuditConfig(ConfigAuditInput input) => ConfigAudit.Run(this, input);
+
     public void ApplyHosts()
     {
         if (ListenMode == ProxyListenMode.PortDegraded)

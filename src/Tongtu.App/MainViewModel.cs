@@ -54,6 +54,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     private double peakDownloadRate;
     private double peakUploadRate;
     private string statusText = "就绪";
+    private string configAuditText = "配置体检：尚未运行";
     private string logText = string.Empty;
     private string modeText = "hosts 重定向";
     private string linkModeText = "未接管";
@@ -954,6 +955,13 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         private set => SetField(ref statusText, value);
     }
 
+    /// <summary>启动后那次配置体检的一句话结论；界面上直接给用户看「是不是最优」。</summary>
+    public string ConfigAuditText
+    {
+        get => configAuditText;
+        private set => SetField(ref configAuditText, value);
+    }
+
     public string LogText
     {
         get => logText;
@@ -1847,6 +1855,8 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             StatusText = runtime.ListenMode == ProxyListenMode.PortDegraded
                 ? $"443 被占用，已改听 {runtime.Options.HttpsPort}，加速未生效（日志里有处置建议）{line}"
                 : $"HTTP {runtime.Options.HttpPort} / HTTPS {runtime.Options.HttpsPort} / {ssh}{line}";
+
+            ApplyConfigAudit();
         }
         catch (Exception ex)
         {
@@ -1863,8 +1873,44 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     }
 
     /// <summary>
-    /// 保存更新源：写回配置并立即生效，不用重启。空值表示清空（关闭自动更新）。
+    /// 启动后立刻体检一次配置，把「是不是最优」写进状态条。
+    /// 端口自愈、hosts 接管、证书信任是三条独立路径，任何一条静默降级，用户体感只是「今天有点慢」，
+    /// 没人知道哪一步没成；这一层负责把它翻译成一句人话，细节落到运行日志。
     /// </summary>
+    private void ApplyConfigAudit()
+    {
+        var input = new ConfigAuditInput(
+            systemProxy?.IsEnabled ?? false,
+            PacFallback.Directive(runtime.Options.ConnectProxyPort));
+        var report = runtime.AuditConfig(input);
+
+        foreach (var item in report.Items.Where(item => item.Level != AuditLevel.Ok))
+        {
+            var line = $"配置体检 · {item.Name}：{item.Detail}";
+            if (item.Level == AuditLevel.Fail)
+            {
+                runtime.Log.Error(line);
+            }
+            else
+            {
+                runtime.Log.Warn(line);
+            }
+        }
+
+        ConfigAuditText = report.Problems.Length == 0
+            ? $"配置体检：{report.Headline}"
+            : $"配置体检：{report.Headline}——{report.Problems}";
+        runtime.Log.Info(ConfigAuditText);
+
+        StatusText = $"{StatusText} · {report.Verdict switch
+        {
+            AuditLevel.Ok => "配置最优",
+            AuditLevel.Warn => "配置有降级",
+            _ => "配置未生效",
+        }}";
+    }
+
+    /// <summary>保存更新源：写回配置并立即生效，不用重启。空值表示清空（关闭自动更新）。</summary>
     public Task SaveUpdateFeedAsync()
     {
         var value = (UpdateFeedInput ?? string.Empty).Trim();

@@ -503,7 +503,7 @@
               <Border Grid.Row="2" Height="1" Background="{DynamicResource BorderBrush}" />
 
               <ListBox Grid.Row="3" Name="DomainList" ItemsSource="{Binding Domains}"
-                       MaxHeight="200" SelectionChanged="OnDomainSelected" Margin="0,2,0,8">
+                       MaxHeight="168" SelectionChanged="OnDomainSelected" Margin="0,2,0,8">
                 <ListBox.ItemTemplate>
                   <DataTemplate>
                     <Border Height="40" Padding="24,0,20,0" BorderBrush="{DynamicResource BorderBrush}"
@@ -708,7 +708,7 @@
         </Grid>
 
         <!-- ================= 域名诊断 ================= -->
-        <Grid IsVisible="{Binding IsDiagnosePage}" RowDefinitions="Auto,12,Auto,18,Auto,18,*">
+        <Grid IsVisible="{Binding IsDiagnosePage}" RowDefinitions="Auto,12,Auto,18,Auto,18,Auto">
 
           <!-- 顶栏分两层：第一层只有「查哪个域名 + 重跑」。原来把一百多字的口径说明
                塞在标题行里，整行被文字填满、按钮被挤到最右边，读起来像一段被裁断的公告 -->
@@ -769,14 +769,17 @@
           </ItemsControl>
 
           <!-- 结论与建议 -->
-          <Grid Grid.Row="6" ColumnDefinitions="*,20,320">
+          <!-- 结论卡按内容高度收口，单域名诊断不再出现一张占满整屏的大空卡；
+               批量十域名时由 MaxHeight 收住，超过就在卡内滚动 -->
+          <Grid Grid.Row="6" ColumnDefinitions="*,20,320" VerticalAlignment="Top">
             <Border Grid.Column="0" Classes="card" Padding="14">
               <Grid RowDefinitions="Auto,8,*">
                 <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
                   <TextBlock Grid.Column="0" Text="诊断结论" Classes="h2" />
                   <Button Grid.Column="1" Content="复制" Classes="plain" Click="OnCopyDiagnosisClick" />
                 </Grid>
-                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                <ScrollViewer Grid.Row="2" MinHeight="180" MaxHeight="420"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
                   <SelectableTextBlock Text="{Binding DiagnoseText}" FontFamily="Cascadia Mono, Consolas"
                                        FontSize="12" LineHeight="19" Foreground="{DynamicResource Ink2}"
                                        TextWrapping="NoWrap" />
