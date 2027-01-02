@@ -149,15 +149,21 @@ public static class ConfigAudit
         }
 
         // 6. 代理入口：hosts 没接管时，CONNECT / SOCKS5 是用户唯一的用法，端口没起来就是废的。
+        //    但要分清「端口被别人占了」和「端口正由另一个通途实例服务」：后者是正常状态，
+        //    `--audit` 恰好在界面版运行时执行就必然落到这一支，报成降级会吓人（真机见过）。
         if (options.EnableConnectProxy && !runtime.ConnectServer.IsListening)
         {
-            items.Add(new AuditItem("CONNECT 入口", AuditLevel.Warn,
-                $"已启用但 {options.ConnectProxyPort} 没听上，可能是端口被占，浏览器手动设代理会连不上"));
+            items.Add(IsPortAccepting(options.ConnectProxyPort)
+                ? new AuditItem("CONNECT 入口", AuditLevel.Ok, $"{options.ConnectProxyPort} 由另一个实例在监听（本实例未占）")
+                : new AuditItem("CONNECT 入口", AuditLevel.Warn,
+                    $"已启用但 {options.ConnectProxyPort} 没听上，可能是端口被占，浏览器手动设代理会连不上"));
         }
         else if (options.EnableSocks5 && !runtime.Socks5Server.IsListening)
         {
-            items.Add(new AuditItem("SOCKS5 入口", AuditLevel.Warn,
-                $"已启用但 {options.Socks5Port} 没听上，可能是端口被占"));
+            items.Add(IsPortAccepting(options.Socks5Port)
+                ? new AuditItem("SOCKS5 入口", AuditLevel.Ok, $"{options.Socks5Port} 由另一个实例在监听（本实例未占）")
+                : new AuditItem("SOCKS5 入口", AuditLevel.Warn,
+                    $"已启用但 {options.Socks5Port} 没听上，可能是端口被占"));
         }
         else
         {
@@ -165,6 +171,21 @@ public static class ConfigAudit
         }
 
         return new ConfigAuditReport(items);
+    }
+
+    /// <summary>该端口此刻是否有进程在接连接（用来区分「别的程序占用」与「另一个实例在服务」）。</summary>
+    internal static bool IsPortAccepting(int port)
+    {
+        try
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            var connect = client.ConnectAsync(System.Net.IPAddress.Loopback, port);
+            return connect.Wait(300) && client.Connected;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>从 PAC 兜底串里挑出「别人的代理」，纯 DIRECT 返回 null。</summary>

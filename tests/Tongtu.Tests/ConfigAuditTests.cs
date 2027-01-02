@@ -19,6 +19,25 @@ public class ConfigAuditTests
         => Assert.Equal(expected, ConfigAudit.ParseUpstream(directive));
 
     [Fact]
+    public void IsPortAccepting_TrueWhenSomeoneListens_FalseAfterClose()
+    {
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        try
+        {
+            Assert.True(ConfigAudit.IsPortAccepting(port));
+        }
+        finally
+        {
+            listener.Stop();
+        }
+
+        // 关掉之后必须判为「没人听」，否则体检会把「端口空着」说成「另一个实例在服务」。
+        Assert.False(ConfigAudit.IsPortAccepting(port));
+    }
+
+    [Fact]
     public void Verdict_AllOk_IsOptimal()
     {
         var report = new ConfigAuditReport([new AuditItem("a", AuditLevel.Ok, "x")]);
