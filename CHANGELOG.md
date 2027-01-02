@@ -1,4 +1,38 @@
-## 0.0.0.46
+## 0.0.0.47
+修掉「经 CONNECT / SOCKS5 / PAC 访问 GitHub 静态资源域名一律证书错」的问题——hosts 直连路径一直是好的，
+所以这个问题只在开了 PAC 或用了 SOCKS5 的机器上暴露。
+
+- **问题（P1）**：`*.githubusercontent.com` 这类域名在上游的真实证书恒为 `*.githubassets.com`
+  （Fastly 兜底时甚至是 `default.ssl.fastly.net`），配置里因此写了 `TlsIgnoreNameMismatch`。
+  但同一个规则里还留着 0.0.0.46 之前为绕开吊销检查加的 `BareTunnelFirst=true`，于是 CONNECT 先走裸隧道，
+  把上游那张**对不上号**的证书原样交给客户端：严格校验的客户端直接
+  `schannel: SNI or certificate check failed: SEC_E_WRONG_PRINCIPAL`（curl exit 60）。
+  实测 `curl --socks5-hostname 127.0.0.1:38456 https://raw.githubusercontent.com/...` 与
+  `curl -x http://127.0.0.1:38457 https://raw.githubusercontent.com/...` 全部失败，
+  多次是 `server closed abruptly`。PAC 里这些域名正是走 PROXY，所以浏览器同样中招。
+- **修复**：`ShouldSkipBareTunnel` 增加一条硬判据——规则里声明放宽证书名校验
+  （`RelaxNameCheck`）的域名，443 上一律跳过裸隧道直接 MITM：裸隧道在这个前提下的唯一结果
+  就是把一张对不上的证书交给客户端，MITM 才能签发与请求域名同名的叶证书。
+  裸隧道只保留给上游真证书名能对得上的域名（github.com、api.github.com 等，`BareTunnelFirst` 语义不变）。
+  打包默认配置同步去掉 `*.githubusercontent.com` 的 `BareTunnelFirst`，避免下一个人照着旧配置理解。
+- 0.0.46 的 CRL 落地后，`BareTunnelFirst` 原本要绕的吊销检查已经不存在，这条开关对放宽域名彻底失去意义。
+- **顺带修掉一个会整域名瘫痪的隐患（P1）**：`SslStreamCertificateContext.Create` 内部强制做吊销校验
+  （`RevocationFlag=ExcludeRoot`，离线模式下只认本机缓存的 CRL），而我们的 CA 是自签的，
+  机器上没有它的 CRL 缓存时链引擎只会给 `RevocationStatusUnknown`，context 直接建不出来，
+  异常抛在握手路径上就是该域名的 MITM 全挂。复现方式是新建一套 CA（新数据目录/新装机器）后第一次签发。
+  修三处：① 没配本机 CRL 端点时不挂分发点（挂一条取不到的分发点比不挂更糟，链引擎判「有地方可查但查不到」）；
+  ② context 构建失败不再抛异常，降级为只下发叶证书（中间 CA 同时装进当前用户「中间证书颁发机构」存储，
+      Windows 客户端照样能补全链）；③ 失败路径不再释放调用方持有的证书（早先那句 `Dispose` 会让调用方拿到
+     失效句柄，后续握手报 `m_safeCertContext is an invalid handle`）。
+  另外中间 CA 的「缺分发点就重签」判据加了前提：只有配了 CRL 端点时才重签，否则每次启动都会白重签一套。
+  单测 1219/1219（新增桩 CRL 端点，`BranchC32` 的分发点用例改成真起服务端再签发）。
+
+验证（0.0.0.47 部署后实测，进程 19400 + watchdog 15228）：
+- 证书探针：直连 443 与经 CONNECT 两条路径下发的都是 `CN=raw.githubusercontent.com`（Tongtu Intermediate CA），
+  修复前 CONNECT 路径拿到的是 `CN=default.ssl.fastly.net`（GlobalSign）。
+- `curl -x 38457`：raw 200（1.02 s）、github.com 200（1.16 s）、api 200（0.63 s）、objects 404（正常，1.2–2.0 s）。
+- `curl --socks5-hostname 38456`：raw 200（0.74 s）、gist 302（0.81 s）；修复前两者均 exit 56/60。
+- hosts 直连路径不变：github 200、raw 200。单测 1219/1219（`BareTunnelSkipTests` 补 2 条放宽域名判据）。## 0.0.0.46
 修掉「hosts 接管之后，命令行与 Schannel 客户端一律握手失败」这条硬故障，并补三处协议边角。
 
 - **主缺陷（P1）**：接管域名经 hosts 指向 127.0.0.1 后，本机下发的是我方中间 CA 签的叶证书；

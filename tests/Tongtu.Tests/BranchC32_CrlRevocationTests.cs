@@ -98,25 +98,41 @@ public sealed class BranchC32_CrlRevocationTests
     [Fact]
     public void LeafAndIntermediate_CarryCrlDistributionPoints()
     {
+        // 签发时链引擎要能取到分发点指向的那条 CRL，否则上下文构建失败（这是真实行为，
+        // 不是测试噪声：生产里这条端点就是连通代理自己）。所以这里起一个本机桩服务。
         var dir = TestEnv.NewTempDir();
-        using var service = new CertService(dir, new LogBus(), cleanStoreOnStart: false, crlHttpBaseUrl: "http://127.0.0.1:38457");
+        const int port = 38498;
+        using var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        using var stop = new CancellationTokenSource();
+        var serving = Task.Run(() => ServeCrlAsync(listener, dir, stop));
 
-        using var leaf = service.GetOrCreateServerCert("localhost");
-        Assert.NotNull(leaf);
-        var leafPoints = leaf!.Extensions["2.5.29.31"];
-        Assert.NotNull(leafPoints);
-        var text = Convert.ToHexString(leafPoints!.RawData);
-        Assert.Contains(Convert.ToHexString(Encoding.ASCII.GetBytes("http://127.0.0.1:38457/tongtu-leaf.crl")), text);
+        try
+        {
+            using var service = new CertService(dir, new LogBus(), cleanStoreOnStart: false, crlHttpBaseUrl: $"http://127.0.0.1:{port}");
 
-        Assert.True(File.Exists(service.LeafCrlPath));
-        Assert.True(File.Exists(service.RootCrlPath));
+            using var leaf = service.GetOrCreateServerCert("localhost");
+            Assert.NotNull(leaf);
+            var leafPoints = leaf!.Extensions["2.5.29.31"];
+            Assert.NotNull(leafPoints);
+            var text = Convert.ToHexString(leafPoints!.RawData);
+            Assert.Contains(Convert.ToHexString(Encoding.ASCII.GetBytes($"http://127.0.0.1:{port}/tongtu-leaf.crl")), text);
 
-        using var intermediate = new X509Certificate2(service.IntermediateCertPath);
-        var intermediatePoints = intermediate.Extensions["2.5.29.31"];
-        Assert.NotNull(intermediatePoints);
-        Assert.Contains(
-            Convert.ToHexString(Encoding.ASCII.GetBytes("http://127.0.0.1:38457/tongtu-root.crl")),
-            Convert.ToHexString(intermediatePoints!.RawData));
+            Assert.True(File.Exists(service.LeafCrlPath));
+            Assert.True(File.Exists(service.RootCrlPath));
+
+            using var intermediate = new X509Certificate2(service.IntermediateCertPath);
+            var intermediatePoints = intermediate.Extensions["2.5.29.31"];
+            Assert.NotNull(intermediatePoints);
+            Assert.Contains(
+                Convert.ToHexString(Encoding.ASCII.GetBytes($"http://127.0.0.1:{port}/tongtu-root.crl")),
+                Convert.ToHexString(intermediatePoints!.RawData));
+        }
+        finally
+        {
+            stop.Cancel();
+            listener.Stop();
+        }
     }
 
     [Fact]
@@ -151,48 +167,7 @@ public sealed class BranchC32_CrlRevocationTests
         listener.Start();
         using var stop = new CancellationTokenSource();
 
-        var serving = Task.Run(async () =>
-        {
-            while (!stop.IsCancellationRequested)
-            {
-                TcpClient client;
-                try
-                {
-                    client = await listener.AcceptTcpClientAsync(stop.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
-                }
-
-                _ = Task.Run(async () =>
-                {
-                    using (client)
-                    {
-                        var stream = client.GetStream();
-                        var buffer = new byte[2048];
-                        var read = await stream.ReadAsync(buffer, stop.Token);
-                        var requestLine = Encoding.ASCII.GetString(buffer, 0, read).Split('\r')[0];
-                        var target = requestLine.Split(' ').ElementAtOrDefault(1) ?? string.Empty;
-                        var file = Path.Combine(dir, Path.GetFileName(target));
-                        var body = File.Exists(file) ? await File.ReadAllBytesAsync(file) : [];
-                        var code = body.Length > 0 ? "200 OK" : "404 Not Found";
-                        var head = $"HTTP/1.1 {code}\r\nContent-Type: application/pkix-crl\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
-                        await stream.WriteAsync(Encoding.ASCII.GetBytes(head), stop.Token);
-                        if (body.Length > 0)
-                        {
-                            await stream.WriteAsync(body, stop.Token);
-                        }
-
-                        await stream.FlushAsync(stop.Token);
-                    }
-                });
-            }
-        });
+        var serving = Task.Run(() => ServeCrlAsync(listener, dir, stop));
 
         try
         {
@@ -216,6 +191,56 @@ public sealed class BranchC32_CrlRevocationTests
             stop.Cancel();
             listener.Stop();
             await Task.WhenAny(serving, Task.Delay(2000));
+        }
+    }
+
+    /// <summary>
+    /// 极简本机 CRL 端点：只按请求路径从 <paramref name="dir"/> 里取同名文件返回。
+    /// 被测证书签发时会去取这条 CRL，没有它链构建必然失败，所以测试里必须真有一个端点。
+    /// </summary>
+    private static async Task ServeCrlAsync(TcpListener listener, string dir, CancellationTokenSource stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(stop.Token);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+                return;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                using (client)
+                {
+                    try
+                    {
+                        var stream = client.GetStream();
+                        var buffer = new byte[2048];
+                        var read = await stream.ReadAsync(buffer, stop.Token);
+                        var requestLine = Encoding.ASCII.GetString(buffer, 0, read).Split('\r')[0];
+                        var target = requestLine.Split(' ').ElementAtOrDefault(1) ?? string.Empty;
+                        var file = Path.Combine(dir, Path.GetFileName(target));
+                        var body = File.Exists(file) ? await File.ReadAllBytesAsync(file, stop.Token) : [];
+                        var code = body.Length > 0 ? "200 OK" : "404 Not Found";
+                        var head = $"HTTP/1.1 {code}\r\nContent-Type: application/pkix-crl\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(head), stop.Token);
+                        if (body.Length > 0)
+                        {
+                            await stream.WriteAsync(body, stop.Token);
+                        }
+
+                        await stream.FlushAsync(stop.Token);
+                    }
+                    catch (Exception)
+                    {
+                        // 测试结束时端点被掐断是正常路径，这里不需要处理。
+                    }
+                }
+            });
         }
     }
 }

@@ -212,7 +212,7 @@ public sealed class ProxyServer : IAsyncDisposable
         var domain = string.IsNullOrWhiteSpace(serverName) ? "localhost" : serverName;
         var certificate = certs.GetOrCreateServerCert(domain);
         var certificateContext = certs.GetOrCreateServerCertContext(domain);
-        if (certificate is null || certificateContext is null)
+        if (certificate is null)
         {
             // 未命中签发白名单：不下发证书，握手直接失败
             return ValueTask.FromResult(new SslServerAuthenticationOptions
@@ -221,9 +221,11 @@ public sealed class ProxyServer : IAsyncDisposable
             });
         }
 
+        // context 只是让链完整下发；建不出来时退回只下发叶证书
+        // （中间 CA 已在用户「中间证书颁发机构」存储里，Windows 客户端仍能补全链）。
         return ValueTask.FromResult(new SslServerAuthenticationOptions
         {
-            ServerCertificate = certificate,
+            ServerCertificate = certificateContext is null ? certificate : null,
             ServerCertificateContext = certificateContext,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
         });

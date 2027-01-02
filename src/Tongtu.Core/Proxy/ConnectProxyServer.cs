@@ -453,7 +453,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 var preferMitm = ShouldSkipBareTunnel(port, config);
                 if (preferMitm)
                 {
-                    log.Detail($"CONNECT {host}:{port} 规则要求不发 SNI，跳过裸隧道直接走 MITM");
+                    log.Detail($"CONNECT {host}:{port} 裸隧道拿到的上游证书对不上域名（或规则要求不发 SNI），直接走 MITM");
                 }
 
                 for (var attempt = 0; attempt < (preferMitm ? 0 : 2); attempt++)
@@ -674,7 +674,8 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         var certificateContext = certs.GetOrCreateServerCertContext(host);
-        if (certificateContext is null)
+        var certificate = certificateContext is null ? certs.GetOrCreateServerCert(host) : null;
+        if (certificateContext is null && certificate is null)
         {
             log.Warn($"CONNECT MITM 回退跳过：{host} 未在证书签发白名单");
             return false;
@@ -688,6 +689,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
             await tls.AuthenticateAsServerAsync(
                 new SslServerAuthenticationOptions
                 {
+                    ServerCertificate = certificate,
                     ServerCertificateContext = certificateContext,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 },
@@ -2096,10 +2098,25 @@ public sealed class ConnectProxyServer : IAsyncDisposable
     /// </summary>
     internal static bool ShouldSkipBareTunnel(int port, RouteRule config)
     {
+        if (port != 443)
+        {
+            return false;
+        }
+
+        // 配置里声明「忽略上游证书名不匹配」的域名，裸隧道等于把一张对不上号的证书直接交给客户端：
+        // 实测经 CONNECT 访问 raw.githubusercontent.com 拿回的是 Fastly 的 default.ssl.fastly.net，
+        // 严格校验的客户端一律 WRONG_PRINCIPAL（curl exit 60），比 MITM 更糟。
+        // 这类域名只能由我方 MITM 签发同名校书；BareTunnelFirst 是 0.0.46 之前为绕开吊销检查
+        // 留的开关，本机 CRL 落地后它已没有存在意义，所以这里的判断优先于它。
+        if (config.RelaxNameCheck)
+        {
+            return true;
+        }
+
         // BareTunnelFirst：明知裸隧道多半被 RST，也要先试一次——
-        // 走 schannel 的 git/curl 严格校验吊销，MITM 叶证书一律被拒（0x80092012），
-        // 只有裸隧道（上游真证书）能让它们通。失败后照常回退 MITM，不改变其它客户端的行为。
-        return port == 443 && !config.SendSni && !config.BareTunnelFirst;
+        // 这类域名（github.com / api.github.com）上游真证书名是对得上的，裸隧道能给到真证书。
+        // 失败后照常回退 MITM，不改变其它客户端的行为。
+        return !config.SendSni && !config.BareTunnelFirst;
     }
 
     /// <summary>

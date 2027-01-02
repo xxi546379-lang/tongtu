@@ -60,8 +60,10 @@ public sealed class CertService : IDisposable
     /// <c>SslStreamCertificateContext.Create</c> 会在 <c>OpenSslX509ChainProcessor.FindFirstChain</c>
     /// 里抛 NullReferenceException（CI 在 ubuntu-latest 上实测到），
     /// 一次并发就足以让某个 HTTPS 握手直接失败；构建一次只要几毫秒，串行化代价可以忽略。
-    /// </summary>
-    private readonly object chainGate = new();
+    /// 闸门是 static 的：Windows 链引擎（Crypt32）在进程内多实例并发构建时同样会抛
+    /// 「An unknown chain building error occurred」，单测里几十个 CertService 实例并行就会撞上
+    /// （整跑 1219 例时稳定失败 8 例，单独跑那几组却全过）。进程内串行才是稳的。
+    private static readonly object chainGate = new();
     private readonly object crlGate = new();
     private readonly Dictionary<string, LinkedListNode<CachedCert>> cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CachedCert> cacheOrder = new();
@@ -104,14 +106,13 @@ public sealed class CertService : IDisposable
     /// <summary>中间 CA 的 CRL（由根 CA 签发）。</summary>
     public string RootCrlPath { get; }
 
-    private string LeafCrlUrl => new Uri(LeafCrlPath).AbsoluteUri;
-
-    private string RootCrlUrl => new Uri(RootCrlPath).AbsoluteUri;
-
     /// <summary>
-    /// 本机 CRL 的 HTTP 端点（连通代理端口上的 <c>/tongtu.crl</c>）。
+    /// 本机 CRL 的 HTTP 端点（连通代理端口上的 <c>/tongtu-leaf.crl</c>）。
     /// 实测 file:// 分发点在 Windows 链引擎里会被判成 OfflineRevocation（从不去读那个文件），
-    /// http:// 指向本机才能真的取到；所以两者都挂，http 在前。
+    /// 只有 http:// 指向本机才真能取到。所以没配 http 端点时干脆不挂分发点：
+    /// 挂一个取不到的分发点会让链引擎认定「有地方可查但查不到」，
+    /// <c>SslStreamCertificateContext.Create</c> 直接抛 unknown chain building error，
+    /// 后果是该域名所有 MITM 握手全挂——比不挂分发点更糟。
     /// </summary>
     private readonly string? crlHttpBaseUrl;
 
@@ -122,9 +123,9 @@ public sealed class CertService : IDisposable
 
     public string? RootCrlHttpUrl => crlHttpBaseUrl is null ? null : $"{crlHttpBaseUrl}/{RootCrlFileName}";
 
-    private string[] LeafCrlUrls => crlHttpBaseUrl is null ? [LeafCrlUrl] : [crlHttpBaseUrl + "/" + LeafCrlFileName, LeafCrlUrl];
+    private string[] LeafCrlUrls => crlHttpBaseUrl is null ? [] : [crlHttpBaseUrl + "/" + LeafCrlFileName];
 
-    private string[] RootCrlUrls => crlHttpBaseUrl is null ? [RootCrlUrl] : [crlHttpBaseUrl + "/" + RootCrlFileName, RootCrlUrl];
+    private string[] RootCrlUrls => crlHttpBaseUrl is null ? [] : [crlHttpBaseUrl + "/" + RootCrlFileName];
 
     /// <summary>当前缓存的域名证书数量，用于容量验收。</summary>
     public int ServerCertCacheCount
@@ -433,10 +434,24 @@ public sealed class CertService : IDisposable
         // （每换一次数据目录/重装就新增一套），链引擎在大量同名证书里选错签发者会直接失败，
         // 表现为 SslStreamCertificateContext.Create 抛 "unknown chain building error"，
         // 后果是所有 HTTPS MITM 握手全挂。这里显式声明只信任自己的根。
-        SslStreamCertificateContext context;
+        //
+        // 而且这条 API 内部强制做吊销校验（RevocationFlag=ExcludeRoot），我们的 CA 是自签的，
+        // 机器上没有它的 CRL 缓存时链引擎只会给 RevocationStatusUnknown，于是 context 建不出来。
+        // 这属于「我们自己那一级用不上」的校验：握手真正需要的只是叶证书 + 中间 CA。
+        // 所以建不出来就降级为「只给叶证书 + 中间 CA 已装进本机中间证书存储」，
+        // 绝不能把异常抛到握手路径上——那等于该域名全部 MITM 立刻不可用。
+        SslStreamCertificateContext? context;
         lock (chainGate)
         {
-            context = BuildContext(domain, certificate, chain);
+            try
+            {
+                context = BuildContext(domain, certificate, chain);
+            }
+            catch (Exception ex)
+            {
+                context = null;
+                log.Warn($"为 {domain} 构建证书上下文失败，降级为只发送叶证书：{ex.Message}");
+            }
         }
 
         return new CachedCert(domain, certificate, context);
@@ -451,6 +466,7 @@ public sealed class CertService : IDisposable
         X509Certificate2 certificate,
         X509Certificate2Collection chain)
     {
+        string? firstFailure = null;
         try
         {
             var trust = SslCertificateTrust.CreateForX509Collection(
@@ -460,6 +476,7 @@ public sealed class CertService : IDisposable
         }
         catch (Exception ex)
         {
+            firstFailure = ex.Message;
             // Linux/OpenSSL 并发构建链时实测会抛 NullReferenceException，
             // 这里不能只接 CryptographicException，否则异常直接冒到握手层。
             log.Warn($"为 {domain} 按自定义信任构建证书上下文失败，退回默认信任：{ex.Message}");
@@ -478,10 +495,80 @@ public sealed class CertService : IDisposable
             }
         }
 
-        certificate.Dispose();
+        // 离线模式只认本机缓存里的 CRL。新装/换数据目录（CA 变了）后缓存里那条 CRL 对不上号，
+        // 链引擎给出 RevocationStatusUnknown，这里必须允许联网重取一次（取的就是自己那条本机
+        // CRL 端点，127.0.0.1 往返），否则该域名会一直握手失败。
+        try
+        {
+            var trust = SslCertificateTrust.CreateForX509Collection(
+                new X509Certificate2Collection(rootPublic.Value),
+                sendTrustInHandshake: false);
+            return SslStreamCertificateContext.Create(certificate, chain, offline: false, trust: trust);
+        }
+        catch (Exception ex)
+        {
+            last = ex;
+            log.Warn($"为 {domain} 在线构建证书上下文失败：{ex.Message}");
+        }
+
+        var detail = DescribeChainFailure(certificate, chain);
+        // 注意：这里的证书归调用方（缓存）所有，失败时绝不能 Dispose，
+        // 否则调用方拿到的就是一个失效句柄（后续握手报 m_safeCertContext is an invalid handle）。
+        // 把首次「自定义信任」失败的原因一并带出来：两条路径失败原因往往不同（前者可能是
+        // 自定义 trust 不接受 CRL 分发点，后者是链上确实缺件），只报最后一条会把诊断带偏。
         throw new CryptographicException(
-            $"为 {domain} 构建证书上下文失败（已重试）：{last?.Message}",
+            $"为 {domain} 构建证书上下文失败（已重试）：{last?.Message}"
+            + (firstFailure is null ? string.Empty : $"；自定义信任构建失败原因：{firstFailure}")
+            + detail,
             last);
+    }
+
+    private string DescribeChainFailure(X509Certificate2 certificate, X509Certificate2Collection extras)
+    {
+        var parts = new List<string>
+        {
+            $"叶子有私钥={certificate.HasPrivateKey}",
+            $"链项={extras.Count}",
+        };
+
+        foreach (var policy in new (string Name, X509RevocationMode Mode, bool ServerAuth)[]
+                 {
+                     ("NoCheck", X509RevocationMode.NoCheck, false),
+                     ("Offline+ServerAuth", X509RevocationMode.Offline, true),
+                     ("Create策略", X509RevocationMode.Offline, false),
+                 })
+        {
+            try
+            {
+                using var probe = new X509Chain();
+                probe.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                probe.ChainPolicy.CustomTrustStore.Add(rootPublic.Value);
+                probe.ChainPolicy.ExtraStore.AddRange(extras);
+                probe.ChainPolicy.RevocationMode = policy.Mode;
+                if (policy.ServerAuth)
+                {
+                    probe.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+                }
+
+                if (policy.Name == "Create策略")
+                {
+                    probe.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+                    probe.ChainPolicy.DisableCertificateDownloads = true;
+                }
+
+                var ok = probe.Build(certificate);
+                var status = probe.ChainStatus
+                    .Select(item => $"{item.Status}")
+                    .ToArray();
+                parts.Add($"{policy.Name}:{ok}/{(status.Length == 0 ? "clean" : string.Join("|", status))}");
+            }
+            catch (Exception ex)
+            {
+                parts.Add($"{policy.Name}:探测异常 {ex.Message}");
+            }
+        }
+
+        return "；诊断=" + string.Join(" ", parts);
     }
 
     private static string Normalize(string domain)
@@ -557,7 +644,39 @@ public sealed class CertService : IDisposable
     private X509Certificate2 LoadOrCreateIntermediate()
     {
         using var gate = AcquireCaGate("intermediate");
-        return LoadOrCreateIntermediateCore();
+        var intermediate = LoadOrCreateIntermediateCore();
+        EnsureIntermediateInStore(intermediate);
+        return intermediate;
+    }
+
+    /// <summary>
+    /// 把中间 CA 装进当前用户的「中间证书颁发机构」存储。服务器端降级为只发叶证书时，
+    /// Windows 客户端就靠这一条把链补全；写中间证书存储不弹确认框，失败只记警告。
+    /// </summary>
+    private void EnsureIntermediateInStore(X509Certificate2 intermediate)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            using var publicCert = new X509Certificate2(intermediate.Export(X509ContentType.Cert));
+            using var store = new X509Store(StoreName.CertificateAuthority, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+            if (store.Certificates.Find(X509FindType.FindByThumbprint, publicCert.Thumbprint, false).Count > 0)
+            {
+                return;
+            }
+
+            store.Add(publicCert);
+            log.Info("中间 CA 已装入当前用户“中间证书颁发机构”存储，客户端可自行补全证书链");
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"中间 CA 写入“中间证书颁发机构”存储失败（不影响代理，客户端需靠服务器下发链）：{ex.Message}");
+        }
     }
 
     /// <summary>
@@ -621,7 +740,7 @@ public sealed class CertService : IDisposable
         }
     }
 
-    private sealed record CachedCert(string Domain, X509Certificate2 Certificate, SslStreamCertificateContext Context);
+    private sealed record CachedCert(string Domain, X509Certificate2 Certificate, SslStreamCertificateContext? Context);
 
     private X509Certificate2 LoadOrCreateRootCore()
     {
@@ -745,7 +864,8 @@ public sealed class CertService : IDisposable
 
             // 0.0.0.45 及更早签的中间 CA 没有 CRL 分发点：Schannel 校验这一级时拿不到吊销信息，
             // 整条握手以 CRYPT_E_NO_REVOCATION_CHECK 失败（curl 直连必中）。同样重签，根 CA 不动。
-            if (!HasCrlDistributionPoint(existing))
+            // 没配本机 CRL 端点时本来就不挂分发点（挂一个取不到的更糟），此时不做这条判据。
+            if (crlHttpBaseUrl is not null && !HasCrlDistributionPoint(existing))
             {
                 log.Warn("中间 CA 缺少 CRL 分发点（Schannel 会判吊销状态未知），已重新签发中间 CA（根 CA 不变，无需重装证书）");
                 existing.Dispose();
@@ -816,7 +936,10 @@ public sealed class CertService : IDisposable
             new X509Extension(OcspNoCheckOid, OcspNoCheckValue, critical: false));
         // Schannel 的 CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT 会连中间 CA 一起校验，
         // 所以这一级同样要有可查的吊销信息，指向根 CA 签的那份 CRL。
-        request.CertificateExtensions.Add(CrlBuilder.DistributionPoints(RootCrlUrls));
+        if (RootCrlUrls.Length > 0)
+        {
+            request.CertificateExtensions.Add(CrlBuilder.DistributionPoints(RootCrlUrls));
+        }
 
         using var certificate = request.Create(
             root.Value,
@@ -867,7 +990,10 @@ public sealed class CertService : IDisposable
         // 但 ocsp-nocheck 只在「本来有地方可查」时才省一次往返；链上完全没有任何吊销信息时
         // Schannel 仍然以 CRYPT_E_NO_REVOCATION_CHECK 中止（curl.exe 必中）。
         // 所以再挂一条本机 CRL 分发点，链引擎读到「Good」即放行。
-        request.CertificateExtensions.Add(CrlBuilder.DistributionPoints(LeafCrlUrls));
+        if (LeafCrlUrls.Length > 0)
+        {
+            request.CertificateExtensions.Add(CrlBuilder.DistributionPoints(LeafCrlUrls));
+        }
 
         using var certificate = request.Create(
             intermediate.Value,

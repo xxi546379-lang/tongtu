@@ -74,9 +74,10 @@ public sealed class BranchC29_OcspNoCheckEncodingTests
 
         Assert.True(chain.Build(leaf!), string.Join("; ", chain.ChainStatus.Select(s => s.StatusInformation)));
 
-        var leafCrl = leaf!.Extensions["2.5.29.31"]; // CRL Distribution Points
-        var leafOcsp = leaf.Extensions["1.3.6.1.5.5.7.48.1"]; // Authority Information Access
-        Assert.NotNull(leafCrl);
+        // 分发点只在配了本机 CRL 端点时才挂（挂一条取不到的会让链构建失败，
+        // 见 CertService.LeafCrlUrls 注释）；这里没配端点，所以只钉「不给 AIA/OCSP」。
+        // 「配了端点就必须有分发点」由 BranchC32_CrlRevocationTests 验收。
+        var leafOcsp = leaf!.Extensions["1.3.6.1.5.5.7.48.1"]; // Authority Information Access
         Assert.True(leafOcsp is null);
     }
 }
