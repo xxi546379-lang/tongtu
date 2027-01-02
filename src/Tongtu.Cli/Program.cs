@@ -6,6 +6,7 @@ using Tongtu.Core.Diagnostics;
 using Tongtu.Core.Update;
 using Tongtu.Core.Bundle;
 using Tongtu.Core.DomainResolve;
+using Tongtu.Core.Network;
 using Tongtu.Core.Proxy;
 
 Console.OutputEncoding = Encoding.UTF8;
@@ -78,7 +79,7 @@ if (args.Length > 0 && valueFlags.Contains(args[^1]))
 // 程序照常按默认配置运行，用户以为改成功、自动化也拿不到失败信号。
 var knownFlags = new HashSet<string>(StringComparer.Ordinal)
 {
-    "--version", "-v", "--help", "-h", "--runtime-id", "--selftest", "--inspect", "--serve",
+    "--version", "-v", "--help", "-h", "--runtime-id", "--selftest", "--inspect", "--audit", "--serve",
     "--apply-hosts", "--restore-hosts", "--install-ca", "--clean-certs", "--resolve",
     "--check-update", "--download-update", "--apply-update", "--install-dir", "--pac", "--config", "--http-port", "--https-port",
     "--ssh-port", "--ssh443-port", "--https-backend-port", "--sniff-timeout", "--git-port",
@@ -581,6 +582,11 @@ if (args.Contains("--inspect"))
     return await RunInspectionAsync(runtime);
 }
 
+if (args.Contains("--audit"))
+{
+    return await RunAuditAsync(runtime, options);
+}
+
 if (args.Contains("--exit-check"))
 {
     return await RunExitCheckAsync(runtime, options);
@@ -792,6 +798,57 @@ static async Task<int> RunSelfTestAsync(AppRuntime runtime)
     return success > 0 ? 0 : 1;
 }
 
+/// <summary>
+/// 配置体检的命令行版：把界面版启动时那套「当前是不是最优配置」的结论原样打出来，
+/// 并用退出码区分结论——0 最优、2 可用但有降级、1 没生效。
+/// 用它可以在脚本 / 自动化里判断一次自动配置到底成没成，不必去翻界面状态条。
+/// 会短暂起一次服务（体检要真听上端口），跑完即释放，不会留下 hosts 或系统代理改动。
+/// </summary>
+static async Task<int> RunAuditAsync(AppRuntime runtime, TongtuOptions options)
+{
+    try
+    {
+        await runtime.StartProxyAsync();
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"启动失败：{ex.Message}");
+        return 1;
+    }
+
+    try
+    {
+        // 系统代理是否被本程序接管：只读注册表，不做任何写入。
+        var proxyOn = new SystemProxySwitch(runtime.Paths.Root, options.ConnectProxyPort).IsEnabled;
+        var report = runtime.AuditConfig(
+            new ConfigAuditInput(proxyOn, PacFallback.Directive(options.ConnectProxyPort)));
+
+        foreach (var item in report.Items)
+        {
+            var mark = item.Level switch
+            {
+                AuditLevel.Ok => "✓",
+                AuditLevel.Warn => "!",
+                _ => "✗",
+            };
+            Console.WriteLine($"{mark} {item.Name,-12}{item.Detail}");
+        }
+
+        var todo = report.Problems;
+        Console.WriteLine($"\n体检结论：{report.Headline}" + (todo.Length == 0 ? string.Empty : $"——{todo}"));
+        return report.Verdict switch
+        {
+            AuditLevel.Ok => 0,
+            AuditLevel.Warn => 2,
+            _ => 1,
+        };
+    }
+    finally
+    {
+        await runtime.DisposeAsync();
+    }
+}
+
 static async Task<int> RunInspectionAsync(AppRuntime runtime)
 {
     Console.WriteLine($"开始巡检 {runtime.Options.ProbeDomains.Length} 个域名...\n");
@@ -930,6 +987,7 @@ static void PrintHelp()
           tongtu-cli --version                  显示版本与运行时标识
           tongtu-cli --selftest                 解析并复验所有探测域名
           tongtu-cli --inspect                  执行一次自动巡检
+          tongtu-cli --audit                    体检当前配置是否最优（退出码 0 最优 / 2 有降级 / 1 未生效）
           tongtu-cli --serve                    启动本地 MITM 反向代理 + SSH/Git 转发 + 自动巡检
           tongtu-cli --apply-hosts              写入 hosts（需管理员/root）
           tongtu-cli --restore-hosts            还原 hosts

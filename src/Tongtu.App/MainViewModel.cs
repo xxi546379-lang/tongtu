@@ -2282,7 +2282,17 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             }
             else
             {
-                StatusText = "代理已停止";
+                // 没还原掉 host 时不能只说「代理已停止」：域名还解析到这个没人监听的端口，
+                // 用户关掉窗口后发现这些站点全打不开，会以为是网络坏了。
+                if (hostsGuard.HostsApplied || runtime.Hosts.IsApplied())
+                {
+                    StatusText = "代理已停止，但 hosts 仍指向本机且当前没有权限还原：这些域名在重新接管前会打不开；点「以管理员重启」后再停一次即可还原";
+                    runtime.Log.Warn("停止代理后 hosts 未还原（当前无管理员权限）：域名仍指向无人监听的 127.0.0.1，程序退出后这些站点不可用");
+                }
+                else
+                {
+                    StatusText = "代理已停止";
+                }
             }
         }
         catch (Exception ex)

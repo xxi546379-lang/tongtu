@@ -83,6 +83,14 @@ public static class ConfigAudit
             // 以「实际生效」为准，而不是以「有没有权限」为准：刚写完的瞬间写句柄可能被短暂独占，
             // 按权限判会把一次成功接管误报成没接管（0.0.0.54 真机上就是这样）。
             items.Add(new AuditItem("hosts 接管", AuditLevel.Ok, $"{domains.Length} 个域名指向 {options.ListenAddress}"));
+
+            // 但「现在生效」不等于「退出后没事」：没有管理员权限就还原不了 hosts，
+            // 程序一关这些域名全指向没人监听的端口。这一条必须说出来，否则用户只会觉得网断了。
+            if (!runtime.Hosts.CanWrite())
+            {
+                items.Add(new AuditItem("hosts 还原", AuditLevel.Warn,
+                    "当前没有管理员权限：退出时 hosts 还原不了，退出后这些域名会打不开；点「以管理员重启」后再停用即可还原"));
+            }
         }
         else if (!runtime.Hosts.CanWrite())
         {
