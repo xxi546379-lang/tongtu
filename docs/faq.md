@@ -21,7 +21,7 @@
 根证书没装或装了旧的：
 
 - 界面点「安装证书」→ 系统弹窗选「是」→ 重启浏览器。
-- 证书只装到「当前用户 → 受信任的根证书颁发机构」，不影响其他用户，也不写 `LocalMachine`。
+- 证书装到「本地计算机 → 受信任的根证书颁发机构」（需要管理员），当前用户存储里也会留一份，卸载时一并清理。
 - 证书到期前 90 天，界面会提示「还有 N 天到期，建议点安装证书换新证」；换新证时旧证自动清理。
 
 ## 三、命令行工具报证书错误
@@ -31,8 +31,14 @@
 | 工具 | 现象 | 处置 |
 |---|---|---|
 | `git` | `SSL peer certificate or SSH remote key was not OK` | 导出根证书为 PEM（`certutil -encode` 或在证书管理器导出），设置 `http.sslBackend=openssl` + `http.sslCAInfo=<pem>` |
-| `curl` | `schannel: CRYPT_E_NO_REVOCATION_CHECK` | 加 `--ssl-no-revoke`；或改走 `127.0.0.1:38457` 拿真证书 |
-| `PowerShell` / .NET | 一般正常 | 用的是系统证书库，链上有 `OCSP 不撤销检查` 扩展，不需要额外配置 |
+| `curl`（Windows 自带 Schannel 版） | `schannel: CRYPT_E_NO_REVOCATION_CHECK (0x80092012)`，退出码 35 | 加 `--ssl-no-revoke`；或 `-x http://127.0.0.1:38457` 走 CONNECT 拿真证书 |
+| `PowerShell` / .NET | 一般正常 | 用的系统证书库，默认不做吊销检查（`ServicePointManager.checkCertificateRevocationList=false`），不需要额外配置 |
+
+关于 `--ssl-no-revoke`：Windows 的链校验在「检查吊销」时会要求 CRL/OCSP，私有 CA 没有这两个端点，
+所以 Schannel 客户端会直接判失败。证书上带 `id-pkix-ocsp-nocheck`（DER NULL）只是 RFC 层面的声明，
+**Windows 的 CryptoAPI 链校验并不因它跳过检查**（实测：叶证书与中间 CA 都带该扩展，仍报
+`RevocationStatusUnknown`）。要实现「不带参数也能用」必须由本机提供 CRL，本项目明确不做（见
+`docs/optimization-roadmap.md`「明确不做」）。
 
 ## 四、端口被占用 / 启动进降级模式
 

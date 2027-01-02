@@ -1,3 +1,28 @@
+## 0.0.0.43
+继续对运行中的实例做压力与协议层测试，撞上一个「只有拿命令行工具去连才会露头」的证书问题。
+
+- **`curl https://github.com/` 在 Windows 上必失败**：`schannel: next InitializeSecurityContext
+  failed: CRYPT_E_NO_REVOCATION_CHECK (0x80092012)`，退出码 35，github.com / codeload /
+  raw.githubusercontent.com 三个域名全中；加 `--ssl-no-revoke` 或改走 CONNECT 端口才通。
+  根因是叶证书与中间 CA 上那条 `id-pkix-ocsp-nocheck` 被写成了空字节串——按 RFC 6960 它必须是
+  DER NULL（`05 00`），空值让 Schannel 当成「没有这条声明」照旧去查吊销。
+- **老安装升级上来中间 CA 还带着坏值**：中间 CA 从磁盘 pfx 复用，光改生成代码不会生效。
+  现在加载时校验这条扩展，值不合法就重签中间 CA（根 CA 不动，用户信任库里的根继续有效，
+  叶证书本来就每次运行重签），实测本机 `tongtu-intermediate-ca.pfx/.cer` 已按新格式重写。
+- **FAQ 里两处错的口径**：写着「证书只装当前用户、不写 LocalMachine」（实际装的是本地计算机，
+  需要管理员）、「PowerShell/.NET 因为有 OCSP 不撤销检查扩展所以不需要配置」。后者把
+  「.NET 默认不查吊销」当成了「扩展让所有客户端放行」。已改成按工具列处置，并写明
+  Windows 链校验并不认这条扩展。
+
+明确不做（实测后确认）：不给私有 CA 补 CRL/OCSP。实测叶证书与中间 CA 都带合法 `05 00` 后，
+Windows 的 `X509Chain`（`RevocationMode=Online`）仍然对两级都报 `RevocationStatusUnknown`，
+要走通只能由本机提供 CRL 端点并由 CA 签发 CRL——那是给 MITM 加一整套吊销基础设施，与
+`docs/optimization-roadmap.md`「明确不做」冲突；命令行用户的成本是加一个参数或换个端口。
+
+验证：单元测试 **1180/1180 通过**（新增 3 条：叶证书/中间 CA 扩展值必须是 `05 00`、
+签出的叶证书能链到根且不带 CRL/AIA）；实况：90 个并发请求全 200、句柄数回落无泄漏
+（1403 → 峰值 1499 → 空闲 1369），同文件经 hosts / CONNECT / SOCKS5 三条路径 SHA256 完全一致。
+
 ## 0.0.0.42
 对着正在运行的实例做深度测试，加上同类项目「用户天天遇到的那些问题」对账。这一轮发现的
 都是**只有长期跑才会露出来**的问题，单测和一次点击都看不出来。

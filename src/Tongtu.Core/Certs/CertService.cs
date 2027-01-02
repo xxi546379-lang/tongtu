@@ -34,6 +34,15 @@ public sealed class CertService : IDisposable
     /// </summary>
     private const string OcspNoCheckOid = "1.3.6.1.5.5.7.48.1.5";
 
+    /// <summary>
+    /// id-pkix-ocsp-nocheck 的扩展值必须是 DER NULL（`05 00`），不是空字节串。
+    /// 之前写成 Array.Empty&lt;byte&gt;()，Schannel 把这条扩展当成无效/不存在，仍然去做吊销检查，
+    /// 于是 `curl https://github.com/`（Windows 自带 Schannel 版）必报
+    /// `CRYPT_E_NO_REVOCATION_CHECK (0x80092012)` 握手失败（实测三个域名全中，
+    /// 加 `--ssl-no-revoke` 才通）。mkcert 同样写 NULL，正是为了绕开这一步。
+    /// </summary>
+    private static readonly byte[] OcspNoCheckValue = [0x05, 0x00];
+
     private readonly LogBus log;
     private readonly DomainRuleTable? rules;
     private readonly string certDir;
@@ -646,6 +655,17 @@ public sealed class CertService : IDisposable
             {
                 return CreateIntermediateCa();
             }
+
+            // 0.0.0.42 及更早版本把这条扩展写成了空字节串（无效），旧安装升级上来后
+            // 磁盘上的中间 CA 仍带着那个坏值，只能重签一套中间 CA——根 CA 不动，
+            // 用户信任库里的根继续有效，叶证书本来就每次运行重签。
+            if (!HasValidOcspNoCheck(existing))
+            {
+                log.Warn("中间 CA 的免吊销声明是旧格式（扩展值为空，Schannel 不认），已重新签发中间 CA（根 CA 不变，无需重装证书）");
+                existing.Dispose();
+                return CreateIntermediateCa();
+            }
+
             if (!File.Exists(IntermediateCertPath))
             {
                 File.WriteAllBytes(IntermediateCertPath, existing.Export(X509ContentType.Cert));
@@ -656,6 +676,23 @@ public sealed class CertService : IDisposable
         }
 
         return CreateIntermediateCa();
+    }
+
+    /// <summary>
+    /// 证书上是否有合法的 id-pkix-ocsp-nocheck（DER NULL）声明。
+    /// 空值/缺失都算不合格：Schannel 会当作「没有这条声明」继续去查吊销。
+    /// </summary>
+    private static bool HasValidOcspNoCheck(X509Certificate2 certificate)
+    {
+        foreach (var item in certificate.Extensions)
+        {
+            if (item is X509Extension extension && extension.Oid?.Value == OcspNoCheckOid)
+            {
+                return extension.RawData is [0x05, 0x00];
+            }
+        }
+
+        return false;
     }
 
     /// <summary>用当前根 CA 签发一套新的中间 CA。</summary>
@@ -677,7 +714,7 @@ public sealed class CertService : IDisposable
             X509AuthorityKeyIdentifierExtension.CreateFromCertificate(root.Value, true, false));
         // 中间 CA 也标无需吊销检查：部分客户端（如 curl 的 Schannel 后端）会逐级校验证书链
         request.CertificateExtensions.Add(
-            new X509Extension(OcspNoCheckOid, Array.Empty<byte>(), critical: false));
+            new X509Extension(OcspNoCheckOid, OcspNoCheckValue, critical: false));
 
         using var certificate = request.Create(
             root.Value,
@@ -724,7 +761,7 @@ public sealed class CertService : IDisposable
         request.CertificateExtensions.Add(san.Build());
         // 叶子证书同样声明无需吊销检查，避免 Schannel 因找不到 CRL/OCSP 而中断握手
         request.CertificateExtensions.Add(
-            new X509Extension(OcspNoCheckOid, Array.Empty<byte>(), critical: false));
+            new X509Extension(OcspNoCheckOid, OcspNoCheckValue, critical: false));
 
         using var certificate = request.Create(
             intermediate.Value,
