@@ -18,8 +18,12 @@ internal static class SystemProxyBackup
         ReadCommentHandling = JsonCommentHandling.Skip,
     };
 
-    /// <summary>快照内容：接管前用户的 ProxyEnable / ProxyServer / ProxyOverride 原值。</summary>
-    internal sealed record State(int ProxyEnable, string? ProxyServer, string? ProxyOverride);
+    /// <summary>
+    /// 快照内容：接管前用户的 ProxyEnable / ProxyServer / ProxyOverride 原值，
+    /// 以及 0.0.0.44 起一并纳入的 AutoConfigURL（PAC 接管写的就是它）。
+    /// 老的四字段里 AutoConfigUrl 允许缺省：0.0.0.43 及以前写的三字段快照仍然能读出来。
+    /// </summary>
+    internal sealed record State(int ProxyEnable, string? ProxyServer, string? ProxyOverride, string? AutoConfigUrl = null);
 
     internal static string PathFor(string dataDir) => Path.Combine(dataDir, "system-proxy-backup.json");
 

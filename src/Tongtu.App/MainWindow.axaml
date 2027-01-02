@@ -831,11 +831,11 @@
                                TextWrapping="Wrap" VerticalAlignment="Center" Margin="10,0,0,0" />
                   </Grid>
 
-                  <!-- 一键系统代理：只在用户点的时候写 HKCU 三项，退出自动还原 -->
+                  <!-- 一键系统代理：只在用户点的时候写 HKCU（PAC 地址），退出自动还原 -->
                   <Grid ColumnDefinitions="*,Auto">
                     <StackPanel Grid.Column="0" Spacing="2">
                       <TextBlock Text="系统代理一键接管" FontSize="13" />
-                      <TextBlock Text="把 Windows 系统代理指向本程序端口；退出或取消勾选即原样还原"
+                      <TextBlock Text="按 PAC 只把清单内域名交给本程序，其他软件与站点一律直连；退出或取消勾选即原样还原"
                                  Classes="micro" TextWrapping="Wrap" />
                       <TextBlock Text="{Binding SystemProxyText}" Classes="micro"
                                  TextWrapping="Wrap" Margin="0,2,0,0" />

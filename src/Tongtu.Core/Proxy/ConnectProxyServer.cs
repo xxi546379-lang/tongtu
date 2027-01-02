@@ -12,6 +12,7 @@ using Tongtu.Core.Configuration;
 using Tongtu.Core.Diagnostics;
 using Tongtu.Core.DomainResolve;
 using Tongtu.Core.Http;
+using Tongtu.Core.Ui;
 
 namespace Tongtu.Core.Proxy;
 
@@ -22,6 +23,12 @@ namespace Tongtu.Core.Proxy;
 /// </summary>
 public sealed class ConnectProxyServer : IAsyncDisposable
 {
+    /// <summary>PAC 脚本在本端口的路径；系统代理接管写的就是 <see cref="PacUrl"/>。</summary>
+    public const string PacPath = "/tongtu.pac";
+
+    /// <summary>系统代理（PAC）应填的脚本地址。</summary>
+    public static string PacUrl(int port) => $"http://127.0.0.1:{port}{PacPath}";
+
     private const int MaxHeaderBytes = 16 * 1024;
     private const int FirstChunkBytes = 16 * 1024;
 
@@ -329,6 +336,14 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 // 所有 http:// 全废，而客户端也不会自动退回直连。
                 if (!parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
                 {
+                    // 系统代理用 PAC 接管时，WinINET 会直连本端口取脚本（源站式 GET /tongtu.pac）。
+                    // 走在这里是因为 PAC 必须由一个「已经确定在监听」的端口提供：
+                    // 80 端口可能被别的软件占着，只有这个端口是产品自己起来的。
+                    if (await TryServePacAsync(stream, parts, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
                     if (await ForwardPlainHttpAsync(stream, lines, parts, cancellationToken).ConfigureAwait(false))
                     {
                         return;
@@ -1701,6 +1716,64 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
             count -= read;
         }
+    }
+
+    /// <summary>
+    /// 回应 PAC 脚本请求（源站式 <c>GET /tongtu.pac</c>）。返回 false 表示这不是 PAC 请求。
+    ///
+    /// 为什么要在这里提供：系统代理接管改成「按 PAC 分流」后，Windows 需要从一个 HTTP 地址取脚本。
+    /// 80 端口不一定是我们的（可能被 IIS/其他软件占着），而本端口只要产品在跑就必定在监听；
+    /// 脚本本身每次请求重算，规则一改立刻生效，不用重启浏览器。
+    /// </summary>
+    private async Task<bool> TryServePacAsync(
+        NetworkStream stream,
+        string[] parts,
+        CancellationToken cancellationToken)
+    {
+        if (parts.Length < 2)
+        {
+            return false;
+        }
+
+        var method = parts[0];
+        if (!method.Equals("GET", StringComparison.OrdinalIgnoreCase)
+            && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var target = parts[1];
+        var query = target.IndexOf('?');
+        if (query >= 0)
+        {
+            target = target[..query];
+        }
+
+        if (!target.Equals(PacPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var body = method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
+            ? string.Empty
+            : PacScriptBuilder.Build(options);
+        var bytes = Encoding.UTF8.GetBytes(body);
+        var head = new StringBuilder()
+            .Append("HTTP/1.1 200 OK\r\n")
+            .Append("Content-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\n")
+            .Append($"Content-Length: {bytes.Length}\r\n")
+            .Append("Cache-Control: no-store\r\n")
+            .Append("Proxy-Agent: Tongtu\r\n")
+            .Append("Connection: close\r\n\r\n")
+            .ToString();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head), cancellationToken).ConfigureAwait(false);
+        if (bytes.Length > 0)
+        {
+            await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     /// <summary>

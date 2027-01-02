@@ -2957,8 +2957,8 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
                 }
 
                 systemProxy.Enable();
-                SystemProxyText = $"已接管系统代理 → {systemProxy.Server}（退出自动还原）";
-                runtime.Log.Info($"已接管系统代理 → {systemProxy.Server}");
+                SystemProxyText = $"已按 PAC 接管：仅清单内域名走本机 {systemProxy.Server}，其余流量直连（退出自动还原）";
+                runtime.Log.Info($"已按 PAC 接管系统代理 → {systemProxy.Server}（仅清单内域名经本机，其余直连）");
             }
             else
             {
@@ -2998,7 +2998,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             }
 
             var text = actual
-                ? $"已接管系统代理 → {systemProxy.Server}（退出自动还原）"
+                ? $"已按 PAC 接管：仅清单内域名走本机 {systemProxy.Server}"
                 : "未接管系统代理";
             if (systemProxyText != text)
             {
