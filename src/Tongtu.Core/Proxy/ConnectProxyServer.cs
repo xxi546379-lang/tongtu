@@ -2332,10 +2332,33 @@ public sealed class ConnectProxyServer : IAsyncDisposable
         return true;
     }
 
-    private static Task WriteStatusAsync(NetworkStream stream, string status, CancellationToken cancellationToken)
+    /// <summary>
+    /// 错误回应统一走这里：写完状态行不能直接关流。
+    /// 客户端常常在 CONNECT 之后紧跟一段「早发数据」（TLS ClientHello），我们回 403/400 时这段字节
+    /// 还在接收缓冲里，带着未读数据 close 会发 RST，刚写出去的状态行被对端内核丢掉，
+    /// 客户端看到的是 connection reset，而不是我们给的拒绝原因。
+    /// </summary>
+    private static async Task WriteStatusAsync(NetworkStream stream, string status, CancellationToken cancellationToken)
     {
         var text = $"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-        return WriteAsync(stream, text, cancellationToken);
+        await WriteAsync(stream, text, cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            stream.Socket.Shutdown(SocketShutdown.Send);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(300));
+            var buffer = new byte[1024];
+            var drained = 0;
+            while (drained < 64 * 1024 && await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false) > 0)
+            {
+                drained += buffer.Length;
+            }
+        }
+        catch (Exception)
+        {
+            // 客户端已经走了/超时：这里只是为了让状态行先于 RST 送达，失败无需处理
+        }
     }
 
     private static Task WriteAsync(NetworkStream stream, string text, CancellationToken cancellationToken)

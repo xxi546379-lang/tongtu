@@ -266,6 +266,48 @@ public sealed class BranchN_ProxyPressureTests
     // ---------- ConnectProxyServer：并发畸形/拒绝/半关闭/RST 混杂，drain 后 gauge 归零 ----------
 
     [Fact]
+    public async Task ConnectProxy_RefusedWithEarlyData_StillDelivers403()
+    {
+        // FB-541：CONNECT 后紧跟早发数据（TLS ClientHello）时，回 403 之后带着未读字节关流会发 RST，
+        // 状态行被对端内核丢掉，客户端只看到 connection reset。实测这条以前 100% 复现。
+        var options = new TongtuOptions
+        {
+            EnableConnectProxy = true,
+            ConnectProxyPort = TestEnv.FreePort(),
+            ConnectTimeoutMs = 1500,
+            ConnectAllowUnlisted = false,
+        };
+        var rules = new DomainRuleTable(new Dictionary<string, RouteRule>());
+        var server = new ConnectProxyServer(options, rules, OfflineResolver(), null!, new LogBus());
+
+        await server.StartAsync(CancellationToken.None);
+        try
+        {
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, options.ConnectProxyPort);
+            var stream = client.GetStream();
+
+            var head = "CONNECT evil.example:9999 HTTP/1.1\r\nHost: evil.example:9999\r\n\r\n"u8.ToArray();
+            var earlyData = new byte[400];
+            earlyData[0] = 0x16;
+            earlyData[1] = 0x03;
+            earlyData[2] = 0x01;
+            var payload = head.Concat(earlyData).ToArray();
+            await stream.WriteAsync(payload);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var buffer = new byte[512];
+            var read = await stream.ReadAsync(buffer, cts.Token);
+            var text = Encoding.ASCII.GetString(buffer, 0, read);
+            Assert.Contains("403 Forbidden", text);
+        }
+        finally
+        {
+            await server.StopAsync();
+        }
+    }
+
+    [Fact]
     public async Task ConnectProxy_ConcurrentMixedLoad_DrainsToZeroAndReleasesPort()
     {
         var options = new TongtuOptions

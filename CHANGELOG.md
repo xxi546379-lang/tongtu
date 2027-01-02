@@ -9,6 +9,12 @@
   带未读数据 close 会发 RST，刚写出去的 `REP` 被对端内核丢掉——客户端看到的是 `connection reset` 而不是错误码。
   现在回完非 0 的 `REP` 先 `shutdown(Send)` 再把残留读干净（上限 64KB / 300ms）。
   单测 `Socks5ServerTests` 7 → 10 例（新增 `0x08`、命令优先、非法域名不能变成 RST 三例）。
+- **修复（P2）**：CONNECT 回完 `403/400/502` 就关流，但客户端在 CONNECT 之后紧跟的早发数据（典型是 TLS ClientHello）
+  还在接收缓冲里，带未读数据 close 会发 RST，状态行被对端内核丢掉——客户端看到的是 `connection reset`
+  而不是「按策略拒绝」。实测 `CONNECT github.com:25` 后面直接跟一段 TLS 记录：不带早发数据能拿到 403，
+  带早发数据 100% 变成 reset。现在所有错误回应统一先 `shutdown(Send)` 再把残留读干净（上限 64KB / 300ms）。
+  新增 `ConnectProxy_RefusedWithEarlyData_StillDelivers403` 钉住。
+
 - **结论（环境限制，不修）**：`camo.githubusercontent.com` 在本机网络下 TLS 握手要 ~11.7 秒才成功
   （同一批 185.199.x 边缘上 `media.githubusercontent.com` 只要 0.67 秒），超过 CONNECT 的 8 秒总预算，
   所以经 CONNECT/PAC 一律 502、经 hosts 直连 500。直连 IP 手工请求能通，说明是 SNI 维度的干扰，
