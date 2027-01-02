@@ -240,7 +240,17 @@ if (args.Contains("--check-update"))
         return 2;
     }
 
-    Console.WriteLine($"当前 {check.CurrentVersion} · 最新 {check.LatestVersion} · {(check.HasUpdate ? "有新版本" : "已是最新")}");
+    // 三态：有新版本 / 已是最新 / 本地版本已高于远端。
+    // 最后一种常出现在「本地升了版本号但还没发布」的时候（实测：本地 0.0.0.41、远端登录的仍是最新 0.0.0.39），
+    // 原来一律打「已是最新」，发版的人会以为远端已经是最新构建。
+    var status = check.HasUpdate
+        ? "有新版本"
+        : Version.TryParse(check.CurrentVersion, out var localVersion)
+          && Version.TryParse(check.LatestVersion, out var latestVersion)
+          && latestVersion < localVersion
+            ? $"本地版本已高于远端（远端登录的最新构建仍是 {check.LatestVersion}，尚未发布 {check.CurrentVersion}）"
+            : "已是最新";
+    Console.WriteLine($"当前 {check.CurrentVersion} · 远端最新 {check.LatestVersion} · {status}");
 
     // 清单第一项往往是 466 MB 的 universal 包。直接平铺打印时用户会以为要下第一个，
     // 这里把本机该用的那个标出来，省得为了升级多下几倍体积。
@@ -878,6 +888,7 @@ static void PrintHelp()
           tongtu-cli --clean-certs              清理信任区里本项目的历史 CA（根 + 中间，保留当前这套）
           tongtu-cli --resolve <域名>           三路解析对比（DoH / 传统 DNS / 系统 DNS）
           tongtu-cli --check-update [url]       检查更新清单，可加 --download-update 下载校验
+                                                （退出码：0 有新版本，1 已是最新，2 检查/下载失败）
           tongtu-cli --pac [path]               生成 PAC 自动代理脚本（不写路径则打印到标准输出）
           tongtu-cli --runtime-id               输出运行时标识
 

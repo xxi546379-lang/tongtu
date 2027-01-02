@@ -51,6 +51,23 @@ public sealed class CategorizedFileLogTests
     }
 
     [Fact]
+    public void FaultLine_NonCrashAbnormalExit_WritesWarnNotFatal()
+    {
+        // 「跑了一阵后被外部结束/关机」不是崩溃：写 WARN，否则反馈包里一天 20 条 FATAL，
+        // 看起来像程序天天崩（实测本机 fault-20270101.log 就是 20 条 FATAL）。
+        var dir = TestEnv.NewTempDir();
+        var log = new CategorizedFileLog(dir);
+        log.ApplyOptions(runtime: true, connect: true, fault: true, keepDays: 7);
+
+        log.WriteFaultLine("未走正常退出流程（疑似被强制结束）", "WARN");
+        log.WriteFaultLine("未处理异常：NullReferenceException", "FATAL");
+
+        var text = File.ReadAllText(PathOf(dir, "fault"), Encoding.UTF8);
+        Assert.Contains("[WARN] 未走正常退出流程", text);
+        Assert.Contains("[FATAL] 未处理异常", text);
+    }
+
+    [Fact]
     public void DebugEntries_NeverPersist()
     {
         var dir = TestEnv.NewTempDir();

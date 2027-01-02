@@ -596,7 +596,16 @@ public sealed class DomainResolver : IDisposable
 
     private async Task LoadSnapshotAsync()
     {
-        if (snapshotPath is null || !File.Exists(snapshotPath))
+        if (snapshotPath is null)
+        {
+            return;
+        }
+
+        // 上次进程被强杀/关机时，`ip-cache.json.<pid>.tmp` 会留在数据目录（实测本机残留一份）。
+        // 启动时按命名收走历史残留，别让它们一年年攒着。
+        SafeFile.TryDeleteStaleTemps(snapshotPath);
+
+        if (!File.Exists(snapshotPath))
         {
             return;
         }
@@ -670,28 +679,28 @@ public sealed class DomainResolver : IDisposable
 // 进程内由 snapshotWriteLock 串行，进程间各写各的临时文件，最后由 Move 原子替换。
             var tempPath = $"{snapshotPath}.{Environment.ProcessId}.tmp";
 
-            // 写临时文件也可能撞窗口：索引服务 / 杀毒软件刚好抓着这个刚创建的文件时，
-            // 抛的是 UnauthorizedAccessException（"Access to the path is denied"，实测日志一条），
-            // 与「文件被占用」（IOException）同属可重试，统一退避重试几次再报。
-            for (var writeAttempt = 0; ; writeAttempt++)
-            {
-                try
-                {
-                    await File.WriteAllTextAsync(tempPath, json).ConfigureAwait(false);
-                    break;
-                }
-                catch (Exception writeError) when (
-                    (writeError is IOException or UnauthorizedAccessException) && writeAttempt < 3)
-                {
-                    await Task.Delay(80).ConfigureAwait(false);
-                }
-            }
-
-            // 界面版与 CLI 同时跑时会抢同一个文件：Move 在该进程恰好持有句柄的瞬间报
-            // “cannot access the file”，日志里就是 5 次 WARN。短重试即可跨过这个窗口，
-            // 失败也不影响加速（快照只是下次启动的加速提示）。
             try
             {
+                // 写临时文件也可能撞窗口：索引服务 / 杀毒软件刚好抓着这个刚创建的文件时，
+                // 抛的是 UnauthorizedAccessException（"Access to the path is denied"，实测日志一条），
+                // 与「文件被占用」（IOException）同属可重试，统一退避重试几次再报。
+                for (var writeAttempt = 0; ; writeAttempt++)
+                {
+                    try
+                    {
+                        await File.WriteAllTextAsync(tempPath, json).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (Exception writeError) when (
+                        (writeError is IOException or UnauthorizedAccessException) && writeAttempt < 3)
+                    {
+                        await Task.Delay(80).ConfigureAwait(false);
+                    }
+                }
+
+                // 界面版与 CLI 同时跑时会抢同一个文件：Move 在该进程恰好持有句柄的瞬间报
+                // “cannot access the file”，日志里就是 5 次 WARN。短重试即可跨过这个窗口，
+                // 失败也不影响加速（快照只是下次启动的加速提示）。
                 for (var attempt = 0; ; attempt++)
                 {
                     try
@@ -705,19 +714,16 @@ public sealed class DomainResolver : IDisposable
                     }
                 }
             }
-            catch (IOException ex)
+            catch (Exception ex)
             {
-                // 重试耗尽：把 .tmp 清掉再报，别让临时文件在数据目录里越积越多
-                try
-                {
-                    File.Delete(tempPath);
-                }
-                catch (Exception)
-                {
-                    // 删不掉就留着，下次写入会覆盖同名临时文件
-                }
-
                 log.Warn($"IP 快照落盘失败（重试耗尽）：{ex.Message}");
+            }
+            finally
+            {
+                // 原来只有 `catch (IOException)` 分支删临时文件：写临时文件时抛
+                // UnauthorizedAccessException 会走外层通用 catch 直接跳过删除（实测残留就是因为这个），
+                // 进程被强杀时更是没人收。收进 finally，成功路径上删一个不存在的文件是空操作。
+                SafeFile.TryDeleteTemp(tempPath);
             }
         }
         catch (Exception ex)

@@ -108,13 +108,18 @@ public sealed class CategorizedFileLog
     }
 
     /// <summary>
-    /// 绕开 LogBus 直接写一条 FATAL 到故障日志。未处理异常发生时总线可能已不可用，
+    /// 绕开 LogBus 直接写一条到故障日志。未处理异常发生时总线可能已不可用，
     /// 这条路径必须能独立工作，且不受「故障日志开关」影响——崩溃、异常退出必须留痕。
+    /// <para>
+    /// <paramref name="level"/> 默认为 FATAL，但「上次没走正常退出流程」这类
+    /// 被强制结束/关机/开发期重启的情况不是崩溃，应该写 WARN——否则用户反馈包里
+    /// 一天 20 条 FATAL，看起来像程序天天崩（实测本机 fault-20270101.log 就是这种）。
+    /// </para>
     /// </summary>
-    public void WriteFaultLine(string message)
+    public void WriteFaultLine(string message, string level = "FATAL")
     {
         var now = DateTime.Now;
-        var line = $"{now:HH:mm:ss.fff} [FATAL] {message}{Environment.NewLine}";
+        var line = $"{now:HH:mm:ss.fff} [{level}] {message}{Environment.NewLine}";
         AppendTo(LogCategory.Fault, DateOnly.FromDateTime(now), line);
     }
 

@@ -61,9 +61,19 @@ public static class IpReliabilityStore
             }
 
             var temp = path + ".tmp";
-            File.WriteAllText(temp, root.ToJsonString(new JsonSerializerOptions { WriteIndented = false }), Encoding.UTF8);
-            File.Move(temp, path, overwrite: true);
-            return true;
+            try
+            {
+                File.WriteAllText(temp, root.ToJsonString(new JsonSerializerOptions { WriteIndented = false }), Encoding.UTF8);
+                File.Move(temp, path, overwrite: true);
+                return true;
+            }
+            finally
+            {
+                // 写一半失败（磁盘满、被杀毒软件抓着、被强杀）时不能把 `ip-reliability.json.tmp`
+                // 留在数据目录：原来这里只 `return false`，临时文件永久残留。
+                // 成功路径上 Move 已把文件搬走，删除是空操作。
+                SafeFile.TryDeleteTemp(temp);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -79,6 +89,9 @@ public static class IpReliabilityStore
     {
         try
         {
+            // 上次进程被强杀时可能留下 `ip-reliability.json.tmp`，启动时顺手收走。
+            SafeFile.TryDeleteStaleTemps(path);
+
             if (!File.Exists(path))
             {
                 return 0;

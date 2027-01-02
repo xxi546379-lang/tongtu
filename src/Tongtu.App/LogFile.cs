@@ -72,7 +72,12 @@ internal static class LogFile
     /// 直接往故障日志写一条，绕开 LogBus。
     /// 未处理异常发生时总线可能已经不可用，这里必须能独立工作。
     /// </summary>
-    public static void AppendFault(string message) => log?.WriteFaultLine(message);
+    /// <summary>
+    /// 写故障日志。默认 FATAL；「上次没走正常退出」这类非崩溃情况传 WARN，
+    /// 否则反馈包里天天一堆 FATAL，看着像程序时刻在崩。
+    /// </summary>
+    public static void AppendFault(string message, string level = "FATAL") =>
+        log?.WriteFaultLine(message, level);
 
     /// <summary>按分类取出当天的日志文件，供反馈包打包。缺失的类别跳过。</summary>
     public static IReadOnlyList<(string Category, string Path)> GetTodayFiles()

@@ -69,7 +69,9 @@ internal static class Program
             {
                 StartupNotice = SessionNotice.Describe(
                     previous.Stage, previous.StartedAt, previous.LastHeartbeat, crashed);
-                LogFile.AppendFault(StartupNotice);
+                // 真崩了才是 FATAL；「跑了一阵后被外部结束/关机」只是异常退出，落 WARN，
+                // 免得反馈包里 20 条 FATAL 被误读成崩了 20 次。
+                LogFile.AppendFault(StartupNotice, crashed ? "FATAL" : "WARN");
             }
         }
 

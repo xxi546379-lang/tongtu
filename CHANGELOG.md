@@ -1,3 +1,35 @@
+## 0.0.0.42
+对着正在运行的实例做深度测试，加上同类项目「用户天天遇到的那些问题」对账。这一轮发现的
+都是**只有长期跑才会露出来**的问题，单测和一次点击都看不出来。
+
+- **数据目录会一年年攒下临时文件（实测本机已残留一份）**：写 `ip-cache.json` 用「先写
+  `ip-cache.json.<pid>.tmp` 再原子替换」，但只有 `catch (IOException)` 那条分支会删临时文件；
+  真实现场抛的是 `UnauthorizedAccessException`（索引服务/杀软抓着刚创建的文件），走外层通用
+  catch 直接跳过删除；进程被强杀时更是没人收。`%LOCALAPPDATA%\Tongtu\ip-cache.json.18652.tmp`
+  从 2027-01-01 11:25 一直躺到今天。现在改为 `finally` 收尾，另加启动时按命名清理历史残留
+  （`SafeFile.TryDeleteStaleTemps`：只认 `x.tmp` / `x.<pid>.tmp`，且只删 10 分钟没动过的，
+  不会误删另一实例正在写的临时文件）。`ip-reliability.json.tmp` 同一病因，一并修。
+- **反馈包里一天 20 条 FATAL，看着像程序天天崩**：`fault-*.log` 里 20 条全是
+  「未走正常退出流程（疑似被强制结束或关机）」，成因是 `WriteFaultLine` 固定写 `[FATAL]`。
+  真崩（有 minidump）和「被任务管理器结束/关机/升级重启」现在是两种级别：前者 FATAL，
+  后者 WARN，正文不变。
+- **`--check-update` 把「本地版本已高于远端」报成「已是最新」**：本地升到 0.0.0.41、远端
+  最新发布仍是 0.0.0.39 时，输出是「当前 0.0.0.41 · 最新 0.0.0.39 · 已是最新」——
+  发版的人会以为远端已经是最新构建。现在三态区分，并说明远端登录的仍是哪个版本；
+  帮助里也写明退出码（0 有新版本 / 1 已是最新 / 2 检查失败）。
+
+同类项目高频问题对账结论（Watt Toolkit、dev-sidecar、GitHub520、FastGithub 家族的 FAQ 与
+issue）：hosts 被占用/只读/杀软拦截、非正常退出后 hosts 残留导致断网、证书安装在「当前用户」
+而不是「本地计算机」、更新检查被自己的 MITM 拦成 `UNABLE_TO_VERIFY_LEAF_SIGNATURE` 这几类，
+通途现有实现已覆盖（`HostsFileService` 的占用重试与文案、`HostsGuard.RecoverIfNeeded` 的启动
+自愈与 Adopted 分支、CA 装到 LocalMachine、更新链路借本机 CONNECT 且实测通过）。
+明细见 `docs/同类项目用户高频问题-20270102.md`。
+
+验证：单元测试 **1177/1177 通过**（新增 6 条：临时文件清理两类残留、新临时文件不误删、
+目录不存在不抛、评分文件往返无残留、`[WARN]`/`[FATAL]` 分级）；
+实况：`--selftest` 10/10，`--check-update` 走本机 CONNECT 成功取到清单，
+启动后自动清掉了本机那份残留的 `ip-cache.json.18652.tmp`。
+
 ## 0.0.0.41
 全项目深度体检：这一轮不问「别人踩过什么」，直接看自己哪里还在漏。
 
