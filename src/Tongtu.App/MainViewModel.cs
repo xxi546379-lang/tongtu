@@ -181,11 +181,18 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     private string healthSentence = "尚未测速";
     private string availableDomainsText = "-";
     private string domainsSummary = "等待首次测速";
+    // 健康分卡右侧的三行图例：把「10/10 可达」拆成 健康 / 一般 / 异常 三档，扫一眼就知道差的差在哪
+    private string healthyDomainText = "0";
+    private string fairDomainText = "0";
+    private string abnormalDomainText = "0";
+    private string healthRatingText = "待测速";
     private string diagnoseScopeHint = string.Empty;
     private string certText = "检测中";
     private string certHint = string.Empty;
     private bool certOk;
     private string certDetail = "指纹读取中…";
+    // 根证书到期日单独给字段：KPI 卡要的是「有效期至 …」，而不是把整段指纹说明塞进小卡
+    private string certExpiryText = "读取中";
     private string certResult = string.Empty;
     private bool certResultOk;
     private string pacResult = string.Empty;
@@ -423,6 +430,18 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
 
     public string DomainsSummary { get => domainsSummary; private set => SetField(ref domainsSummary, value); }
 
+    /// <summary>健康域名数（状态为「正常」）。</summary>
+    public string HealthyDomainText { get => healthyDomainText; private set => SetField(ref healthyDomainText, value); }
+
+    /// <summary>一般域名数（已测到但非正常、也非失败）。</summary>
+    public string FairDomainText { get => fairDomainText; private set => SetField(ref fairDomainText, value); }
+
+    /// <summary>异常域名数（失败）。</summary>
+    public string AbnormalDomainText { get => abnormalDomainText; private set => SetField(ref abnormalDomainText, value); }
+
+    /// <summary>健康分的评级词（优秀 / 良好 / 一般 / 待改善），跟数字一起读才有意义。</summary>
+    public string HealthRatingText { get => healthRatingText; private set => SetField(ref healthRatingText, value); }
+
     /// <summary>
     /// 诊断页口径说明：只在出现「通但有隐患」时显示。
     /// 首页「可用域名 ok/总 · 全部可达」只看 TCP 能否连上，诊断看五步，
@@ -468,6 +487,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// <summary>面板上常驻显示的证书信息（指纹 + 到期），安装成功与否都能看到依据。</summary>
     public string CertDetail { get => certDetail; private set => SetField(ref certDetail, value); }
 
+    /// <summary>根证书有效期（KPI 卡底行：有效期至 yyyy-MM-dd）。</summary>
+    public string CertExpiryText { get => certExpiryText; private set => SetField(ref certExpiryText, value); }
+
     /// <summary>最近一次点「安装证书」的结果，空串表示还没点过。</summary>
     public string CertResult
     {
@@ -502,7 +524,22 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
 
     public bool HasPacResult => !string.IsNullOrEmpty(pacResult);
 
-    public string UptimeText { get => uptimeText; private set => SetField(ref uptimeText, value); }
+    public string UptimeText
+    {
+        get => uptimeText;
+        private set
+        {
+            if (SetField(ref uptimeText, value))
+            {
+                Raise(nameof(UptimeValueText));
+            }
+        }
+    }
+
+    /// <summary>侧栏「运行时长」卡的大字读数：去掉「已运行」前缀，标题已经把语义说完了。</summary>
+    public string UptimeValueText => uptimeText.StartsWith("已运行 ", StringComparison.Ordinal)
+        ? uptimeText["已运行 ".Length..]
+        : uptimeText;
 
     public string InspectionTimeText { get => inspectionTimeText; private set => SetField(ref inspectionTimeText, value); }
 
@@ -603,6 +640,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             Raise(nameof(IsLogPage));
             Raise(nameof(IsSettingsPage));
             Raise(nameof(PageTitle));
+            Raise(nameof(PageSubTitle));
         }
     }
 
@@ -623,6 +661,19 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         3 => "日志",
         4 => "设置",
         _ => "加速面板",
+    };
+
+    /// <summary>
+    /// 顶栏标题旁的一句话副标题。原来品牌区下方的定位语占了侧栏一大块，
+    /// 现在把它拆成每页各自的口径说明——同一位置说清「这一页在看什么」。
+    /// </summary>
+    public string PageSubTitle => currentPage switch
+    {
+        1 => "上下行吞吐与按域名流量排行",
+        2 => "五步链路体检与改进建议",
+        3 => "实时运行日志与问题取证",
+        4 => "加速方式、端口与外观",
+        _ => "当前加速状态与性能概览",
     };
 
     /// <summary>侧栏导航。进诊断页时如果没有结果，自动跑一次。</summary>
@@ -2658,7 +2709,10 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     public async Task ExportPacAsync()
     {
         var options = runtime.Options;
-        var script = PacScriptBuilder.Build(options);
+        var script = PacScriptBuilder.Build(
+            options,
+            null,
+            Tongtu.Core.Network.PacFallback.Directive(options.ConnectProxyPort));
         var domains = PacScriptBuilder.BuildDomainList(options);
         var path = Path.Combine(runtime.Paths.Root, "tongtu.pac");
 
@@ -3894,6 +3948,24 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         HealthSweep = measured == 0 ? 0 : score * 3.6;
         AvailableDomainsText = HealthStatusText.AvailableDomainsText(total, ok);
         DomainsSummary = HealthStatusText.DomainsSummary(measured, total, ok);
+
+        // 三档分布：正常 → 健康；失败 → 异常；其余（检测中 / 未测速）→ 一般，
+        // 这样 10/10 可达但延迟很差时，图例能看出「通是通了，但不算好」
+        var failed = Domains.Count(domain => domain.IsFailed);
+        var healthy = ok;
+        var fair = Math.Max(0, total - healthy - failed);
+        HealthyDomainText = healthy.ToString();
+        FairDomainText = fair.ToString();
+        AbnormalDomainText = failed.ToString();
+        HealthRatingText = measured == 0
+            ? "待测速"
+            : score >= 85
+                ? "优秀"
+                : score >= 70
+                    ? "良好"
+                    : score >= 50
+                        ? "一般"
+                        : "待改善";
         HealthSentence = HealthStatusText.HealthSentence(
             measured,
             IsRunning,
@@ -3920,6 +3992,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             certCheckValue = status.Trusted;
             var thumb = status.Thumbprint;
             CertDetail = $"指纹 {(thumb.Length >= 8 ? thumb[..8] + "…" : thumb)} · 到期 {status.NotAfter:yyyy-MM-dd}";
+            CertExpiryText = $"有效期至 {status.NotAfter:yyyy-MM-dd}";
             notAfter = status.NotAfter;
             daysLeft = (status.NotAfter.Date - DateTime.Now.Date).Days;
         }
@@ -3927,6 +4000,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         {
             certCheckValue = false;
             CertDetail = "证书信息读取失败";
+            CertExpiryText = "有效期读取失败";
         }
 
         CertOk = certCheckValue;

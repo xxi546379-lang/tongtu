@@ -56,7 +56,7 @@ public class FeatureSurfaceTests
         Assert.Contains("PROXY 127.0.0.1:38457", script, StringComparison.Ordinal);
         Assert.Contains("\"github.com\"", script, StringComparison.Ordinal);
         Assert.Contains("2026-12-18 10:00:00", script, StringComparison.Ordinal);
-        Assert.Contains("return \"DIRECT\";", script, StringComparison.Ordinal);
+        Assert.Contains("return TONGTU_FALLBACK;", script, StringComparison.Ordinal);
     }
 
     /// <summary>

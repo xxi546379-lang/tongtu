@@ -239,7 +239,6 @@ public partial class MainWindow : Window
     private void OnTrafficUpdated(double[] upload, double[] download)
     {
         TrafficChartControl?.SetData(upload, download);
-        MiniChart?.SetData(upload, download);
     }
 
     private void OnThemeChanged(bool light)
@@ -250,7 +249,6 @@ public partial class MainWindow : Window
         }
 
         TrafficChartControl?.InvalidateVisual();
-        MiniChart?.InvalidateVisual();
     }
 
     // ---------- 导航 ----------
@@ -314,6 +312,26 @@ public partial class MainWindow : Window
             viewModel.SelectedDomain = status;
             viewModel.IsDrawerOpen = true;
         }
+    }
+
+    /// <summary>
+    /// 表格行内的「详情」按钮：选中行本来也能打开抽屉，但「点整行」和「点按钮」在不同屏幕密度下
+    /// 反馈不一致，给一个明确的行内动作，用户不用先猜这一行能不能点。
+    /// </summary>
+    private void OnDomainDetailClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: DomainStatus status })
+        {
+            DomainList.SelectedItem = status;
+            viewModel.SelectedDomain = status;
+            viewModel.IsDrawerOpen = true;
+        }
+    }
+
+    /// <summary>表底的「查看全部域名与诊断」：直接切到诊断页，那页有完整清单与五步体检。</summary>
+    private void OnViewAllDomainsClick(object? sender, RoutedEventArgs e)
+    {
+        viewModel.Navigate(2);
     }
 
     private void OnCloseDrawerClick(object? sender, RoutedEventArgs e)

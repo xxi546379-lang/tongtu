@@ -1,3 +1,17 @@
+## 0.0.0.50
+这一轮是「接管别把别人的代理掐死」：系统代理开关默认仍是关闭，只有用户主动点才挂 PAC；
+挂上之后非目标流量必须原样交回用户原来的代理。
+
+- **修复（P1）**：PAC 的兜底一律写死 `DIRECT`。WinINET 一旦有 `AutoConfigURL` 就用 PAC 结果替代 `ProxyServer`，
+  所以「用户本来开着 Clash/V2Ray 之类（`ProxyEnable=1`、`ProxyServer=127.0.0.1:7890`），再点通途的系统代理开关」
+  会让**所有不在加速清单内的流量从走 Clash 变成直连**——等于本程序一开接管，别人的代理软件就废了。
+  现在 PAC 里生成 `TONGTU_FALLBACK`：按注册表当时的 `ProxyEnable`/`ProxyServer` 算出 `PROXY 127.0.0.1:7890; DIRECT`，
+  非 https 与未命中清单一律返回它；用户没开系统代理时才等于 `DIRECT`（与旧行为一致）。
+  解析覆盖 `host:port`、`http=…;https=…`、`socks=…`（`PROXY` 指令不吃 socks，跳过）、URL 带协议/路径、
+  以及「指回本程序端口」的环路防护。新增 `PacFallbackTests` 10 例。
+- 本轮按「先发仓库、再从仓库拉包」的链路交付：打包上传 GitHub Release 后，由本地已安装版本用
+  `--check-update --download-update` 拉取并校验，再解压覆盖安装位启动验证，不再直接覆盖本地。
+
 ## 0.0.0.49
 这一轮把「入口端点」和「真实客户端」两条线都压了一遍：PAC/CRL 端点、`/tongtu.pac` 的各种方法与路径变体、
 `:443` 的 SNI 变体（尾点/全大写/超长/无 SNI）、`:80` 的畸形请求，以及用真 `git` 客户端走整条 CONNECT 隧道做端到端克隆。

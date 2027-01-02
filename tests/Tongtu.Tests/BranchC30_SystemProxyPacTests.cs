@@ -89,9 +89,11 @@ public sealed class BranchC30_SystemProxyPacTests
 
             Assert.Contains("FindProxyForURL", body, StringComparison.Ordinal);
             Assert.Contains($"PROXY 127.0.0.1:{options.ConnectProxyPort}; DIRECT", body, StringComparison.Ordinal);
-            // 清单内域名进白名单，兜底必须是 DIRECT：其他软件/其他站点的流量不进本程序。
+            // 清单内域名进白名单；兜底走 TONGTU_FALLBACK（值取决于本机是否另有代理，只断言链路存在）：
+            // 其他软件/其他站点的流量不进本程序，也不被本程序改道。
             Assert.Contains("\"github.com\"", body, StringComparison.Ordinal);
-            Assert.Contains("return \"DIRECT\";", body, StringComparison.Ordinal);
+            Assert.Contains("var TONGTU_FALLBACK = \"", body, StringComparison.Ordinal);
+            Assert.Contains("return TONGTU_FALLBACK;", body, StringComparison.Ordinal);
             // 明文 http 一律直连（本端口只做 CONNECT，http 全走本机只会白白变慢）。
             Assert.Contains("!== \"https:\"", body, StringComparison.Ordinal);
         }

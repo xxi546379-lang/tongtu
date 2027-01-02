@@ -1849,7 +1849,7 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
         var body = method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
             ? string.Empty
-            : PacScriptBuilder.Build(options);
+            : PacScriptBuilder.Build(options, null, Network.PacFallback.Directive(options.ConnectProxyPort));
         var bytes = Encoding.UTF8.GetBytes(body);
         var head = new StringBuilder()
             .Append("HTTP/1.1 200 OK\r\n")

@@ -87,12 +87,19 @@ public static class PacScriptBuilder
         return value;
     }
 
-    public static string Build(TongtuOptions options, DateTimeOffset? generatedAt = null)
+    /// <summary>
+    /// 生成 PAC。
+    /// <paramref name="fallback"/> 是「非目标流量的去向」：用户本来就开着别的代理客户端时传
+    /// <c>PROXY 127.0.0.1:7890; DIRECT</c>，让 PAC 只接管清单内域名、其余原样交回原代理；
+    /// 不传则退回 <c>DIRECT</c>（与旧行为一致）。见 <see cref="Network.PacFallback"/>。
+    /// </summary>
+    public static string Build(TongtuOptions options, DateTimeOffset? generatedAt = null, string? fallback = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         var domains = BuildDomainList(options);
         var timestamp = (generatedAt ?? DateTimeOffset.Now).ToString("yyyy-MM-dd HH:mm:ss zzz");
         var proxy = ProxyDirective(options);
+        var fallbackDirective = string.IsNullOrWhiteSpace(fallback) ? "DIRECT" : fallback.Trim();
 
         // 境外出口走独立端口：出口挂掉只会让这批域名退回 DIRECT，不影响本地加速那批。
         var exitDomains = new List<string>();
@@ -126,6 +133,8 @@ public static class PacScriptBuilder
         builder.AppendLine("// 注意：本文件由程序生成，手工修改后重新导出会被覆盖。");
         builder.AppendLine();
         builder.AppendLine($"var TONGTU_PROXY = \"{proxy}\";");
+        // 非目标流量的去向：DIRECT，或用户原有代理（不改它就等于没影响它）
+        builder.AppendLine($"var TONGTU_FALLBACK = \"{fallbackDirective}\";");
         builder.AppendLine("var TONGTU_DOMAINS = [");
         for (var i = 0; i < domains.Count; i++)
         {
@@ -165,15 +174,16 @@ public static class PacScriptBuilder
         builder.AppendLine("function FindProxyForURL(url, host) {");
         builder.AppendLine("    var h = (host || \"\").toLowerCase();");
         builder.AppendLine("    // 本机代理只实现 CONNECT（HTTPS）。http:// 指过来只会拿到 405，");
-        builder.AppendLine("    // 而浏览器不会因为 405 自动退回直连，所以这里必须先挡掉非 https。");
-        builder.AppendLine("    if (url.substring(0, 6) !== \"https:\") { return \"DIRECT\"; }");
+        builder.AppendLine("    // 而浏览器不会因为 405 自动退回直连，所以这里必须先挡掉非 https：");
+        builder.AppendLine("    // 交给 TONGTU_FALLBACK（用户原有代理或直连），保持它本来的走法。");
+        builder.AppendLine("    if (url.substring(0, 6) !== \"https:\") { return TONGTU_FALLBACK; }");
         builder.AppendLine("    if (_tongtu_hit(h, TONGTU_DOMAINS)) { return TONGTU_PROXY; }");
         if (exitDomains.Count > 0)
         {
             builder.AppendLine("    if (_tongtu_hit(h, TONGTU_EXIT_DOMAINS)) { return TONGTU_EXIT; }");
         }
 
-        builder.AppendLine("    return \"DIRECT\";");
+        builder.AppendLine("    return TONGTU_FALLBACK;");
         builder.AppendLine("}");
         return builder.ToString();
     }
