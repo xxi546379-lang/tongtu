@@ -1688,6 +1688,10 @@ else {
         Write-Log 'copy failed, relaunched old version'
     }
     else {
+        # 回执必须在拉起新版本「之前」写：新版本一启动就去读这个文件，
+        # 写在启动之后会晚一步——实测新版本 19:39:11 起来，回执 19:39:17 才落盘，
+        # 用户看到的还是「什么都没发生」，文件一直留到下次重启才被消费。
+        Write-Result $true 'applied'
         $newProc = Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -WorkingDirectory ""__INSTALL__"" -PassThru
         $healthy = $false
         $healthPort = __HEALTHPORT__
@@ -1708,7 +1712,6 @@ else {
         }
         if ($healthy) {
             Write-Log 'new version running'
-            Write-Result $true 'applied'
             Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath ""__STAGING__"" -Recurse -Force -ErrorAction SilentlyContinue
             Get-ChildItem -LiteralPath ""__WORK__"" -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
