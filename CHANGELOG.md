@@ -15,6 +15,12 @@
   带早发数据 100% 变成 reset。现在所有错误回应统一先 `shutdown(Send)` 再把残留读干净（上限 64KB / 300ms）。
   新增 `ConnectProxy_RefusedWithEarlyData_StillDelivers403` 钉住。
 
+- **修复（P1）**：退出兜底进程（`--watch-owner`）用的是一个全机唯一的互斥名，于是「崩溃后被自启动拉起 / 升级重启 / 卸载重装」
+  这类快速重启会落地成：旧 watchdog 还握着互斥量（正在 6 秒宽限里）→ 新实例的 watchdog 拿不到就退出 →
+  旧 watchdog 醒来看到「已有新实例在运行」也退出。**结果是新实例完全没有兜底进程**，它再被杀一次就没人还原 hosts，
+  整机这些域名会一直指向没人监听的端口。实测：杀掉 GUI 后 0.7 秒拉起新实例，14 秒后只剩一个进程，`watchdog` 日志只有
+  「跳过还原」一条。修法是把互斥名按主人 PID 分（`Tongtu.ExitWatchdog.<pid>`），每个主人有自己的 watcher，
+  同一 PID 重复拉起的重复实例仍被挡住。新增单测钉住「不同主人互不阻塞」。
 - **结论（环境限制，不修）**：`camo.githubusercontent.com` 在本机网络下 TLS 握手要 ~11.7 秒才成功
   （同一批 185.199.x 边缘上 `media.githubusercontent.com` 只要 0.67 秒），超过 CONNECT 的 8 秒总预算，
   所以经 CONNECT/PAC 一律 502、经 hosts 直连 500。直连 IP 手工请求能通，说明是 SNI 维度的干扰，

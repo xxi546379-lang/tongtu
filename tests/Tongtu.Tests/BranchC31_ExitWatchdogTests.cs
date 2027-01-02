@@ -32,6 +32,24 @@ public sealed class BranchC31_ExitWatchdogTests
     }
 
     [Fact]
+    public void MutexNameFor_IsPerOwner_SoQuickRestartStillGetsAWatchdog()
+    {
+        // FB-542：全机唯一互斥名会让「崩溃→自启动/升级重启」后的新实例没有兜底进程，
+        // 它再被杀一次就没人还原 hosts。
+        Assert.Equal(ExitWatchdog.MutexNameFor(100), ExitWatchdog.MutexNameFor(100));
+        Assert.NotEqual(ExitWatchdog.MutexNameFor(100), ExitWatchdog.MutexNameFor(200));
+
+        using var first = new Mutex(false, ExitWatchdog.MutexNameFor(100));
+        using var second = new Mutex(false, ExitWatchdog.MutexNameFor(200));
+
+        Assert.True(first.WaitOne(0), "第一个主人应能拿到自己的互斥量");
+        Assert.True(second.WaitOne(0), "不同主人之间不应互相阻塞（旧的还在宽限期里也一样）");
+
+        first.ReleaseMutex();
+        second.ReleaseMutex();
+    }
+
+    [Fact]
     public void TryParseArgs_ReadsOwnerAndContext()
     {
         var args = new[] { "--watch-owner", "1234", "--data-root", @"C:\Users\x\AppData\Local\Tongtu", "--connect-port", "38457" };

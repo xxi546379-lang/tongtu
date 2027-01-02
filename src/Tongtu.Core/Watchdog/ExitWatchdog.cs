@@ -28,7 +28,15 @@ public static class ExitWatchdog
     /// </summary>
     private static readonly TimeSpan GracePeriod = TimeSpan.FromSeconds(6);
 
-    private const string MutexName = "Tongtu.ExitWatchdog";
+    private const string MutexNamePrefix = "Tongtu.ExitWatchdog";
+
+    /// <summary>
+    /// 互斥名按主人 PID 分：以前是全机唯一一个名字，快速重启（崩溃后被自启动拉起、升级重启、
+    /// 卸载重装）时旧 watchdog 还握着它（正在 6 秒宽限里），新实例的 watchdog 拿不到就直接退出，
+    /// 随后旧 watchdog 看到「已有新实例」也退出——结果是新实例**完全没有兜底进程**，
+    /// 它再被杀一次就没人还原 hosts 了。按 PID 分名后，每个主人都有自己的 watcher，重复启动同一 PID 仍被挡住。
+    /// </summary>
+    internal static string MutexNameFor(int ownerPid) => $"{MutexNamePrefix}.{ownerPid}";
 
     /// <summary>状态文件里的判据（与界面侧 app-state.json 同名字段对应）。</summary>
     public sealed class OwnerState
@@ -55,10 +63,10 @@ public static class ExitWatchdog
             return 0;
         }
 
-        using var single = TryAcquireMutex();
+        using var single = TryAcquireMutex(ownerPid);
         if (single is null)
         {
-            // 已经有一个 watchdog 在盯同一台机器：再多一个只会重复还原
+            // 同一个主人已经有一个 watchdog 在盯：再多一个只会重复还原
             return 0;
         }
 
@@ -338,11 +346,11 @@ public static class ExitWatchdog
         }
     }
 
-    private static Mutex? TryAcquireMutex()
+    private static Mutex? TryAcquireMutex(int ownerPid)
     {
         try
         {
-            var mutex = new Mutex(initiallyOwned: false, MutexName);
+            var mutex = new Mutex(initiallyOwned: false, MutexNameFor(ownerPid));
             if (!mutex.WaitOne(0))
             {
                 mutex.Dispose();
