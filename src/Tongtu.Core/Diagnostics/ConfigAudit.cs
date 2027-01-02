@@ -59,8 +59,12 @@ public static class ConfigAudit
         // 1. 443 是否被自己独占：hosts 模式的前提，降级时提速对浏览器完全不生效。
         if (runtime.ListenMode == ProxyListenMode.PortDegraded)
         {
+            // PortConflictText 自带「被……占用，确认它可以关闭后再结束该进程」的整句，
+            // 直接拼「443 被{text}占用」会变成「443 被被……占用」（真机文案重复，已修）。
+            var conflict = runtime.PortConflictText ?? "其他程序";
+            var phrase = conflict.StartsWith('被') ? $"443 {conflict}" : $"443 被{conflict}占用";
             items.Add(new AuditItem("443 监听", AuditLevel.Fail,
-                $"443 被{runtime.PortConflictText ?? "其他程序"}占用，已改听 {options.HttpsPort}，hosts 接管不了，浏览器不会走加速"));
+                $"{phrase}，已改听 {options.HttpsPort}，hosts 接管不了，浏览器不会走加速"));
         }
         else
         {

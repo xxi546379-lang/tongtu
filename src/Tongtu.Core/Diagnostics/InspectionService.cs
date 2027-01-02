@@ -350,6 +350,14 @@ public sealed class InspectionService : IAsyncDisposable
                 return false;
             }
 
+            // 没管理员权限时别再硬写：每次巡检刷一条「自动修复失败 + 异常摘要」，
+            // 看着像程序出错，实际只是权限不足，改一条 INFO 说清楚即可。
+            if (!hosts.CanWrite())
+            {
+                log.Info("巡检发现 hosts 条目缺失，但当前没有管理员权限，跳过自动修复（以管理员重开或点「写入 hosts」）");
+                return false;
+            }
+
             hosts.Apply(hostsDomains);
             log.Info("巡检发现 hosts 条目缺失，已自动修复");
             return true;
