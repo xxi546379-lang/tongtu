@@ -335,6 +335,15 @@ if (args.Contains("--check-update"))
                     return 2;
                 }
 
+                // 写不进去就别杀进程：先探权限，免得出现「进程被干掉、文件一个没换、还没有任何提示」。
+                if (!UpdateService.CanWriteInstallDirectory(installDirectory))
+                {
+                    Console.WriteLine(
+                        $"没有改写安装目录的权限：{installDirectory}。自动替换需要管理员权限，" +
+                        "请以管理员身份重新运行通途后再更新（本次未改动任何文件）。");
+                    return 3;
+                }
+
                 // 重启后续跑哪个可执行文件：安装目录里有界面版就交给界面版（用户装的是它），否则退回 CLI 自己。
                 var executable = new[] { "Tongtu.exe", "Tongtu.Resident.exe", "Tongtu.Cli.exe" }
                     .FirstOrDefault(name => File.Exists(Path.Combine(installDirectory, name)))

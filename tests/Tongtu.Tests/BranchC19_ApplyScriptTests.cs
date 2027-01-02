@@ -251,6 +251,49 @@ public sealed class BranchC19_ApplyScriptTests
     }
 
     [Fact]
+    public void ApplyScript_TreatsRobocopyZeroAsFailureAndFallsBackToDataDirReceipt()
+    {
+        var work = TestEnv.NewTempDir();
+        var install = TestEnv.NewTempDir();
+        try
+        {
+            var script = UpdateService.BuildApplyScriptContent(
+                Path.Combine(work, "staging"), install, "Tongtu.exe", work, healthPort: 443);
+
+            // 实测：没有管理员权限时 robocopy 打不开安装目录，重试后返回 0，
+            // 旧判定只拦 -ge 8，于是「一个文件都没换」被当成成功继续往下走。
+            Assert.Contains("if ($backupCode -ge 8 -or $backupCode -eq 0)", script, StringComparison.Ordinal);
+            Assert.Contains("if ($code -ge 8 -or $code -eq 0)", script, StringComparison.Ordinal);
+
+            // 安装目录不可写时回执要退到数据目录，否则用户永远看不到「更新失败，已回退」。
+            Assert.Contains("Join-Path $env:LOCALAPPDATA 'Tongtu'", script, StringComparison.Ordinal);
+            Assert.Contains("'update-result.json'", script, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TestEnv.TryDelete(work);
+            TestEnv.TryDelete(install);
+        }
+    }
+
+    [Fact]
+    public void CanWriteInstallDirectory_DetectsWritableAndMissingDirectory()
+    {
+        var writable = TestEnv.NewTempDir();
+        try
+        {
+            Assert.True(UpdateService.CanWriteInstallDirectory(writable));
+            Assert.False(UpdateService.CanWriteInstallDirectory(Path.Combine(writable, "不存在的目录")));
+            // 探针文件不能留在安装目录里，否则每次更新都往用户目录塞垃圾
+            Assert.Empty(Directory.GetFiles(writable, ".tongtu-write-probe-*"));
+        }
+        finally
+        {
+            TestEnv.TryDelete(writable);
+        }
+    }
+
+    [Fact]
     public void ApplyScript_RelaunchesWithWorkingDirectorySet()
     {
         var work = TestEnv.NewTempDir();

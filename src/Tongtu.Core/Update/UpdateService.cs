@@ -1531,6 +1531,34 @@ public sealed class UpdateService : IDisposable
     /// <summary>当前平台是否支持脚本化自动覆盖更新（PowerShell + robocopy 进程模型仅 Windows）。</summary>
     public static bool CanAutoApply => OperatingSystem.IsWindows();
 
+    /// <summary>
+    /// 调用方有没有权限改写安装目录。自动更新是唯一会改写安装目录的动作，
+    /// 装在 Program Files / 需要管理员的目录下时，非提权运行必然写不进去：
+    /// 实测非管理员跑 --apply-update，robocopy 连目标目录都打不开（错误 5），退出码却是 0，
+    /// 脚本继续走到「new version running」，实际一个文件都没换，用户什么提示都看不到。
+    /// 所以拉起脚本之前必须先探一次，写不进去就当场说清楚，别去杀进程、别去改文件。
+    /// </summary>
+    public static bool CanWriteInstallDirectory(string installDirectory)
+    {
+        if (!Directory.Exists(installDirectory))
+        {
+            return false;
+        }
+
+        var probe = Path.Combine(installDirectory, $".tongtu-write-probe-{Guid.NewGuid():N}");
+        try
+        {
+            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
     /// <param name="healthPort">
     /// 新版本启动后用来判活的本机监听端口。必须由调用方传入当前配置里真正的 HTTPS 监听端口：
     /// 曾经写死 443，用户把 HttpsPort 改成别的值后，脚本永远看不到 443 有监听，
@@ -1631,7 +1659,15 @@ function Write-Result([bool] $ok, [string] $detail) {
     try {
         $payload | ConvertTo-Json -Compress | Out-File -LiteralPath ""__RESULT__"" -Encoding utf8
     } catch {
-        Write-Log ""write result failed: $($_.Exception.Message)""
+        # 安装目录写不进去时（没管理员权限）回执落在数据目录：否则更新明明失败了，
+        # 用户重启后什么都看不到，跟「没点过更新」一样。
+        try {
+            $dir = Join-Path $env:LOCALAPPDATA 'Tongtu'
+            New-Item -ItemType Directory -Path $dir -Force -ErrorAction SilentlyContinue | Out-Null
+            $payload | ConvertTo-Json -Compress | Out-File -LiteralPath (Join-Path $dir 'update-result.json') -Encoding utf8
+        } catch {
+            Write-Log ""write result failed: $($_.Exception.Message)""
+        }
     }
 }
 Write-Log 'apply start'
@@ -1668,7 +1704,9 @@ robocopy ""__INSTALL__"" $backup /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-
 $backupCode = $LASTEXITCODE
 Write-Log ""backup exit=$backupCode""
 
-if ($backupCode -ge 8) {
+if ($backupCode -ge 8 -or $backupCode -eq 0) {
+    # 0 不是成功：robocopy 复制到新建的目标目录时，0 表示一个文件都没复制
+    # （实测没管理员权限时打不开安装目录，重试 3 次后返回 0，脚本却当成备份成功继续往下走）。
     Write-Log 'backup failed, aborting update'
     Write-Result $false 'backup failed'
     Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -WorkingDirectory ""__INSTALL__""
@@ -1679,7 +1717,8 @@ else {
     $code = $LASTEXITCODE
     Write-Log ""robocopy exit=$code""
 
-    if ($code -ge 8) {
+    if ($code -ge 8 -or $code -eq 0) {
+        # 0 同样不是成功：带 /IS /IT 时文件全都会重写，返回 0 只可能是目标打不开或一个都没复制。
         Write-Log 'copy failed, restoring backup'
         robocopy $backup ""__INSTALL__"" /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
         Write-Log ""restore exit=$LASTEXITCODE""

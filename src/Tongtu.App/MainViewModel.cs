@@ -2003,7 +2003,18 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// </summary>
     private void ConsumeUpdateResult()
     {
+        // 两个位置都要看：安装目录可写时脚本写安装目录（正常路径）；
+        // 安装目录不可写（没管理员权限）时脚本退到数据目录，否则用户永远看不到「更新失败，已回退」。
         var path = Path.Combine(AppContext.BaseDirectory, "update-result.json");
+        if (!File.Exists(path))
+        {
+            var fallback = Path.Combine(runtime.Paths.Root, "update-result.json");
+            if (File.Exists(fallback))
+            {
+                path = fallback;
+            }
+        }
+
         try
         {
             if (!File.Exists(path))
@@ -2194,6 +2205,15 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             {
                 UpdateText = $"v{check.LatestVersion} 已解压到暂存目录；当前系统需手动替换程序文件";
                 runtime.Log.Info($"更新包已解压：{staging}（非 Windows，跳过自动覆盖）");
+                return;
+            }
+
+            // 写不进安装目录就别往下走：否则会先杀进程、再一个文件都没换、还留不下回执
+            // （非管理员运行装在 Program Files 的版本就是这个结果，用户只看到程序莫名重启）。
+            if (!UpdateService.CanWriteInstallDirectory(installDirectory))
+            {
+                UpdateText = $"v{check.LatestVersion} 已下载，但当前没有改写安装目录的权限；请以管理员身份重新打开通途再更新";
+                runtime.Log.Warn($"跳过自动替换：安装目录 {installDirectory} 不可写（需要管理员权限），本次未改动任何文件");
                 return;
             }
 
