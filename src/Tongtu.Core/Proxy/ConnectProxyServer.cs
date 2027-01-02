@@ -365,10 +365,17 @@ public sealed class ConnectProxyServer : IAsyncDisposable
 
                 // 只放行本产品实际承载的端口：80/443 网页、22 SSH、9418 git 协议；
                 // 其他端口一律拒绝，避免正向代理被当成任意端口扫描/穿透工具。
-                if (!TryParseAuthority(parts[1], out var host, out var port)
-                    || port is not (443 or 80 or 22 or 9418))
+                if (!TryParseAuthority(parts[1], out var host, out var port))
                 {
                     await WriteStatusAsync(stream, "400 Bad Request", cancellationToken);
+                    return;
+                }
+
+                if (port is not (443 or 80 or 22 or 9418))
+                {
+                    // 端口不受支持属于「策略拒绝」而不是请求写错了：回 403，
+                    // 客户端与 SOCKS5 入口才能把它认成「不允许」而不是「主机不可达」。
+                    await WriteStatusAsync(stream, "403 Forbidden", cancellationToken);
                     return;
                 }
 

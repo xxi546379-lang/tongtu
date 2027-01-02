@@ -67,6 +67,10 @@ public sealed class CertService : IDisposable
     private readonly object crlGate = new();
     private readonly Dictionary<string, LinkedListNode<CachedCert>> cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CachedCert> cacheOrder = new();
+    /// <summary>
+    /// 待释放证书的队列：只放叶证书，不放 <see cref="CachedCert"/> 整体——
+    /// 后者会把链上下文再按住两分钟，句柄反而更难回落。
+    /// </summary>
     private readonly ConcurrentQueue<(DateTimeOffset Due, X509Certificate2 Certificate)> pendingDisposals = new();
     private readonly Timer disposalTimer;
 
@@ -83,6 +87,9 @@ public sealed class CertService : IDisposable
 
     /// <summary>测试用：证书在锁外生成完成、二次进锁之前触发，用于复现 Dispose 竞态。</summary>
     internal Action? AfterCertCreatedForTest { get; set; }
+
+    /// <summary>测试用：一张缓存证书被释放（含淘汰/Dispose）时触发，用来钉住「上下文也要一起放」。</summary>
+    internal Action<X509Certificate2, SslStreamCertificateContext?>? OnCertDisposedForTest { get; set; }
 
     public string CaCertPath { get; }
 
@@ -384,7 +391,7 @@ public sealed class CertService : IDisposable
             // 生成期间可能已经 Dispose：复查 disposed，把刚生成的证书释放掉，不能留在缓存里泄漏。
             if (disposed)
             {
-                created.Certificate.Dispose();
+                DisposeCached(created);
                 return null;
             }
 
@@ -392,7 +399,7 @@ public sealed class CertService : IDisposable
             {
                 cacheOrder.Remove(existing);
                 cacheOrder.AddFirst(existing);
-                created.Certificate.Dispose();
+                DisposeCached(created);
                 return existing.Value;
             }
 
@@ -408,14 +415,7 @@ public sealed class CertService : IDisposable
                 if (pendingDisposals.Count > MaxPendingDisposals && pendingDisposals.TryDequeue(out var oldest))
                 {
                     // 队列按到期时间先进先出，淘汰最老的一份；提前释放只影响早已结束的握手。
-                    try
-                    {
-                        oldest.Certificate.Dispose();
-                    }
-                    catch (Exception)
-                    {
-                        // 释放失败不影响主流程
-                    }
+                    DisposeCached(new CachedCert(oldest.Certificate.Subject, oldest.Certificate, null));
                 }
 
                 LogEvicted(last.Value.Domain);
@@ -622,15 +622,27 @@ public sealed class CertService : IDisposable
                 break;
             }
 
-            try
-            {
-                item.Certificate.Dispose();
-            }
-            catch (Exception)
-            {
-                // 释放失败不影响主流程
-            }
+            DisposeCached(new CachedCert(string.Empty, item.Certificate, null));
         }
+    }
+
+    /// <summary>
+    /// 释放一张缓存证书。链上下文 <c>SslStreamCertificateContext</c> 在 .NET 8 里没有 Dispose 接口，
+    /// 它只是持有叶证书与中间证书的引用；所以这里必须显式释放叶证书（含私钥句柄），
+    /// 再把上下文引用丢掉交给 GC——两者任一留着不放，句柄就会跟着域名数量线性上涨。
+    /// </summary>
+    private void DisposeCached(CachedCert item)
+    {
+        try
+        {
+            item.Certificate.Dispose();
+        }
+        catch (Exception)
+        {
+            // 释放失败不影响主流程
+        }
+
+        OnCertDisposedForTest?.Invoke(item.Certificate, item.Context);
     }
 
     private X509Certificate2 LoadOrCreateRoot()
@@ -1001,6 +1013,9 @@ public sealed class CertService : IDisposable
             DateTimeOffset.UtcNow.AddYears(1),
             RandomNumberGenerator.GetBytes(16));
         using var withKey = certificate.CopyWithPrivateKey(rsa);
+        // 注意：不能用 X509KeyStorageFlags.EphemeralKeySet——实测这样签出来的叶证书
+        // 交给 SslStream 服务端握手会直接 EOF（连程序自己的启动检查更新都失败）。
+        // 句柄占用改由「缓存淘汰/Dispose 时显式释放」来收敛。
         return new X509Certificate2(withKey.Export(X509ContentType.Pfx));
     }
 
@@ -1341,7 +1356,7 @@ public sealed class CertService : IDisposable
         {
             foreach (var node in cache.Values)
             {
-                node.Value.Certificate.Dispose();
+                DisposeCached(node.Value);
             }
 
             cache.Clear();

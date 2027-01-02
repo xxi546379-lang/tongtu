@@ -1,3 +1,30 @@
+## 0.0.0.48
+这一轮是极端环境压测：畸形协议、连接风暴、慢速攻击、并发大文件、SNI 风暴都过了一遍，
+只改了一处客户端能感知的行为，其余是把「看着像泄漏」的东西量清楚。
+
+- **修复（P3）**：CONNECT 端口策略（只放行 80/443/22/9418）原本回 `400 Bad Request`，
+  等于告诉客户端「你请求写错了」。实测 `curl -x http://127.0.0.1:38457 https://github.com:25`
+  只会拿到 `CONNECT tunnel failed, response 400`，SOCKS5 入口再把它映射成 `0x04 host unreachable`，
+  客户端分不清「被规则拒绝」和「主机连不上」。改成 `403 Forbidden` 后，SOCKS5 自动回 `0x02`
+  （connection not allowed by ruleset），`curl --socks5-hostname ... https://github.com:25` 报 `(2)`。
+  端口可解析但不受支持才回 403，`CONNECT` 行本身畸形仍回 400。
+- **证书缓存句柄量化（不是泄漏）**：`Cert:\` 每签发一个新域名，进程句柄涨约 22 个，看着像泄漏；
+  压测到 300+ 域名后句柄在 6k~8k 之间来回（`7245 → 7978 → 5998 → 6653 → 7330`），
+  证实是「叶证书私钥容器 + 链上下文」的固定开销，上限＝`CertCacheCapacity`(256)＋延迟释放队列(128)。
+  同一批域名重复握手时句柄完全不动（40 路 × 4 轮：`7968 → 7958`）。
+  顺手把「淘汰/Dispose 都要走统一释放路径」用两个单测钉住（`CertCacheDisposalTests`），
+  单测总数 1219 → 1221。
+- **明确不做**：想用 `X509KeyStorageFlags.EphemeralKeySet` 导入叶证书来省掉私钥容器，
+  实测这样签出来的证书交给 SslStream 服务端握手直接 EOF——连程序自己的启动检查更新都失败
+  （`The SSL connection could not be established`），已回退并写进代码注释，避免后面再试。
+
+压力测试矩阵（本机实跑）：CONNECT 畸形 17 例（空行、100KB 请求行、1MB 头、端口 0/99999/abc/-1、
+自环 127.0.0.1:38457、CRLF 注入、64KB 域名、HTTP/2 preface、1KB 全零）、SOCKS5 畸形 13 例
+（版本错、0 方法、Atyp 0x05、超长域名、UDP ASSOCIATE → `05 07`、IPv6 字面量）、
+200 路 CONNECT+RST 风暴、40 条 slowloris 半开、150 并发生成 GET（6.7s 全成功）、
+12 路 1MB 并行下载 SHA256 一致、:443 pipelining 5 请求、CONNECT keep-alive 复用（`connects=1`）、
+50 路 SNI 风暴（含不存在子域，全部按 SNI 签发正确 CN）。
+
 ## 0.0.0.47
 修掉「经 CONNECT / SOCKS5 / PAC 访问 GitHub 静态资源域名一律证书错」的问题——hosts 直连路径一直是好的，
 所以这个问题只在开了 PAC 或用了 SOCKS5 的机器上暴露。
