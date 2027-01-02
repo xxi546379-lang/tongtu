@@ -74,14 +74,16 @@ public static class ConfigAudit
         {
             items.Add(new AuditItem("hosts 接管", AuditLevel.Warn, "降级模式不写 hosts（443 上不是本程序）"));
         }
+        else if (runtime.Hosts.VerifyDomains(domains))
+        {
+            // 以「实际生效」为准，而不是以「有没有权限」为准：刚写完的瞬间写句柄可能被短暂独占，
+            // 按权限判会把一次成功接管误报成没接管（0.0.0.54 真机上就是这样）。
+            items.Add(new AuditItem("hosts 接管", AuditLevel.Ok, $"{domains.Length} 个域名指向 {options.ListenAddress}"));
+        }
         else if (!runtime.Hosts.CanWrite())
         {
             items.Add(new AuditItem("hosts 接管", AuditLevel.Warn,
                 "当前没有管理员权限，hosts 未接管；浏览器需手动把代理设到 CONNECT 端口"));
-        }
-        else if (runtime.Hosts.VerifyDomains(domains))
-        {
-            items.Add(new AuditItem("hosts 接管", AuditLevel.Ok, $"{domains.Length} 个域名指向 {options.ListenAddress}"));
         }
         else
         {

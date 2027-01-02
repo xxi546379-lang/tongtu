@@ -241,15 +241,36 @@ public sealed class HostsFileService
     /// </summary>
     public bool CanWrite()
     {
-        try
+        // 刚写完 hosts 的瞬间会被 DNS 客户端/杀软短暂独占，探针在这一刻开写句柄会拿到
+        // 共享冲突（IOException），但它跟「没权限」完全是两码事：前者等几十毫秒就好。
+        // 实测：0.0.0.54 以管理员启动，20:33:03.069 写 hosts 成功，20:33:03.228 探针却报
+        // 「没有管理员权限」——误报会让界面和体检把一次成功接管说成没接管。
+        for (var attempt = 0; attempt < IoRetryCount; attempt++)
         {
-            using var probe = new FileStream(hostsPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
-            return true;
+            try
+            {
+                using var probe = new FileStream(hostsPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false; // 真没权限，重试也没用
+            }
+            catch (System.Security.SecurityException)
+            {
+                return false;
+            }
+            catch (IOException) when (attempt < IoRetryCount - 1)
+            {
+                Thread.Sleep(IoRetryDelayMs);
+            }
+            catch (IOException)
+            {
+                return false;
+            }
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
-        {
-            return false;
-        }
+
+        return false;
     }
 
     private void BackupOnce()
