@@ -1,3 +1,29 @@
+## 0.0.0.49
+这一轮把「入口端点」和「真实客户端」两条线都压了一遍：PAC/CRL 端点、`/tongtu.pac` 的各种方法与路径变体、
+`:443` 的 SNI 变体（尾点/全大写/超长/无 SNI）、`:80` 的畸形请求，以及用真 `git` 客户端走整条 CONNECT 隧道做端到端克隆。
+
+- **修复（P3）**：SOCKS5 的 `ATYP` 不认识（例如 `0x05`）时，以前和「读流失败」共用 `0x01 general failure`，
+  客户端分不清「自己发错了地址类型」还是「链路断了」。现在回 `0x08 address type not supported`；
+  命令与地址类型同时不合法时先回 `0x07`（不让客户端白等地址读完再被拒）。
+- **修复（P3）**：SOCKS5 的失败路径回完 `REP` 就关 socket，但请求尾巴（如非法域名后面的端口字节）没读过，
+  带未读数据 close 会发 RST，刚写出去的 `REP` 被对端内核丢掉——客户端看到的是 `connection reset` 而不是错误码。
+  现在回完非 0 的 `REP` 先 `shutdown(Send)` 再把残留读干净（上限 64KB / 300ms）。
+  单测 `Socks5ServerTests` 7 → 10 例（新增 `0x08`、命令优先、非法域名不能变成 RST 三例）。
+- **结论（环境限制，不修）**：`camo.githubusercontent.com` 在本机网络下 TLS 握手要 ~11.7 秒才成功
+  （同一批 185.199.x 边缘上 `media.githubusercontent.com` 只要 0.67 秒），超过 CONNECT 的 8 秒总预算，
+  所以经 CONNECT/PAC 一律 502、经 hosts 直连 500。直连 IP 手工请求能通，说明是 SNI 维度的干扰，
+  本地加速手段无解，只有走境外出口才能改善——已写进 README 的已知限制。
+- **边界矩阵结论（无需改代码）**：`:80` 无 Host → 400、绝对 URI → 301、40KB 头 → 431、`TRACE` → 301、
+  `CONNECT` → 400、HTTP/1.0 keep-alive → 301 + `Connection: keep-alive`、`HEAD` → 301 无体、8KB 路径 → 301、
+  `Expect: 100-continue` → 先回 100；`:443` TLS1.0/1.1 被拒、SNI 带尾点与全大写都按规范归一到 `CN=github.com`、
+  无 SNI 回 `CN=localhost`、240+ 字符 SNI 直接断（不签发、不占缓存）。
+- **端点核对**：`GET/HEAD /tongtu.pac` → 200 + `application/x-ns-proxy-autoconfig` + `no-store`，
+  `POST` → 405，`?v=1` 命中，`/tongtu.pac/../..` → 405；`tongtu-leaf.crl`(415B) / `tongtu-root.crl`(406B) →
+  200 + `application/pkix-crl` + `max-age=86400`；未知路径 → 405。
+- **端到端实测**：`HTTPS_PROXY=http://127.0.0.1:38457 git clone --depth 1` 真仓库成功（2.4 秒 / 262 文件）；
+  `curl -x ... http://example.com/`（未配置域名）200，说明正向代理不误伤区间外流量。
+- **代码整理**：`ConnectProxyServer` 里「整条 CONNECT 14 秒上限」的过期注释改成实际口径（单次 2.5 秒 / 整条 8 秒）。
+
 ## 0.0.0.48
 这一轮是极端环境压测：畸形协议、连接风暴、慢速攻击、并发大文件、SNI 风暴都过了一遍，
 只改了一处客户端能感知的行为，其余是把「看着像泄漏」的东西量清楚。

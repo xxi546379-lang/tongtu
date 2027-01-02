@@ -126,6 +126,84 @@ public sealed class Socks5ServerTests
     }
 
     [Fact]
+    public async Task Address_UnsupportedAtyp_Replies0x08()
+    {
+        // FB-537：ATYP 不认识时以前和「读流失败」共用 0x01，客户端只看到一句 general failure。
+        var port = PickPort();
+        var options = new TongtuOptions { EnableSocks5 = true, Socks5Port = port };
+        await using var server = new Socks5Server(options, new LogBus());
+        await server.StartAsync();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, 0x00 });
+        await ReadExactAsync(stream, new byte[2]);
+
+        // CMD=CONNECT，ATYP=0x05（RFC 1928 未定义）
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, 0x00, 0x05 });
+
+        var reply = new byte[10];
+        await ReadExactAsync(stream, reply);
+        Assert.Equal(0x05, reply[0]);
+        Assert.Equal(0x08, reply[1]);
+    }
+
+    [Fact]
+    public async Task Command_CheckedBeforeAtyp_Replies0x07()
+    {
+        // 命令与地址类型都不对时，先回 0x07：客户端拿到的是「方法不支持」这个更靠前的结论。
+        var port = PickPort();
+        var options = new TongtuOptions { EnableSocks5 = true, Socks5Port = port };
+        await using var server = new Socks5Server(options, new LogBus());
+        await server.StartAsync();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, 0x00 });
+        await ReadExactAsync(stream, new byte[2]);
+
+        // CMD=0x03(UDP ASSOCIATE)，ATYP=0x09
+        await stream.WriteAsync(new byte[] { 0x05, 0x03, 0x00, 0x09 });
+
+        var reply = new byte[10];
+        await ReadExactAsync(stream, reply);
+        Assert.Equal(0x07, reply[1]);
+    }
+
+    [Fact]
+    public async Task Address_IllegalDomain_RepliesInsteadOfReset()
+    {
+        // FB-540：域名非法时服务端不读后面的端口字节就关连接，close 带未读数据发 RST，
+        // 刚写出去的 REP 被对端内核丢掉，客户端只看到 connection reset。
+        var port = PickPort();
+        var options = new TongtuOptions { EnableSocks5 = true, Socks5Port = port };
+        await using var server = new Socks5Server(options, new LogBus());
+        await server.StartAsync();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, 0x00 });
+        await ReadExactAsync(stream, new byte[2]);
+
+        // ATYP=域名，长度 9，内容是 "a\r\nbcdefg"（CRLF 注入尝试），后面还跟着端口 0x0050
+        var request = new List<byte> { 0x05, 0x01, 0x00, 0x03, 0x09 };
+        request.AddRange(Encoding.ASCII.GetBytes("a\r\nbcdefg"));
+        request.AddRange(new byte[] { 0x00, 0x50 });
+        await stream.WriteAsync(request.ToArray());
+
+        var reply = new byte[10];
+        await ReadExactAsync(stream, reply);
+        Assert.Equal(0x05, reply[0]);
+        Assert.Equal(0x01, reply[1]);
+    }
+
+    [Fact]
     public void Normalize_PortClashWithConnect_MovesSocks5Port()
     {
         var options = new TongtuOptions

@@ -187,6 +187,7 @@ pwsh scripts/build-release.ps1
 - Windows 自动升级会排除更新包里「本机原本没有的另外两个形态」的可执行文件，避免界面版目录被塞入 CLI 与常驻版。
 - 非 Windows 平台的界面、托盘、常驻自启能力尚未适配。
 - 部分被污染网络下，个别域名可能出现证书复验失败，多为解析到污染 IP 导致。
+- 按 SNI 被干扰的域名，本地加速手段无解：实测 `camo.githubusercontent.com` 与本机同一批 185.199.x 边缘上 TLS 握手要 11.7 秒（`media.githubusercontent.com` 只要 0.67 秒），超过 CONNECT 的 8 秒总预算，经 CONNECT/PAC 一律 502、经 hosts 直连 500。直连该 IP 手工请求能通，说明瓶颈在 SNI 维度而不是 IP，只有走境外出口才能改善。
 - 走 CONNECT / SOCKS5 代理进 MITM 的连接**不协商 HTTP/2**，一律按 HTTP/1.1 转发：实测把上游协商到的 `h2` 透传给客户端后，未编译 h2 支持的 Schannel 客户端（本机 `curl.exe` 即典型）会在握手阶段直接报 `SEC_E_UNSUPPORTED_FUNCTION`（0x80090302），整条连接挂掉，代价大于收益。裸隧道（未接管域名）仍可正常协商 `h2`。
 - 0.0.0.45 及更早版本签发的证书没有吊销信息，走 Schannel 且强制吊销检查的客户端（典型是 `curl.exe`）会报 `CRYPT_E_NO_REVOCATION_CHECK`（0x80092012）；0.0.0.46 起已随包发布本机自签 CRL 解决。若把 CONNECT 端口（默认 38457）用防火墙挡住，这条本机 CRL 取不到，严格吊销检查的客户端仍会提示无吊销信息。
 

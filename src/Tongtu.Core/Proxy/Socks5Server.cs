@@ -33,6 +33,7 @@ public sealed class Socks5Server : IAsyncDisposable
     private const byte RepNotAllowed = 0x02;
     private const byte RepHostUnreachable = 0x04;
     private const byte RepCommandNotSupported = 0x07;
+    private const byte RepAddressTypeNotSupported = 0x08;
 
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(15);
 
@@ -191,12 +192,30 @@ public sealed class Socks5Server : IAsyncDisposable
             var command = request[1];
             var atyp = request[3];
 
+            // 命令与地址类型先判、再读地址：不支持的请求不必把整段地址读掉，
+            // 客户端也能立刻拿到准确的 REP，而不是一直等到连接被关。
+            if (command != CmdConnect)
+            {
+                // BIND / UDP ASSOCIATE 没有实现：明确回 0x07，别让客户端以为在等
+                await ReplyAsync(stream, RepCommandNotSupported, token).ConfigureAwait(false);
+                log.Warn($"SOCKS5 拒绝不支持的命令 0x{command:X2}（ATYP 0x{atyp:X2}）");
+                return;
+            }
+
+            // ATYP 不认识属于「地址类型不支持」：回 0x08。以前和「读流失败」共用 0x01，
+            // 客户端只看到一句 general failure，分不清是自己发错了还是链路断了。
+            if (atyp is not (AtypIpv4 or AtypIpv6 or AtypDomain))
+            {
+                await ReplyAsync(stream, RepAddressTypeNotSupported, token).ConfigureAwait(false);
+                log.Warn($"SOCKS5 拒绝不支持的地址类型 0x{atyp:X2}");
+                return;
+            }
+
             var host = atyp switch
             {
                 AtypIpv4 => await ReadAddressAsync(stream, 4, token).ConfigureAwait(false),
                 AtypIpv6 => await ReadAddressAsync(stream, 16, token).ConfigureAwait(false),
-                AtypDomain => await ReadDomainAsync(stream, token).ConfigureAwait(false),
-                _ => null,
+                _ => await ReadDomainAsync(stream, token).ConfigureAwait(false),
             };
 
             var portBytes = new byte[2];
@@ -207,14 +226,6 @@ public sealed class Socks5Server : IAsyncDisposable
             }
 
             var port = (portBytes[0] << 8) | portBytes[1];
-
-            if (command != CmdConnect)
-            {
-                // BIND / UDP ASSOCIATE 没有实现：明确回 0x07，别让客户端以为在等
-                await ReplyAsync(stream, RepCommandNotSupported, token).ConfigureAwait(false);
-                log.Warn($"SOCKS5 拒绝不支持的命令 0x{command:X2}（{host}:{port}）");
-                return;
-            }
 
             // 3. 转交给本机 CONNECT 代理：选路/限流/计数都在那一层
             var upstream = new TcpClient();
@@ -398,6 +409,34 @@ public sealed class Socks5Server : IAsyncDisposable
         }
         catch (IOException)
         {
+        }
+
+        if (rep != RepSucceeded)
+        {
+            // 失败路径上客户端后面多写的字节我们没读（例如 ATYP 非法时后面还有地址+端口），
+            // 带着未读数据直接关 socket 会发 RST，刚写出去的 REP 被对方内核丢掉，
+            // 客户端看到的是「connection reset」而不是我们给的错误码。先 FIN 再把尾巴读干净。
+            await DrainAsync(stream, token).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task DrainAsync(NetworkStream stream, CancellationToken token)
+    {
+        try
+        {
+            stream.Socket.Shutdown(SocketShutdown.Send);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(300));
+            var buffer = new byte[1024];
+            var drained = 0;
+            while (drained < 64 * 1024 && await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false) > 0)
+            {
+                drained += buffer.Length;
+            }
+        }
+        catch (Exception)
+        {
+            // 客户端已经走了/超时：这里只是为了不让 RST 抢在 REP 前面，失败无需处理
         }
     }
 

@@ -393,9 +393,9 @@ public sealed class ConnectProxyServer : IAsyncDisposable
                 }
 
                 var cacheKey = $"{host}:{port}";
-                // 一条 CONNECT 的总时限：建连 8 秒 + 两次首字节各 3 秒 + MITM 6 秒，最坏也能堆到 20 秒以上，
+                // 一条 CONNECT 的总时限：单次建连 2.5 秒、整条 8 秒，两次首字节/别名重试都在这里面分，
                 // 客户端（git/curl/浏览器）往往先自己放弃，用户看到的是「隧道一直转圈然后失败」。
-                // 这里给整条连接一个 14 秒上限，用完就让客户端重新发起（新连接会重新选路，通常立刻就通）。
+                // 用完就让客户端重新发起（新连接会重新选路，通常立刻就通）。
                 var sessionStart = DateTimeOffset.UtcNow;
                 var connection = await ConnectUpstreamAsync(host, port, config, cacheKey, cancellationToken);
                 if (connection is null && RemainingBudget() > TimeSpan.FromSeconds(5))
