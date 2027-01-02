@@ -66,7 +66,7 @@ var valueFlags = new HashSet<string>(StringComparer.Ordinal)
     "--config", "--resolve", "--http-port", "--https-port", "--ssh-port", "--git-port",
     "--connect-port", "--inspect-interval", "--sniff-timeout", "--https-backend-port", "--ssh443-port",
     "--profile-save", "--profile-use", "--profile-delete",
-    "--exit-proxy",
+    "--exit-proxy", "--install-dir",
 };
 if (args.Length > 0 && valueFlags.Contains(args[^1]))
 {
@@ -80,7 +80,7 @@ var knownFlags = new HashSet<string>(StringComparer.Ordinal)
 {
     "--version", "-v", "--help", "-h", "--runtime-id", "--selftest", "--inspect", "--serve",
     "--apply-hosts", "--restore-hosts", "--install-ca", "--clean-certs", "--resolve",
-    "--check-update", "--download-update", "--pac", "--config", "--http-port", "--https-port",
+    "--check-update", "--download-update", "--apply-update", "--install-dir", "--pac", "--config", "--http-port", "--https-port",
     "--ssh-port", "--ssh443-port", "--https-backend-port", "--sniff-timeout", "--git-port",
     "--inspect-interval", "--connect-port", "--enable-ssh443", "--enable-connect",
     "--enable-exit", "--exit-check", "--exit-proxy",
@@ -316,6 +316,46 @@ if (args.Contains("--check-update"))
             }
 
             Console.WriteLine($"下载完成：{path}（{new FileInfo(path).Length} 字节）");
+
+            // --apply-update：下载校验之后直接走和界面版同一条替换链路（解压 → 脚本覆盖 → 重启 → 判活 → 失败回滚）。
+            // 以前只到「下载完成」就返回，运维/无人值守场景只能手工解压覆盖，等于自动更新只做了前一半。
+            if (args.Contains("--apply-update"))
+            {
+                if (!UpdateService.CanAutoApply)
+                {
+                    Console.WriteLine($"已下载到 {path}；当前系统不支持脚本化自动覆盖，请手动替换程序文件");
+                    return 2;
+                }
+
+                var installDirectory = (GetValue(args, "--install-dir") ?? AppContext.BaseDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar);
+                if (!Directory.Exists(installDirectory))
+                {
+                    Console.WriteLine($"安装目录不存在：{installDirectory}");
+                    return 2;
+                }
+
+                // 重启后续跑哪个可执行文件：安装目录里有界面版就交给界面版（用户装的是它），否则退回 CLI 自己。
+                var executable = new[] { "Tongtu.exe", "Tongtu.Resident.exe", "Tongtu.Cli.exe" }
+                    .FirstOrDefault(name => File.Exists(Path.Combine(installDirectory, name)))
+                    ?? (Path.GetFileName(Environment.ProcessPath) ?? "Tongtu.exe");
+
+                var staging = updateService.Extract(path);
+                Console.WriteLine($"已解压到暂存目录：{staging}");
+                var script = updateService.CreateApplyScript(
+                    staging,
+                    installDirectory,
+                    executable,
+                    options.HttpsPort,
+                    check.LatestVersion);
+                Console.WriteLine($"替换脚本已拉起：{script}");
+                Console.WriteLine($"即将退出当前进程（{executable} 由脚本替换后重新拉起；过程日志见 update\\apply-update.log）");
+
+                // 脚本会等本进程退出再覆盖文件；这里停 1 秒让输出刷完，然后正常返回由 Main 退出。
+                await Task.Delay(1000);
+                return 0;
+            }
+
             return 0;
         }
         catch (Exception ex)
@@ -888,6 +928,8 @@ static void PrintHelp()
           tongtu-cli --clean-certs              清理信任区里本项目的历史 CA（根 + 中间，保留当前这套）
           tongtu-cli --resolve <域名>           三路解析对比（DoH / 传统 DNS / 系统 DNS）
           tongtu-cli --check-update [url]       检查更新清单，可加 --download-update 下载校验
+        可再加 --apply-update         直接替换并重启（等同界面版「检查并安装」），
+                                      --install-dir <目录> 指定要替换的安装目录
                                                 （退出码：0 有新版本，1 已是最新，2 检查/下载失败）
           tongtu-cli --pac [path]               生成 PAC 自动代理脚本（不写路径则打印到标准输出）
           tongtu-cli --runtime-id               输出运行时标识

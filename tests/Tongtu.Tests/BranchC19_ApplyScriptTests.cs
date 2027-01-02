@@ -216,6 +216,65 @@ public sealed class BranchC19_ApplyScriptTests
         }
     }
 
+    // ================= 更新回执：脚本必须留下「成 / 没成」的凭据 =================
+
+    [Fact]
+    public void ApplyScript_WritesResultReceiptForSuccessAndRollback()
+    {
+        var work = TestEnv.NewTempDir();
+        var install = TestEnv.NewTempDir();
+        try
+        {
+            var script = UpdateService.BuildApplyScriptContent(
+                stagingDirectory: Path.Combine(work, "staging"),
+                installDirectory: install,
+                executableName: "Tongtu.exe",
+                workDirectory: work,
+                healthPort: 443,
+                selfPid: 1,
+                newVersion: "0.0.0.51");
+
+            // 成功与三条失败分支都要写回执，否则用户重启后看不出更新到底成没成。
+            Assert.Contains("function Write-Result", script, StringComparison.Ordinal);
+            Assert.Contains($"\"{Path.Combine(install, "update-result.json")}\"", script, StringComparison.Ordinal);
+            Assert.Contains("version = '0.0.0.51'", script, StringComparison.Ordinal);
+            Assert.Contains("Write-Result $true 'applied'", script, StringComparison.Ordinal);
+            Assert.Contains("Write-Result $false 'backup failed'", script, StringComparison.Ordinal);
+            Assert.Contains("Write-Result $false 'copy failed'", script, StringComparison.Ordinal);
+            Assert.Contains("Write-Result $false 'health check failed, rolled back'", script, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TestEnv.TryDelete(work);
+            TestEnv.TryDelete(install);
+        }
+    }
+
+    [Fact]
+    public void ApplyScript_RelaunchesWithWorkingDirectorySet()
+    {
+        var work = TestEnv.NewTempDir();
+        try
+        {
+            var install = Path.Combine(work, "install");
+            var script = UpdateService.BuildApplyScriptContent(
+                Path.Combine(work, "staging"), install, "Tongtu.exe", work, healthPort: 443);
+
+            // 不指定工作目录时子进程继承脚本的 CWD（可能是 System32），
+            // 任何依赖 CWD 的相对路径都会读错位置——统一钉成安装目录。
+            var launches = script.Split("Start-Process -FilePath").Skip(1).ToList();
+            Assert.Equal(4, launches.Count);
+            foreach (var launch in launches)
+            {
+                Assert.Contains($"-WorkingDirectory \"{install}\"", launch, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            TestEnv.TryDelete(work);
+        }
+    }
+
     // ================= 巡检超时口径：日志里不能再出现英文 "canceled" =================
 
     private sealed class CancellingProbe : IUpstreamProbe

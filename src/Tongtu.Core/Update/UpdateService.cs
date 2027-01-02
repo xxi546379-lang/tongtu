@@ -1541,7 +1541,8 @@ public sealed class UpdateService : IDisposable
         string stagingDirectory,
         string installDirectory,
         string executableName,
-        int healthPort = 0)
+        int healthPort = 0,
+        string? newVersion = null)
     {
         // 非 Windows 暂不生成替换脚本：返回暂存目录，由用户手动解压替换程序文件。
         if (!OperatingSystem.IsWindows())
@@ -1550,7 +1551,7 @@ public sealed class UpdateService : IDisposable
         }
 
         var scriptPath = Path.Combine(workDirectory, "apply-update.ps1");
-        var script = BuildApplyScriptContent(stagingDirectory, installDirectory, executableName, workDirectory, healthPort, Environment.ProcessId);
+        var script = BuildApplyScriptContent(stagingDirectory, installDirectory, executableName, workDirectory, healthPort, Environment.ProcessId, newVersion);
 
         // 必须带 BOM：powershell.exe 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文路径就废了。
         File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
@@ -1578,9 +1579,11 @@ public sealed class UpdateService : IDisposable
         string executableName,
         string workDirectory,
         int healthPort = 0,
-        int selfPid = 0)
+        int selfPid = 0,
+        string? newVersion = null)
     {
         var logPath = Path.Combine(workDirectory, "apply-update.log");
+        var resultPath = Path.Combine(installDirectory, "update-result.json");
         var processName = Path.GetFileNameWithoutExtension(executableName);
         var exePath = Path.Combine(installDirectory, executableName);
         var backupDirectory = Path.Combine(workDirectory, "backup");
@@ -1615,6 +1618,21 @@ $ErrorActionPreference = 'Continue'
 $logPath = ""__LOG__""
 function Write-Log([string] $message) {
     ""$(Get-Date -Format 'HH:mm:ss.fff') $message"" | Out-File -LiteralPath $logPath -Append -Encoding utf8
+}
+# 更新结果回执：新版本启动时读这个文件，把「已更新 / 已回滚」直接显示给用户。
+# 以前脚本跑完什么都不留，用户重启后界面和更新前一模一样，不知道到底成没成。
+function Write-Result([bool] $ok, [string] $detail) {
+    $payload = [ordered]@{
+        ok      = $ok
+        version = '__VERSION__'
+        at      = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        detail  = $detail
+    }
+    try {
+        $payload | ConvertTo-Json -Compress | Out-File -LiteralPath ""__RESULT__"" -Encoding utf8
+    } catch {
+        Write-Log ""write result failed: $($_.Exception.Message)""
+    }
 }
 Write-Log 'apply start'
 # 只杀「装在这一份安装目录里」的旧进程：早先按进程名全杀，用户同时开着便携副本
@@ -1652,7 +1670,8 @@ Write-Log ""backup exit=$backupCode""
 
 if ($backupCode -ge 8) {
     Write-Log 'backup failed, aborting update'
-    Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
+    Write-Result $false 'backup failed'
+    Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -WorkingDirectory ""__INSTALL__""
 }
 else {
     # robocopy 的 /LOG+ 目标路径已在前面按变量传入并整体加引号，含空格时不会被拆成额外参数
@@ -1664,11 +1683,12 @@ else {
         Write-Log 'copy failed, restoring backup'
         robocopy $backup ""__INSTALL__"" /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
         Write-Log ""restore exit=$LASTEXITCODE""
-        Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
+        Write-Result $false 'copy failed'
+        Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -WorkingDirectory ""__INSTALL__""
         Write-Log 'copy failed, relaunched old version'
     }
     else {
-        $newProc = Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -PassThru
+        $newProc = Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -WorkingDirectory ""__INSTALL__"" -PassThru
         $healthy = $false
         $healthPort = __HEALTHPORT__
         # 60 秒而不是 25 秒：冷启动要加载自包含运行时 + 读证书 + 首轮巡检，
@@ -1688,6 +1708,7 @@ else {
         }
         if ($healthy) {
             Write-Log 'new version running'
+            Write-Result $true 'applied'
             Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath ""__STAGING__"" -Recurse -Force -ErrorAction SilentlyContinue
             Get-ChildItem -LiteralPath ""__WORK__"" -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -1699,7 +1720,8 @@ else {
             Start-Sleep -Seconds 2
             robocopy $backup ""__INSTALL__"" /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
             Write-Log ""rollback copy exit=$LASTEXITCODE""
-            Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray'
+            Write-Result $false 'health check failed, rolled back'
+            Start-Process -FilePath ""__EXE__"" -ArgumentList '--tray' -WorkingDirectory ""__INSTALL__""
             Write-Log 'rolled back and relaunched'
         }
     }
@@ -1711,6 +1733,8 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         var script = template
             .Replace("\r\n", "\n")
             .Replace("__LOG__", logPath)
+            .Replace("__RESULT__", resultPath)
+            .Replace("__VERSION__", newVersion ?? string.Empty)
             .Replace("__PROC__", processName)
             .Replace("__EXEQUOTE__", Quote(exePath))
             .Replace("__PID__", selfPid.ToString())

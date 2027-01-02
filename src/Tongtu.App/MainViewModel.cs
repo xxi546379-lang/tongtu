@@ -1671,6 +1671,10 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             }
         }
 
+        // 上一次自动更新的结果回执：脚本替换/回滚完会写这个文件，这里读完即删。
+        // 没有回执时界面就会像「什么都没发生过」一样，用户不知道更新到底成没成。
+        ConsumeUpdateResult();
+
         // 首次启动引导：只在真的没走过时弹一次，读不到状态文件也算没走过。
         onboarding = OnboardingState.Load(runtime.Paths.Root);
         RefreshRulePackRows();
@@ -1944,6 +1948,57 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         catch (Exception ex)
         {
             runtime.Log.Warn($"启动检查更新异常：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 读取并消费「上次自动更新」的回执（安装目录 <c>update-result.json</c>）。
+    /// 脚本成功写 <c>ok:true</c>，回滚写 <c>ok:false</c> + 原因；无论哪种都立刻删掉，避免每次启动都重复提示。
+    /// </summary>
+    private void ConsumeUpdateResult()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "update-result.json");
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var root = document.RootElement;
+            var ok = root.TryGetProperty("ok", out var okElement) && okElement.ValueKind == System.Text.Json.JsonValueKind.True;
+            var version = root.TryGetProperty("version", out var versionElement) && versionElement.ValueKind == System.Text.Json.JsonValueKind.String
+                ? versionElement.GetString() ?? string.Empty
+                : string.Empty;
+            var detail = root.TryGetProperty("detail", out var detailElement) && detailElement.ValueKind == System.Text.Json.JsonValueKind.String
+                ? detailElement.GetString() ?? string.Empty
+                : string.Empty;
+
+            File.Delete(path);
+
+            if (ok)
+            {
+                UpdateText = version.Length > 0 ? $"已更新到 v{version}" : "更新已完成";
+                runtime.Log.Info($"自动更新完成：{UpdateText}");
+            }
+            else
+            {
+                // 回滚是「旧版本还在跑」的状态，必须让用户看见，否则会以为升级成功却还在用老版本。
+                UpdateText = $"上次更新未能完成（{detail}），已回退；详情见 update\\apply-update.log";
+                runtime.Log.Warn($"自动更新失败并已回退：{detail}");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            runtime.Log.Warn($"读取更新回执失败：{ex.Message}");
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception inner) when (inner is IOException or UnauthorizedAccessException)
+            {
+            }
         }
     }
 
